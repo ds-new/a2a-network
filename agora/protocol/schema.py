@@ -11,10 +11,10 @@ A2A carries these tokens in ``data`` parts:
 
 from __future__ import annotations
 
-import uuid
+import math
 from typing import Any
 
-from .. import clock
+from .. import clock, ids
 from ..crypto import KeyPair, content_id, jws_sign, jws_verify, text_hash
 
 __all__ = [
@@ -23,6 +23,7 @@ __all__ = [
     "endorsement_chain", "make_intent", "verify_intent", "make_checkout", "verify_checkout",
     "checkout_hash", "make_signed", "verify_signed", "referral_splits", "EXT_AGENTNET", "REASONS", "DISCLOSURE",
     "make_interest_card", "verify_interest_card", "make_feedback", "verify_feedback",
+    "make_capability_card", "verify_capability_card", "ABOUT_FIELDS",
 ]
 
 # A2A extension URIs declared in Agent Cards (URNs: this prototype owns no domain).
@@ -34,7 +35,7 @@ AGORA_EXTENSIONS = [EXT_MARKET, EXT_MANDATES, EXT_GOSSIP, EXT_AGENTNET]
 
 # Why an agent turned something down (sent back to the producer so it can target better)
 REASONS = ("need-match", "relevant", "off-topic", "disliked-category", "too-expensive", "low-trust", "unsafe",
-           "attention-budget", "duplicate", "rate-limit", "blocked", "not-shippable", "unsolicited")
+           "attention-budget", "duplicate", "rate-limit", "blocked", "not-shippable", "unsolicited", "min-quantity")
 DISCLOSURE = ("public", "subscribers", "private")
 
 PHYSICAL = "physical"
@@ -55,13 +56,84 @@ TYP = {
     "instruction": "agora.instruction+jws",  # signed commands: release, dispute, ship, return, transfer
     "interest": "agora.interest+jws",        # what an agent is willing to receive, at a disclosure level it picks
     "feedback": "agora.feedback+jws",        # accept/reject decision on a proposal, with reasons
+    "capability": "agora.capability+jws",    # what an agent can supply (standing supply; the mirror of an interest card)
 }
 
 MAX_ENDORSEMENT_DEPTH = 6
+# An information offer may be *about* someone else's goods (a test report). ``settlement`` is the
+# escrow settlement of the author's own purchase from the reviewed producer: proof it bought what it rates.
+ABOUT_FIELDS = ("offerId", "producer", "category", "score", "settlement")
+
+
+MAX_REFERRAL_BPS = 5000        # a seller can promise at most half the price to those who pass an offer on
+MAX_CHECKOUT_TTL_S = 2 * 3600  # a quote is good for an hour; one that claims to be good for days is refused
+MAX_CLOCK_SKEW_S = 300
+MAX_QUANTITY = 1_000_000       # units in one order line; beyond this the arithmetic of a total stops being exact
 
 
 class ProtocolError(ValueError):
     pass
+
+
+def is_amount(x: Any, *, positive: bool = False) -> bool:
+    """A number that can be money or a price: finite, not negative (and above zero when ``positive``).
+
+    Everything signed is checked with this before it is used in arithmetic. A negative amount moved
+    "from A to B" is a payment from B to A; a referral rate of 580% pays out more than came in."""
+    return (isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+            and (x > 0 if positive else x >= 0))
+
+
+def is_count(x: Any, least: int = 1) -> bool:
+    return isinstance(x, int) and not isinstance(x, bool) and x >= least
+
+
+def _referral_ok(ref: Any, with_depth: bool) -> bool:
+    return (isinstance(ref, dict) and is_count(ref.get("bps"), 0) and ref["bps"] <= MAX_REFERRAL_BPS
+            and (not with_depth or (is_count(ref.get("maxDepth"), 0) and ref["maxDepth"] <= MAX_ENDORSEMENT_DEPTH)))
+
+
+def check_offer(p: dict) -> dict:
+    """The numbers in an offer make sense (a signature says who wrote them, not that they are sane)."""
+    price = p.get("price")
+    try:
+        bad = (not isinstance(price, dict) or not is_amount(price.get("amount")) or not isinstance(price.get("currency"), str)
+               or not _referral_ok(p.get("referral"), True)
+               or p.get("kind") not in (PHYSICAL, INFORMATION)
+               or (p["kind"] == PHYSICAL and not is_count(p.get("inventory"), 0))
+               or ("minQuantity" in p and (not is_count(p["minQuantity"]) or p["minQuantity"] > MAX_QUANTITY))
+               or not is_amount(p.get("createdAt")) or not is_amount(p.get("expiresAt")) or p["expiresAt"] < p["createdAt"])
+    except (ArithmeticError, TypeError, KeyError, AttributeError):
+        bad = True
+    if bad:
+        raise ProtocolError("offer: a price, quantity, referral rate or date is out of range")
+    return p
+
+
+def check_checkout(p: dict) -> dict:
+    """The numbers in a checkout make sense and add up: quantities are whole and at least one, prices are
+    not negative, the total is what the lines and the shipping fee come to, the referral rate is within
+    the limit, and it does not claim to be valid for longer than a quote can be."""
+    items, total, ref = p.get("lineItems"), p.get("total"), p.get("referral")
+    ship = p.get("shipping")
+    fee = ship.get("fee", 0.0) if isinstance(ship, dict) else 0.0
+    try:
+        bad = (not isinstance(items, list) or not items or not isinstance(total, dict) or not isinstance(ref, dict)
+               or not (ship is None or isinstance(ship, dict))
+               or any(not isinstance(i, dict) or not is_count(i.get("quantity")) or i["quantity"] > MAX_QUANTITY
+                      or not is_amount(i.get("unitPrice")) or i.get("kind") not in (PHYSICAL, INFORMATION) for i in items)
+               or not is_amount(total.get("amount"), positive=True) or not isinstance(total.get("currency"), str)
+               or not is_amount(fee)
+               or abs(sum(i["unitPrice"] * i["quantity"] for i in items) + fee - total["amount"]) > 0.005 * len(items) + 0.005
+               or not _referral_ok(ref, False) or not isinstance(ref.get("chain"), list)
+               or len(ref["chain"]) > MAX_ENDORSEMENT_DEPTH or any(not isinstance(d, str) for d in ref["chain"])
+               or not is_amount(p.get("iat")) or not is_amount(p.get("exp"))
+               or not 0 < p["exp"] - p["iat"] <= MAX_CHECKOUT_TTL_S)
+    except (ArithmeticError, TypeError, KeyError, AttributeError):   # numbers too large to add up are not numbers we take
+        bad = True
+    if bad:
+        raise ProtocolError("checkout: a quantity, price, total, referral rate or date is out of range")
+    return p
 
 
 def _with_id(payload: dict, id_field: str) -> dict:
@@ -118,6 +190,9 @@ def make_offer(
     reply_to: str | None = None,
     ttl_hours: float = 48.0,
     sku: str | None = None,
+    min_quantity: int = 1,
+    about: dict | None = None,
+    trade: bool = False,
 ) -> tuple[str, dict]:
     if kind not in (PHYSICAL, INFORMATION):
         raise ProtocolError(f"unknown kind {kind!r}")
@@ -135,6 +210,17 @@ def make_offer(
     }
     if sku:
         payload["sku"] = sku
+    if int(min_quantity) > 1:  # wholesale: sold in lots, not to someone who wants one
+        payload["minQuantity"] = int(min_quantity)
+    if trade:  # an input for someone's production (raw material, a dataset): of no interest to end users
+        payload["trade"] = True
+    if about is not None:
+        if kind != INFORMATION:
+            raise ProtocolError("only information offers can be about another offer")
+        unknown = set(about) - set(ABOUT_FIELDS)
+        if unknown or not {"producer", "category", "score"} <= set(about):
+            raise ProtocolError(f"about needs producer, category, score; unknown fields {sorted(unknown)}")
+        payload["about"] = {**about, "score": round(float(about["score"]), 3)}
     if kind == PHYSICAL:
         payload["inventory"] = int(inventory)  # type: ignore[arg-type]
         payload["shipping"] = {"regions": list(ship_regions or []), "days": int(ship_days or 3)}
@@ -152,7 +238,7 @@ def make_offer(
 
 
 def verify_offer(token: str) -> dict:
-    return verify_signed("offer", token, "producer", "offerId")
+    return check_offer(verify_signed("offer", token, "producer", "offerId"))
 
 
 # --------------------------------------------------------------------------- #
@@ -247,29 +333,37 @@ def verify_intent(token: str) -> dict:
 
 
 def make_checkout(key: KeyPair, *, buyer: str, offer: dict, quantity: int, unit_price: float, escrow: str,
-                  referral_chain: list[str], region: str | None, round_idx: int, ttl_s: float = 3600) -> str:
+                  referral_chain: list[str], region: str | None, round_idx: int, ttl_s: float = 3600,
+                  pay_to: str | None = None) -> str:
     t = clock.now()
     ship_fee = 0.0
+    unit_price = round(unit_price, 2)   # the total is made of the unit price as it is written in the checkout
     subtotal = round(unit_price * quantity, 2)
     payload = {
-        "type": "agora.checkout", "checkoutId": str(uuid.uuid4()), "merchant": key.did, "buyer": buyer,
+        "type": "agora.checkout", "checkoutId": ids.new_id(), "merchant": key.did, "buyer": buyer,
         "lineItems": [{"offerId": offer["offerId"], "title": offer["title"], "category": offer["category"],
-                       "kind": offer["kind"], "quantity": quantity, "unitPrice": round(unit_price, 2)}],
+                       "kind": offer["kind"], "quantity": quantity, "unitPrice": unit_price}],
         "shipping": ({"region": region, "days": offer["shipping"]["days"], "fee": ship_fee}
                      if offer["kind"] == PHYSICAL else None),
         "total": {"amount": round(subtotal + ship_fee, 2), "currency": offer["price"]["currency"]},
         "escrow": escrow, "referral": {"bps": offer["referral"]["bps"], "chain": list(referral_chain)},
         "contentHash": offer.get("contentHash"), "round": round_idx, "iat": t, "exp": t + ttl_s,
     }
+    if pay_to and pay_to != key.did:
+        # where the seller's share goes: the account of the principal the selling agent works for, so an
+        # agent that both sells and buys spends from, and earns into, one account it cannot move money out of
+        payload["payTo"] = pay_to
     return make_signed("checkout", payload, key)
 
 
 def verify_checkout(token: str, merchant: str | None = None) -> dict:
-    p = verify_signed("checkout", token, "merchant")
+    p = check_checkout(verify_signed("checkout", token, "merchant"))
     if merchant is not None and p["merchant"] != merchant:
         raise ProtocolError("checkout signed by a different merchant")
     if p["exp"] < clock.now():
         raise ProtocolError("checkout expired")
+    if p["iat"] > clock.now() + MAX_CLOCK_SKEW_S:
+        raise ProtocolError("checkout dated in the future")
     return p
 
 
@@ -285,7 +379,8 @@ def checkout_hash(token: str) -> str:
 
 def make_interest_card(key: KeyPair, *, agent_url: str, kinds: list[str], categories: dict[str, float],
                        avoid: list[str], price_max: dict[str, float], max_per_day: int, region: str | None,
-                       disclosure: str = "public", ttl_hours: float = 72.0) -> str:
+                       disclosure: str = "public", ttl_hours: float = 72.0, max_quantity: int = 2,
+                       trade: bool = False) -> str:
     if disclosure not in DISCLOSURE:
         raise ProtocolError(f"unknown disclosure {disclosure!r}")
     t = clock.now()
@@ -293,12 +388,64 @@ def make_interest_card(key: KeyPair, *, agent_url: str, kinds: list[str], catego
                "categories": {c: round(float(w), 2) for c, w in sorted(categories.items())},
                "avoid": sorted(avoid), "priceMax": {c: round(float(p), 2) for c, p in sorted(price_max.items())},
                "maxPerDay": int(max_per_day), "region": region, "disclosure": disclosure,
+               "maxQuantity": max(1, int(max_quantity)),  # units bought at once: tells wholesalers who is a business
+               "trade": bool(trade),                      # buys inputs for its own production
                "issuedAt": t, "expiresAt": t + ttl_hours * 3600}
     return make_signed("interest", payload, key, "cardId")
 
 
 def verify_interest_card(token: str) -> dict:
     return verify_signed("interest", token, "agent", "cardId")
+
+
+# --------------------------------------------------------------------------- #
+# Capability card: what an agent can supply. Offers are supply that exists now;
+# a capability card is standing supply ("I make this, from this price, to order"),
+# so a buyer's agent can find a producer whose shelf is empty today. It is the
+# mirror of the interest card: one states latent demand, the other latent supply.
+# --------------------------------------------------------------------------- #
+
+
+def make_capability_card(key: KeyPair, *, agent_url: str, categories: dict[str, dict],
+                         regions: list[str] | None = None, ttl_hours: float = 72.0) -> str:
+    """categories: {category: {"kind", "priceFrom", "leadDays"?, "madeToOrder"?, "minQuantity"?, "advises"?}}
+
+    ``advises`` marks an information producer that answers "what do you recommend in this category?"
+    with test reports and endorsements (see agents/merchant.py, evidence queries)."""
+    cats: dict[str, dict] = {}
+    for cat, c in sorted(categories.items()):
+        if c.get("kind") not in (PHYSICAL, INFORMATION):
+            raise ProtocolError(f"capability {cat!r}: unknown kind {c.get('kind')!r}")
+        entry = {"kind": c["kind"], "priceFrom": round(float(c.get("priceFrom", 0.0)), 2),
+                 "leadDays": int(c.get("leadDays", 3)), "madeToOrder": bool(c.get("madeToOrder", False)),
+                 "minQuantity": max(1, int(c.get("minQuantity", 1)))}
+        if c.get("advises"):
+            entry["advises"] = True
+        if c.get("trade"):
+            entry["trade"] = True
+        cats[cat] = entry
+    t = clock.now()
+    payload = {"type": "agora.capability", "agent": key.did, "agentUrl": agent_url, "categories": cats,
+               "regions": sorted(regions or []), "issuedAt": t, "expiresAt": t + ttl_hours * 3600}
+    return make_signed("capability", payload, key, "capId")
+
+
+MAX_CAPABILITY_CATEGORIES = 12
+MAX_CAPABILITY_TTL_S = 7 * 86400
+
+
+def verify_capability_card(token: str) -> dict:
+    """A card claiming everything, or valid for ever, is refused: it would crowd out real producers
+    in every buyer's search at no cost to its author."""
+    p = verify_signed("capability", token, "agent", "capId")
+    if len(p["categories"]) > MAX_CAPABILITY_CATEGORIES:
+        raise ProtocolError("capability card lists too many categories")
+    if p["expiresAt"] - p["issuedAt"] > MAX_CAPABILITY_TTL_S + 1:
+        raise ProtocolError("capability card is valid for too long")
+    if p["issuedAt"] > clock.now() + MAX_CLOCK_SKEW_S:
+        # dated in the future, a card would outlive the limit above and block its author's later cards
+        raise ProtocolError("capability card is dated in the future")
+    return p
 
 
 # --------------------------------------------------------------------------- #

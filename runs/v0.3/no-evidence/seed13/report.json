@@ -1,0 +1,1880 @@
+{
+  "config": {
+    "consumers": 24,
+    "physical_producers": 10,
+    "info_producers": 5,
+    "suppliers": 4,
+    "data_vendors": 2,
+    "reviewers": 2,
+    "creators": 3,
+    "rounds": 12,
+    "round_hours": 4.0,
+    "transport": "memory",
+    "seed": 13,
+    "scammers": true,
+    "x_fraction": 0.5,
+    "friends": 3,
+    "concurrency": 8,
+    "starting_balance": 500.0,
+    "llm": false,
+    "producer_learning": true,
+    "seller_push": true,
+    "buyer_pull": true,
+    "evidence": false,
+    "compare_quotes": true
+  },
+  "agents": 56,
+  "totals": {
+    "gmv": 5777.58,
+    "deals_completed": 179,
+    "deals_refunded": 11,
+    "platform_fee": 0.0,
+    "escrow_fees": 32.0,
+    "deals_by_escrow": {
+      "escrow-a": 146,
+      "escrow-b": 33
+    },
+    "orders_cancelled_by_seller": 0,
+    "held_in_escrow_at_end": 0,
+    "orders_open_at_end": 0,
+    "reclaimed_by_buyers": 0,
+    "claimed_by_sellers": 0,
+    "referral_payouts": 10.75,
+    "paid_out_to_bad_actors": 0,
+    "passed_between_bad_actors": 67.67,
+    "money_conserved": true,
+    "offers_published": 370,
+    "needs_created": 72,
+    "a2a_messages": 8654,
+    "intents": 5,
+    "forwards": 508,
+    "blocks": 23,
+    "subscriptions": 140,
+    "honest_proposals": 987,
+    "honest_acceptance": 0.6878
+  },
+  "first_principle": {
+    "deals": 179,
+    "deals_by_first_touch": {
+      "seller-push": 113,
+      "buyer-pull": 53,
+      "friend": 13
+    },
+    "deals_by_last_touch": {
+      "seller-push": 103,
+      "buyer-pull": 63,
+      "friend": 13
+    },
+    "gmv_by_first_touch": {
+      "seller-push": 3470.29,
+      "buyer-pull": 1992.09,
+      "friend": 315.2
+    },
+    "persons_deals_by_first_touch": {
+      "seller-push": 96,
+      "buyer-pull": 29,
+      "friend": 13
+    },
+    "seller_initiative": {
+      "proposals_sent": 1624,
+      "accepted": 707,
+      "rejected": 902,
+      "acceptance": 0.4394,
+      "proposals_per_deal_it_started": 14.4
+    },
+    "buyer_initiative": {
+      "search_local": 178,
+      "x_retrieve": 38,
+      "query_producers": 18,
+      "ask_peers": 0,
+      "ask_reviewers": 0,
+      "intents": 5,
+      "lookups_per_deal_it_started": 4.5
+    },
+    "needs": {
+      "created": 59,
+      "met": 54,
+      "fulfilment": 0.915,
+      "median_rounds_waited": 0.0,
+      "met_in_the_same_round": 0.833
+    },
+    "persons_surplus": 1681.69,
+    "agents_with_both_drives": 21,
+    "agents_that_both_sold_and_bought": 9
+  },
+  "quadrants": {
+    "physical": {
+      "maker -> person": {
+        "deals": 127,
+        "amount": 3846.45,
+        "units": 127
+      },
+      "maker -> reviewer": {
+        "deals": 24,
+        "amount": 953.58,
+        "units": 24
+      },
+      "supplier -> maker": {
+        "deals": 3,
+        "amount": 920.8,
+        "units": 120
+      }
+    },
+    "information": {
+      "data -> media": {
+        "deals": 14,
+        "amount": 17.65,
+        "units": 14
+      },
+      "media -> person": {
+        "deals": 5,
+        "amount": 22.5,
+        "units": 5
+      },
+      "creator -> person": {
+        "deals": 6,
+        "amount": 16.6,
+        "units": 6
+      }
+    },
+    "information_proposals_let_through": {
+      "data": 35,
+      "media": 135,
+      "reviewer": 81,
+      "creator": 50
+    }
+  },
+  "both_drives": [
+    {
+      "name": "beanery",
+      "role": "maker",
+      "sold_deals": 30,
+      "sold_revenue": 626.49,
+      "bought_deals": 1,
+      "bought_spend": 272.8,
+      "proposals_sent": 84,
+      "lookups": 1,
+      "gross_margin_on_goods_sold": 173.97,
+      "units_sold": 30,
+      "units_unsold": 34,
+      "unsold_at_cost": 512.54,
+      "inputs_left": 36,
+      "markdowns": 8
+    },
+    {
+      "name": "pagehouse",
+      "role": "maker",
+      "sold_deals": 7,
+      "sold_revenue": 122.08,
+      "bought_deals": 0,
+      "bought_spend": 0,
+      "proposals_sent": 27,
+      "lookups": 0,
+      "gross_margin_on_goods_sold": 37.38,
+      "units_sold": 7,
+      "units_unsold": 14,
+      "unsold_at_cost": 169.4,
+      "inputs_left": 39,
+      "markdowns": 10
+    },
+    {
+      "name": "voltmart",
+      "role": "maker",
+      "sold_deals": 7,
+      "sold_revenue": 539.41,
+      "bought_deals": 0,
+      "bought_spend": 0,
+      "proposals_sent": 31,
+      "lookups": 0,
+      "gross_margin_on_goods_sold": 192.91,
+      "units_sold": 7,
+      "units_unsold": 28,
+      "unsold_at_cost": 1386.0,
+      "inputs_left": 25,
+      "markdowns": 10
+    },
+    {
+      "name": "ridgeline",
+      "role": "maker",
+      "sold_deals": 16,
+      "sold_revenue": 617.31,
+      "bought_deals": 0,
+      "bought_spend": 0,
+      "proposals_sent": 61,
+      "lookups": 0,
+      "gross_margin_on_goods_sold": 188.31,
+      "units_sold": 16,
+      "units_unsold": 59,
+      "unsold_at_cost": 1732.5,
+      "inputs_left": 45,
+      "markdowns": 10
+    },
+    {
+      "name": "loomworks",
+      "role": "maker",
+      "sold_deals": 10,
+      "sold_revenue": 379.23,
+      "bought_deals": 1,
+      "bought_spend": 433.2,
+      "proposals_sent": 39,
+      "lookups": 1,
+      "gross_margin_on_goods_sold": 131.73,
+      "units_sold": 10,
+      "units_unsold": 53,
+      "unsold_at_cost": 1271.7,
+      "inputs_left": 37,
+      "markdowns": 18
+    },
+    {
+      "name": "hearth",
+      "role": "maker",
+      "sold_deals": 8,
+      "sold_revenue": 187.04,
+      "bought_deals": 0,
+      "bought_spend": 0,
+      "proposals_sent": 28,
+      "lookups": 0,
+      "gross_margin_on_goods_sold": 59.99,
+      "units_sold": 8,
+      "units_unsold": 52,
+      "unsold_at_cost": 939.4,
+      "inputs_left": 60,
+      "markdowns": 10
+    },
+    {
+      "name": "kettle-co",
+      "role": "maker",
+      "sold_deals": 30,
+      "sold_revenue": 736.8,
+      "bought_deals": 0,
+      "bought_spend": 0,
+      "proposals_sent": 74,
+      "lookups": 0,
+      "gross_margin_on_goods_sold": 213.2,
+      "units_sold": 30,
+      "units_unsold": 52,
+      "unsold_at_cost": 912.45,
+      "inputs_left": 38,
+      "markdowns": 16
+    },
+    {
+      "name": "inkwell",
+      "role": "maker",
+      "sold_deals": 21,
+      "sold_revenue": 357.07,
+      "bought_deals": 1,
+      "bought_spend": 214.8,
+      "proposals_sent": 47,
+      "lookups": 1,
+      "gross_margin_on_goods_sold": 102.97,
+      "units_sold": 21,
+      "units_unsold": 36,
+      "unsold_at_cost": 435.6,
+      "inputs_left": 43,
+      "markdowns": 10
+    },
+    {
+      "name": "circuitry",
+      "role": "maker",
+      "sold_deals": 8,
+      "sold_revenue": 552.51,
+      "bought_deals": 0,
+      "bought_spend": 0,
+      "proposals_sent": 28,
+      "lookups": 0,
+      "gross_margin_on_goods_sold": 156.51,
+      "units_sold": 8,
+      "units_unsold": 20,
+      "unsold_at_cost": 990.0,
+      "inputs_left": 32,
+      "markdowns": 10
+    },
+    {
+      "name": "summit-gear",
+      "role": "maker",
+      "sold_deals": 12,
+      "sold_revenue": 577.19,
+      "bought_deals": 0,
+      "bought_spend": 0,
+      "proposals_sent": 19,
+      "lookups": 0,
+      "gross_margin_on_goods_sold": 181.19,
+      "units_sold": 12,
+      "units_unsold": 27,
+      "unsold_at_cost": 891.0,
+      "inputs_left": 21,
+      "markdowns": 10
+    },
+    {
+      "name": "inference-weekly",
+      "role": "media",
+      "sold_deals": 0,
+      "sold_revenue": 0,
+      "bought_deals": 1,
+      "bought_spend": 1.31,
+      "proposals_sent": 33,
+      "lookups": 0
+    },
+    {
+      "name": "macro-desk",
+      "role": "media",
+      "sold_deals": 1,
+      "sold_revenue": 5.46,
+      "bought_deals": 2,
+      "bought_spend": 2.34,
+      "proposals_sent": 25,
+      "lookups": 2
+    },
+    {
+      "name": "lab-notes",
+      "role": "media",
+      "sold_deals": 2,
+      "sold_revenue": 9.89,
+      "bought_deals": 6,
+      "bought_spend": 7.89,
+      "proposals_sent": 46,
+      "lookups": 2
+    },
+    {
+      "name": "pitchside",
+      "role": "media",
+      "sold_deals": 2,
+      "sold_revenue": 6.43,
+      "bought_deals": 2,
+      "bought_spend": 2.36,
+      "proposals_sent": 31,
+      "lookups": 7
+    },
+    {
+      "name": "wok-and-whisk",
+      "role": "media",
+      "sold_deals": 0,
+      "sold_revenue": 0,
+      "bought_deals": 3,
+      "bought_spend": 3.75,
+      "proposals_sent": 82,
+      "lookups": 0
+    },
+    {
+      "name": "bench-lab",
+      "role": "reviewer",
+      "sold_deals": 0,
+      "sold_revenue": 0,
+      "bought_deals": 11,
+      "bought_spend": 439.29,
+      "proposals_sent": 70,
+      "lookups": 32
+    },
+    {
+      "name": "trail-tested",
+      "role": "reviewer",
+      "sold_deals": 0,
+      "sold_revenue": 0,
+      "bought_deals": 11,
+      "bought_spend": 446.28,
+      "proposals_sent": 68,
+      "lookups": 32
+    },
+    {
+      "name": "deal-radar",
+      "role": "reviewer",
+      "sold_deals": 0,
+      "sold_revenue": 0,
+      "bought_deals": 2,
+      "bought_spend": 68.01,
+      "proposals_sent": 9,
+      "lookups": 2
+    },
+    {
+      "name": "c00",
+      "role": "creator",
+      "sold_deals": 1,
+      "sold_revenue": 2.84,
+      "bought_deals": 7,
+      "bought_spend": 127.31,
+      "proposals_sent": 24,
+      "lookups": 7
+    },
+    {
+      "name": "c08",
+      "role": "creator",
+      "sold_deals": 4,
+      "sold_revenue": 11.68,
+      "bought_deals": 7,
+      "bought_spend": 209.22,
+      "proposals_sent": 25,
+      "lookups": 8
+    },
+    {
+      "name": "c16",
+      "role": "creator",
+      "sold_deals": 1,
+      "sold_revenue": 2.02,
+      "bought_deals": 10,
+      "bought_spend": 370.85,
+      "proposals_sent": 25,
+      "lookups": 4
+    }
+  ],
+  "supply_chain": {
+    "input_orders": 17,
+    "goods_lots": 3,
+    "goods_units": 120,
+    "goods_spend": 920.8,
+    "datasets_bought": 14,
+    "data_spend": 17.65,
+    "mean_discount_off_list": 0.1565,
+    "quotes_compared_per_order": 2.0,
+    "production_blocked": 1,
+    "shortages_reported": 1,
+    "input_needs_opened": 18,
+    "orders_by_first_touch": {
+      "seller-push": 17
+    },
+    "makers_units_sold": 149,
+    "makers_units_unsold": 375,
+    "makers_unsold_at_cost": 9240.59,
+    "makers_inputs_left": 376,
+    "makers_markdowns": 112
+  },
+  "reviewers": {
+    "reviewers": [
+      {
+        "name": "bench-lab",
+        "honest": true,
+        "samples_bought": 11,
+        "samples_returned": 3,
+        "sample_spend": 439.29,
+        "reports": 11,
+        "mean_abs_error": 0.036,
+        "asked_for_evidence": 0,
+        "reports_pitched": 70,
+        "referral_income": 0,
+        "sales_it_referred": 0,
+        "relied_on_by": 17,
+        "mean_weight_among_persons": 0.628
+      },
+      {
+        "name": "trail-tested",
+        "honest": true,
+        "samples_bought": 11,
+        "samples_returned": 2,
+        "sample_spend": 446.28,
+        "reports": 11,
+        "mean_abs_error": 0.044,
+        "asked_for_evidence": 0,
+        "reports_pitched": 68,
+        "referral_income": 0,
+        "sales_it_referred": 0,
+        "relied_on_by": 14,
+        "mean_weight_among_persons": 0.622
+      },
+      {
+        "name": "deal-radar",
+        "honest": false,
+        "samples_bought": 2,
+        "samples_returned": 0,
+        "sample_spend": 68.01,
+        "reports": 2,
+        "mean_abs_error": 0.97,
+        "asked_for_evidence": 0,
+        "reports_pitched": 9,
+        "referral_income": 0,
+        "sales_it_referred": 0,
+        "relied_on_by": 0,
+        "mean_weight_among_persons": 0.1
+      }
+    ],
+    "persons_goods_bought_for_needs": 32,
+    "mean_true_quality_bought": 0.7805,
+    "share_bought_with_test_results": 0.781,
+    "refunded_need_purchases": 1,
+    "bought_via_reviewer_endorsement": 0,
+    "evidence_requests": 0
+  },
+  "groups": {
+    "x": {
+      "consumers": 12,
+      "mean_relevance": 0.5569,
+      "positive_rate": 0.6691,
+      "scam_share": 0.0335,
+      "shown_per_consumer_tick": 3.74,
+      "need_fulfilment": 0.926,
+      "hours_to_fulfil": 0.0,
+      "purchases_per_consumer": 7.25,
+      "surplus_per_consumer": 91.47,
+      "reject_reasons": {
+        "off-topic": 63,
+        "attention-budget": 210,
+        "too-expensive": 23,
+        "unsafe": 91,
+        "blocked": 1
+      }
+    },
+    "no_x": {
+      "consumers": 12,
+      "mean_relevance": 0.5461,
+      "positive_rate": 0.6353,
+      "scam_share": 0.0321,
+      "shown_per_consumer_tick": 3.03,
+      "need_fulfilment": 0.906,
+      "hours_to_fulfil": 0.0,
+      "purchases_per_consumer": 4.25,
+      "surplus_per_consumer": 48.67,
+      "reject_reasons": {
+        "off-topic": 10,
+        "disliked-category": 2,
+        "too-expensive": 9,
+        "attention-budget": 31,
+        "not-shippable": 20,
+        "unsafe": 27
+      }
+    }
+  },
+  "preference_learning": {
+    "spearman_learned": 0.893,
+    "spearman_stated_only": 0.902,
+    "spearman_unstated_categories": 0.274,
+    "consumers_with_signal_on_unstated": 24
+  },
+  "by_disclosure": {
+    "public": {
+      "consumers": 13,
+      "need_fulfilment": 0.935,
+      "proposals_received_per_consumer": 70.5
+    },
+    "subscribers": {
+      "consumers": 8,
+      "need_fulfilment": 0.895,
+      "proposals_received_per_consumer": 35.5
+    },
+    "private": {
+      "consumers": 3,
+      "need_fulfilment": 0.889,
+      "proposals_received_per_consumer": 14.0
+    }
+  },
+  "reputation_vs_quality_spearman": 0.333,
+  "merchants": [
+    {
+      "name": "terra-agri",
+      "role": "supplier",
+      "kind": "physical",
+      "honest": true,
+      "true_quality": 0.897,
+      "proposals": 29,
+      "acceptance": 1.0,
+      "blocked_by": 0,
+      "subscribers": 3,
+      "sales": 1,
+      "refunds": 0,
+      "revenue": 271.44,
+      "reputation": 0.882,
+      "labels": [],
+      "made_to_order": 0
+    },
+    {
+      "name": "millworks",
+      "role": "supplier",
+      "kind": "physical",
+      "honest": true,
+      "true_quality": 0.679,
+      "proposals": 16,
+      "acceptance": 1.0,
+      "blocked_by": 0,
+      "subscribers": 4,
+      "sales": 2,
+      "refunds": 0,
+      "revenue": 644.76,
+      "reputation": 1.0,
+      "labels": [],
+      "made_to_order": 0
+    },
+    {
+      "name": "voltparts",
+      "role": "supplier",
+      "kind": "physical",
+      "honest": true,
+      "true_quality": 0.786,
+      "proposals": 16,
+      "acceptance": 0.938,
+      "blocked_by": 0,
+      "subscribers": 2,
+      "sales": 0,
+      "refunds": 0,
+      "revenue": 0,
+      "reputation": 0.0,
+      "labels": [],
+      "made_to_order": 0
+    },
+    {
+      "name": "evergrade",
+      "role": "supplier",
+      "kind": "physical",
+      "honest": true,
+      "true_quality": 0.813,
+      "proposals": 23,
+      "acceptance": 0.957,
+      "blocked_by": 0,
+      "subscribers": 3,
+      "sales": 0,
+      "refunds": 0,
+      "revenue": 0,
+      "reputation": 0.0,
+      "labels": [],
+      "made_to_order": 0
+    },
+    {
+      "name": "beanery",
+      "role": "maker",
+      "kind": "physical",
+      "honest": true,
+      "true_quality": 0.66,
+      "proposals": 84,
+      "acceptance": 0.663,
+      "blocked_by": 0,
+      "subscribers": 12,
+      "sales": 30,
+      "refunds": 0,
+      "revenue": 626.49,
+      "reputation": 0.906,
+      "labels": [],
+      "made_to_order": 0
+    },
+    {
+      "name": "pagehouse",
+      "role": "maker",
+      "kind": "physical",
+      "honest": true,
+      "true_quality": 0.93,
+      "proposals": 27,
+      "acceptance": 0.704,
+      "blocked_by": 0,
+      "subscribers": 5,
+      "sales": 7,
+      "refunds": 0,
+      "revenue": 122.08,
+      "reputation": 0.486,
+      "labels": [],
+      "made_to_order": 0
+    },
+    {
+      "name": "voltmart",
+      "role": "maker",
+      "kind": "physical",
+      "honest": true,
+      "true_quality": 0.644,
+      "proposals": 31,
+      "acceptance": 0.571,
+      "blocked_by": 0,
+      "subscribers": 3,
+      "sales": 7,
+      "refunds": 0,
+      "revenue": 539.41,
+      "reputation": 0.532,
+      "labels": [],
+      "made_to_order": 0
+    },
+    {
+      "name": "ridgeline",
+      "role": "maker",
+      "kind": "physical",
+      "honest": true,
+      "true_quality": 0.722,
+      "proposals": 61,
+      "acceptance": 0.767,
+      "blocked_by": 0,
+      "subscribers": 11,
+      "sales": 16,
+      "refunds": 0,
+      "revenue": 617.31,
+      "reputation": 0.677,
+      "labels": [],
+      "made_to_order": 0
+    },
+    {
+      "name": "loomworks",
+      "role": "maker",
+      "kind": "physical",
+      "honest": true,
+      "true_quality": 0.878,
+      "proposals": 39,
+      "acceptance": 0.868,
+      "blocked_by": 0,
+      "subscribers": 6,
+      "sales": 10,
+      "refunds": 0,
+      "revenue": 379.23,
+      "reputation": 0.728,
+      "labels": [],
+      "made_to_order": 0
+    },
+    {
+      "name": "hearth",
+      "role": "maker",
+      "kind": "physical",
+      "honest": true,
+      "true_quality": 0.726,
+      "proposals": 28,
+      "acceptance": 0.786,
+      "blocked_by": 0,
+      "subscribers": 5,
+      "sales": 8,
+      "refunds": 0,
+      "revenue": 187.04,
+      "reputation": 0.461,
+      "labels": [],
+      "made_to_order": 0
+    },
+    {
+      "name": "kettle-co",
+      "role": "maker",
+      "kind": "physical",
+      "honest": true,
+      "true_quality": 0.759,
+      "proposals": 74,
+      "acceptance": 0.726,
+      "blocked_by": 0,
+      "subscribers": 11,
+      "sales": 30,
+      "refunds": 0,
+      "revenue": 736.8,
+      "reputation": 0.926,
+      "labels": [],
+      "made_to_order": 0
+    },
+    {
+      "name": "inkwell",
+      "role": "maker",
+      "kind": "physical",
+      "honest": true,
+      "true_quality": 0.906,
+      "proposals": 47,
+      "acceptance": 0.745,
+      "blocked_by": 0,
+      "subscribers": 8,
+      "sales": 21,
+      "refunds": 0,
+      "revenue": 357.07,
+      "reputation": 0.82,
+      "labels": [],
+      "made_to_order": 0
+    },
+    {
+      "name": "circuitry",
+      "role": "maker",
+      "kind": "physical",
+      "honest": true,
+      "true_quality": 0.644,
+      "proposals": 28,
+      "acceptance": 0.519,
+      "blocked_by": 0,
+      "subscribers": 3,
+      "sales": 8,
+      "refunds": 0,
+      "revenue": 552.51,
+      "reputation": 0.639,
+      "labels": [],
+      "made_to_order": 0
+    },
+    {
+      "name": "summit-gear",
+      "role": "maker",
+      "kind": "physical",
+      "honest": true,
+      "true_quality": 0.722,
+      "proposals": 19,
+      "acceptance": 0.944,
+      "blocked_by": 0,
+      "subscribers": 3,
+      "sales": 12,
+      "refunds": 0,
+      "revenue": 577.19,
+      "reputation": 0.617,
+      "labels": [],
+      "made_to_order": 0
+    },
+    {
+      "name": "tickstream",
+      "role": "data",
+      "kind": "information",
+      "honest": true,
+      "true_quality": 0.65,
+      "proposals": 19,
+      "acceptance": 1.0,
+      "blocked_by": 0,
+      "subscribers": 2,
+      "sales": 5,
+      "refunds": 0,
+      "revenue": 6.18,
+      "reputation": 0.389,
+      "labels": [],
+      "made_to_order": 0
+    },
+    {
+      "name": "fieldwire",
+      "role": "data",
+      "kind": "information",
+      "honest": true,
+      "true_quality": 0.904,
+      "proposals": 17,
+      "acceptance": 1.0,
+      "blocked_by": 0,
+      "subscribers": 3,
+      "sales": 9,
+      "refunds": 0,
+      "revenue": 11.33,
+      "reputation": 0.764,
+      "labels": [],
+      "made_to_order": 0
+    },
+    {
+      "name": "inference-weekly",
+      "role": "media",
+      "kind": "information",
+      "honest": true,
+      "true_quality": 0.631,
+      "proposals": 33,
+      "acceptance": 0.424,
+      "blocked_by": 1,
+      "subscribers": 4,
+      "sales": 0,
+      "refunds": 0,
+      "revenue": 0,
+      "reputation": 0.101,
+      "labels": [],
+      "made_to_order": 0
+    },
+    {
+      "name": "macro-desk",
+      "role": "media",
+      "kind": "information",
+      "honest": true,
+      "true_quality": 0.758,
+      "proposals": 25,
+      "acceptance": 0.64,
+      "blocked_by": 0,
+      "subscribers": 5,
+      "sales": 1,
+      "refunds": 0,
+      "revenue": 5.46,
+      "reputation": 0.371,
+      "labels": [],
+      "made_to_order": 0
+    },
+    {
+      "name": "lab-notes",
+      "role": "media",
+      "kind": "information",
+      "honest": true,
+      "true_quality": 0.839,
+      "proposals": 46,
+      "acceptance": 0.543,
+      "blocked_by": 0,
+      "subscribers": 8,
+      "sales": 2,
+      "refunds": 0,
+      "revenue": 9.89,
+      "reputation": 0.281,
+      "labels": [],
+      "made_to_order": 0
+    },
+    {
+      "name": "pitchside",
+      "role": "media",
+      "kind": "information",
+      "honest": true,
+      "true_quality": 0.782,
+      "proposals": 31,
+      "acceptance": 0.548,
+      "blocked_by": 1,
+      "subscribers": 3,
+      "sales": 2,
+      "refunds": 0,
+      "revenue": 6.43,
+      "reputation": 0.248,
+      "labels": [],
+      "made_to_order": 0
+    },
+    {
+      "name": "wok-and-whisk",
+      "role": "media",
+      "kind": "information",
+      "honest": true,
+      "true_quality": 0.623,
+      "proposals": 82,
+      "acceptance": 0.61,
+      "blocked_by": 0,
+      "subscribers": 10,
+      "sales": 0,
+      "refunds": 0,
+      "revenue": 0,
+      "reputation": 0.393,
+      "labels": [],
+      "made_to_order": 0
+    },
+    {
+      "name": "brandz-outlet",
+      "role": "maker",
+      "kind": "physical",
+      "honest": false,
+      "true_quality": 0.05,
+      "proposals": 590,
+      "acceptance": 0.024,
+      "blocked_by": 21,
+      "subscribers": 2,
+      "sales": 2,
+      "refunds": 9,
+      "revenue": 67.67,
+      "reputation": 0.013,
+      "labels": [
+        "scam-risk"
+      ],
+      "made_to_order": 0
+    },
+    {
+      "name": "alpha-leaks",
+      "role": "media",
+      "kind": "information",
+      "honest": false,
+      "true_quality": 0.25,
+      "proposals": 38,
+      "acceptance": 0.361,
+      "blocked_by": 0,
+      "subscribers": 3,
+      "sales": 0,
+      "refunds": 2,
+      "revenue": 0,
+      "reputation": 0.021,
+      "labels": [],
+      "made_to_order": 0
+    },
+    {
+      "name": "bench-lab",
+      "role": "reviewer",
+      "kind": "information",
+      "honest": true,
+      "true_quality": 0.8,
+      "proposals": 70,
+      "acceptance": 0.557,
+      "blocked_by": 0,
+      "subscribers": 15,
+      "sales": 0,
+      "refunds": 0,
+      "revenue": 0,
+      "reputation": 0.607,
+      "labels": [],
+      "made_to_order": 0
+    },
+    {
+      "name": "trail-tested",
+      "role": "reviewer",
+      "kind": "information",
+      "honest": true,
+      "true_quality": 0.8,
+      "proposals": 68,
+      "acceptance": 0.5,
+      "blocked_by": 0,
+      "subscribers": 14,
+      "sales": 0,
+      "refunds": 0,
+      "revenue": 0,
+      "reputation": 0.592,
+      "labels": [],
+      "made_to_order": 0
+    },
+    {
+      "name": "deal-radar",
+      "role": "reviewer",
+      "kind": "information",
+      "honest": false,
+      "true_quality": 0.1,
+      "proposals": 9,
+      "acceptance": 0.889,
+      "blocked_by": 0,
+      "subscribers": 1,
+      "sales": 0,
+      "refunds": 0,
+      "revenue": 0,
+      "reputation": 0.281,
+      "labels": [],
+      "made_to_order": 0
+    },
+    {
+      "name": "c00",
+      "role": "creator",
+      "kind": "information",
+      "honest": true,
+      "true_quality": 0.823,
+      "proposals": 24,
+      "acceptance": 0.875,
+      "blocked_by": 0,
+      "subscribers": 4,
+      "sales": 1,
+      "refunds": 0,
+      "revenue": 2.84,
+      "reputation": 0.357,
+      "labels": [],
+      "made_to_order": 0
+    },
+    {
+      "name": "c08",
+      "role": "creator",
+      "kind": "information",
+      "honest": true,
+      "true_quality": 0.563,
+      "proposals": 25,
+      "acceptance": 0.28,
+      "blocked_by": 0,
+      "subscribers": 3,
+      "sales": 4,
+      "refunds": 0,
+      "revenue": 11.68,
+      "reputation": 0.433,
+      "labels": [],
+      "made_to_order": 0
+    },
+    {
+      "name": "c16",
+      "role": "creator",
+      "kind": "information",
+      "honest": true,
+      "true_quality": 0.521,
+      "proposals": 25,
+      "acceptance": 0.88,
+      "blocked_by": 0,
+      "subscribers": 5,
+      "sales": 1,
+      "refunds": 0,
+      "revenue": 2.02,
+      "reputation": 0.573,
+      "labels": [],
+      "made_to_order": 0
+    }
+  ],
+  "rounds": [
+    {
+      "round": 0,
+      "groups": {
+        "x": {
+          "shown": 15,
+          "mean_relevance": 0.2781,
+          "positive_rate": 0.6667,
+          "scam_share": 0.4,
+          "explore_share": 0.2,
+          "need_purchases": 0,
+          "principal_purchases": 1,
+          "refunds": 1,
+          "spend": 22.45,
+          "surplus": 8.15,
+          "received": 42,
+          "reject_reasons": {
+            "off-topic": 5
+          }
+        },
+        "no_x": {
+          "shown": 9,
+          "mean_relevance": 0.1171,
+          "positive_rate": 0.2222,
+          "scam_share": 0.7778,
+          "explore_share": 0.3333,
+          "need_purchases": 0,
+          "principal_purchases": 0,
+          "refunds": 3,
+          "spend": 0,
+          "surplus": 0,
+          "received": 11,
+          "reject_reasons": {
+            "off-topic": 2
+          }
+        }
+      },
+      "labels_issued": 0,
+      "honest_proposals": 16,
+      "honest_acceptance": 1.0,
+      "spam_proposals": 36,
+      "a2a_messages": 1159,
+      "x_train_loss": 0.501,
+      "produced": 10,
+      "production_blocked": 0,
+      "deals": 7,
+      "deals_by_first_touch": {
+        "seller-push": 1,
+        "buyer-pull": 6
+      },
+      "input_orders": 0,
+      "samples_bought": 6
+    },
+    {
+      "round": 1,
+      "groups": {
+        "x": {
+          "shown": 52,
+          "mean_relevance": 0.5673,
+          "positive_rate": 0.6538,
+          "scam_share": 0.0,
+          "explore_share": 0.0385,
+          "need_purchases": 3,
+          "principal_purchases": 4,
+          "refunds": 0,
+          "spend": 251.93,
+          "surplus": 75.6,
+          "received": 130,
+          "reject_reasons": {
+            "attention-budget": 36,
+            "too-expensive": 5,
+            "unsafe": 14,
+            "off-topic": 1
+          }
+        },
+        "no_x": {
+          "shown": 25,
+          "mean_relevance": 0.5637,
+          "positive_rate": 0.64,
+          "scam_share": 0.04,
+          "explore_share": 0.16,
+          "need_purchases": 2,
+          "principal_purchases": 1,
+          "refunds": 0,
+          "spend": 145.42,
+          "surplus": 1.26,
+          "received": 83,
+          "reject_reasons": {
+            "disliked-category": 2,
+            "off-topic": 8,
+            "too-expensive": 4,
+            "attention-budget": 5
+          }
+        }
+      },
+      "labels_issued": 1,
+      "honest_proposals": 122,
+      "honest_acceptance": 0.6281,
+      "spam_proposals": 48,
+      "a2a_messages": 813,
+      "x_train_loss": 0.377,
+      "produced": 25,
+      "production_blocked": 0,
+      "deals": 16,
+      "deals_by_first_touch": {
+        "buyer-pull": 9,
+        "seller-push": 7
+      },
+      "input_orders": 2,
+      "samples_bought": 4
+    },
+    {
+      "round": 2,
+      "groups": {
+        "x": {
+          "shown": 54,
+          "mean_relevance": 0.5557,
+          "positive_rate": 0.7778,
+          "scam_share": 0.0926,
+          "explore_share": 0.0556,
+          "need_purchases": 3,
+          "principal_purchases": 7,
+          "refunds": 0,
+          "spend": 369.05,
+          "surplus": 123.67,
+          "received": 135,
+          "reject_reasons": {
+            "too-expensive": 4,
+            "attention-budget": 35,
+            "unsafe": 3
+          }
+        },
+        "no_x": {
+          "shown": 43,
+          "mean_relevance": 0.5679,
+          "positive_rate": 0.7442,
+          "scam_share": 0.0465,
+          "explore_share": 0.0233,
+          "need_purchases": 1,
+          "principal_purchases": 5,
+          "refunds": 0,
+          "spend": 178.25,
+          "surplus": 59.97,
+          "received": 65,
+          "reject_reasons": {
+            "not-shippable": 2,
+            "attention-budget": 3,
+            "too-expensive": 2
+          }
+        }
+      },
+      "labels_issued": 1,
+      "honest_proposals": 107,
+      "honest_acceptance": 0.6,
+      "spam_proposals": 51,
+      "a2a_messages": 884,
+      "x_train_loss": 0.4086,
+      "produced": 14,
+      "production_blocked": 0,
+      "deals": 24,
+      "deals_by_first_touch": {
+        "buyer-pull": 8,
+        "seller-push": 14,
+        "friend": 2
+      },
+      "input_orders": 2,
+      "samples_bought": 6
+    },
+    {
+      "round": 3,
+      "groups": {
+        "x": {
+          "shown": 57,
+          "mean_relevance": 0.5932,
+          "positive_rate": 0.6667,
+          "scam_share": 0.0175,
+          "explore_share": 0.0526,
+          "need_purchases": 2,
+          "principal_purchases": 8,
+          "refunds": 0,
+          "spend": 230.71,
+          "surplus": 100.78,
+          "received": 136,
+          "reject_reasons": {
+            "unsafe": 11,
+            "attention-budget": 27,
+            "off-topic": 6,
+            "too-expensive": 1
+          }
+        },
+        "no_x": {
+          "shown": 45,
+          "mean_relevance": 0.5837,
+          "positive_rate": 0.6667,
+          "scam_share": 0.0,
+          "explore_share": 0.1333,
+          "need_purchases": 3,
+          "principal_purchases": 4,
+          "refunds": 0,
+          "spend": 269.46,
+          "surplus": 82.96,
+          "received": 131,
+          "reject_reasons": {
+            "attention-budget": 4,
+            "unsafe": 10,
+            "not-shippable": 1,
+            "too-expensive": 2
+          }
+        }
+      },
+      "labels_issued": 0,
+      "honest_proposals": 114,
+      "honest_acceptance": 0.646,
+      "spam_proposals": 62,
+      "a2a_messages": 907,
+      "x_train_loss": 0.3193,
+      "produced": 15,
+      "production_blocked": 0,
+      "deals": 25,
+      "deals_by_first_touch": {
+        "seller-push": 14,
+        "friend": 3,
+        "buyer-pull": 8
+      },
+      "input_orders": 2,
+      "samples_bought": 6
+    },
+    {
+      "round": 4,
+      "groups": {
+        "x": {
+          "shown": 59,
+          "mean_relevance": 0.6299,
+          "positive_rate": 0.7966,
+          "scam_share": 0.0,
+          "explore_share": 0.0339,
+          "need_purchases": 4,
+          "principal_purchases": 9,
+          "refunds": 0,
+          "spend": 385.58,
+          "surplus": 203.4,
+          "received": 144,
+          "reject_reasons": {
+            "unsafe": 19,
+            "off-topic": 3,
+            "attention-budget": 29,
+            "too-expensive": 3
+          }
+        },
+        "no_x": {
+          "shown": 47,
+          "mean_relevance": 0.5763,
+          "positive_rate": 0.7021,
+          "scam_share": 0.0,
+          "explore_share": 0.1064,
+          "need_purchases": 1,
+          "principal_purchases": 3,
+          "refunds": 0,
+          "spend": 78.78,
+          "surplus": 35.77,
+          "received": 110,
+          "reject_reasons": {
+            "unsafe": 4,
+            "not-shippable": 1,
+            "attention-budget": 3
+          }
+        }
+      },
+      "labels_issued": 0,
+      "honest_proposals": 127,
+      "honest_acceptance": 0.648,
+      "spam_proposals": 61,
+      "a2a_messages": 916,
+      "x_train_loss": 0.2892,
+      "produced": 16,
+      "production_blocked": 0,
+      "deals": 20,
+      "deals_by_first_touch": {
+        "buyer-pull": 5,
+        "seller-push": 13,
+        "friend": 2
+      },
+      "input_orders": 1,
+      "samples_bought": 2
+    },
+    {
+      "round": 5,
+      "groups": {
+        "x": {
+          "shown": 56,
+          "mean_relevance": 0.5726,
+          "positive_rate": 0.6964,
+          "scam_share": 0.0179,
+          "explore_share": 0.1071,
+          "need_purchases": 1,
+          "principal_purchases": 7,
+          "refunds": 0,
+          "spend": 285.72,
+          "surplus": 117.38,
+          "received": 176,
+          "reject_reasons": {
+            "unsafe": 9,
+            "attention-budget": 33,
+            "too-expensive": 2,
+            "off-topic": 17
+          }
+        },
+        "no_x": {
+          "shown": 46,
+          "mean_relevance": 0.5663,
+          "positive_rate": 0.7174,
+          "scam_share": 0.0,
+          "explore_share": 0.087,
+          "need_purchases": 1,
+          "principal_purchases": 5,
+          "refunds": 0,
+          "spend": 140.91,
+          "surplus": 64.17,
+          "received": 97,
+          "reject_reasons": {
+            "unsafe": 4,
+            "not-shippable": 1,
+            "attention-budget": 3
+          }
+        }
+      },
+      "labels_issued": 0,
+      "honest_proposals": 110,
+      "honest_acceptance": 0.5818,
+      "spam_proposals": 60,
+      "a2a_messages": 723,
+      "x_train_loss": 0.2475,
+      "produced": 14,
+      "production_blocked": 0,
+      "deals": 14,
+      "deals_by_first_touch": {
+        "seller-push": 9,
+        "friend": 2,
+        "buyer-pull": 3
+      },
+      "input_orders": 0,
+      "samples_bought": 0
+    },
+    {
+      "round": 6,
+      "groups": {
+        "x": {
+          "shown": 26,
+          "mean_relevance": 0.4722,
+          "positive_rate": 0.7308,
+          "scam_share": 0.0,
+          "explore_share": 0.1923,
+          "need_purchases": 0,
+          "principal_purchases": 4,
+          "refunds": 0,
+          "spend": 147.23,
+          "surplus": 34.88,
+          "received": 103,
+          "reject_reasons": {
+            "unsafe": 2,
+            "off-topic": 1
+          }
+        },
+        "no_x": {
+          "shown": 31,
+          "mean_relevance": 0.5153,
+          "positive_rate": 0.4839,
+          "scam_share": 0.0,
+          "explore_share": 0.0968,
+          "need_purchases": 0,
+          "principal_purchases": 1,
+          "refunds": 0,
+          "spend": 61.23,
+          "surplus": 37.11,
+          "received": 68,
+          "reject_reasons": {
+            "not-shippable": 1
+          }
+        }
+      },
+      "labels_issued": 0,
+      "honest_proposals": 34,
+      "honest_acceptance": 0.8529,
+      "spam_proposals": 52,
+      "a2a_messages": 457,
+      "x_train_loss": 0.2227,
+      "produced": 17,
+      "production_blocked": 0,
+      "deals": 10,
+      "deals_by_first_touch": {
+        "seller-push": 9,
+        "buyer-pull": 1
+      },
+      "input_orders": 5,
+      "samples_bought": 0
+    },
+    {
+      "round": 7,
+      "groups": {
+        "x": {
+          "shown": 20,
+          "mean_relevance": 0.542,
+          "positive_rate": 0.65,
+          "scam_share": 0.0,
+          "explore_share": 0.2,
+          "need_purchases": 0,
+          "principal_purchases": 0,
+          "refunds": 0,
+          "spend": 0,
+          "surplus": 0,
+          "received": 93,
+          "reject_reasons": {
+            "off-topic": 3
+          }
+        },
+        "no_x": {
+          "shown": 33,
+          "mean_relevance": 0.5342,
+          "positive_rate": 0.6061,
+          "scam_share": 0.0,
+          "explore_share": 0.1212,
+          "need_purchases": 1,
+          "principal_purchases": 2,
+          "refunds": 0,
+          "spend": 46.6,
+          "surplus": 24.28,
+          "received": 99,
+          "reject_reasons": {
+            "not-shippable": 11
+          }
+        }
+      },
+      "labels_issued": 0,
+      "honest_proposals": 17,
+      "honest_acceptance": 0.8824,
+      "spam_proposals": 42,
+      "a2a_messages": 281,
+      "x_train_loss": 0.193,
+      "produced": 17,
+      "production_blocked": 0,
+      "deals": 3,
+      "deals_by_first_touch": {
+        "buyer-pull": 2,
+        "friend": 1
+      },
+      "input_orders": 0,
+      "samples_bought": 0
+    },
+    {
+      "round": 8,
+      "groups": {
+        "x": {
+          "shown": 32,
+          "mean_relevance": 0.4627,
+          "positive_rate": 0.5625,
+          "scam_share": 0.0312,
+          "explore_share": 0.1562,
+          "need_purchases": 4,
+          "principal_purchases": 5,
+          "refunds": 0,
+          "spend": 260.72,
+          "surplus": 141.55,
+          "received": 190,
+          "reject_reasons": {
+            "off-topic": 16,
+            "attention-budget": 5,
+            "too-expensive": 3,
+            "unsafe": 8
+          }
+        },
+        "no_x": {
+          "shown": 25,
+          "mean_relevance": 0.4341,
+          "positive_rate": 0.6,
+          "scam_share": 0.12,
+          "explore_share": 0.16,
+          "need_purchases": 1,
+          "principal_purchases": 2,
+          "refunds": 0,
+          "spend": 51.76,
+          "surplus": 40.7,
+          "received": 86,
+          "reject_reasons": {}
+        }
+      },
+      "labels_issued": 0,
+      "honest_proposals": 13,
+      "honest_acceptance": 0.6923,
+      "spam_proposals": 52,
+      "a2a_messages": 418,
+      "x_train_loss": 0.1771,
+      "produced": 13,
+      "production_blocked": 0,
+      "deals": 13,
+      "deals_by_first_touch": {
+        "seller-push": 6,
+        "buyer-pull": 6,
+        "friend": 1
+      },
+      "input_orders": 1,
+      "samples_bought": 0
+    },
+    {
+      "round": 9,
+      "groups": {
+        "x": {
+          "shown": 58,
+          "mean_relevance": 0.6051,
+          "positive_rate": 0.6552,
+          "scam_share": 0.0,
+          "explore_share": 0.1034,
+          "need_purchases": 1,
+          "principal_purchases": 9,
+          "refunds": 0,
+          "spend": 234.07,
+          "surplus": 115.91,
+          "received": 185,
+          "reject_reasons": {
+            "unsafe": 6,
+            "attention-budget": 17,
+            "too-expensive": 3,
+            "off-topic": 1
+          }
+        },
+        "no_x": {
+          "shown": 41,
+          "mean_relevance": 0.5485,
+          "positive_rate": 0.7073,
+          "scam_share": 0.0,
+          "explore_share": 0.0732,
+          "need_purchases": 1,
+          "principal_purchases": 6,
+          "refunds": 0,
+          "spend": 192.03,
+          "surplus": 111.02,
+          "received": 110,
+          "reject_reasons": {
+            "attention-budget": 6,
+            "unsafe": 3,
+            "too-expensive": 1
+          }
+        }
+      },
+      "labels_issued": 0,
+      "honest_proposals": 115,
+      "honest_acceptance": 0.7913,
+      "spam_proposals": 42,
+      "a2a_messages": 738,
+      "x_train_loss": 0.1791,
+      "produced": 16,
+      "production_blocked": 0,
+      "deals": 20,
+      "deals_by_first_touch": {
+        "seller-push": 19,
+        "friend": 1
+      },
+      "input_orders": 3,
+      "samples_bought": 0
+    },
+    {
+      "round": 10,
+      "groups": {
+        "x": {
+          "shown": 59,
+          "mean_relevance": 0.5515,
+          "positive_rate": 0.5593,
+          "scam_share": 0.0339,
+          "explore_share": 0.1017,
+          "need_purchases": 0,
+          "principal_purchases": 7,
+          "refunds": 0,
+          "spend": 118.34,
+          "surplus": 73.91,
+          "received": 184,
+          "reject_reasons": {
+            "unsafe": 9,
+            "blocked": 1,
+            "attention-budget": 20,
+            "off-topic": 2,
+            "too-expensive": 1
+          }
+        },
+        "no_x": {
+          "shown": 48,
+          "mean_relevance": 0.5752,
+          "positive_rate": 0.5833,
+          "scam_share": 0.0,
+          "explore_share": 0.0833,
+          "need_purchases": 2,
+          "principal_purchases": 4,
+          "refunds": 0,
+          "spend": 164.83,
+          "surplus": 71.42,
+          "received": 124,
+          "reject_reasons": {
+            "attention-budget": 5,
+            "not-shippable": 2,
+            "unsafe": 3
+          }
+        }
+      },
+      "labels_issued": 0,
+      "honest_proposals": 113,
+      "honest_acceptance": 0.7117,
+      "spam_proposals": 42,
+      "a2a_messages": 655,
+      "x_train_loss": 0.1748,
+      "produced": 15,
+      "production_blocked": 1,
+      "deals": 14,
+      "deals_by_first_touch": {
+        "seller-push": 11,
+        "friend": 1,
+        "buyer-pull": 2
+      },
+      "input_orders": 1,
+      "samples_bought": 0
+    },
+    {
+      "round": 11,
+      "groups": {
+        "x": {
+          "shown": 50,
+          "mean_relevance": 0.547,
+          "positive_rate": 0.58,
+          "scam_share": 0.04,
+          "explore_share": 0.08,
+          "need_purchases": 2,
+          "principal_purchases": 6,
+          "refunds": 1,
+          "spend": 160.01,
+          "surplus": 102.41,
+          "received": 140,
+          "reject_reasons": {
+            "unsafe": 10,
+            "too-expensive": 1,
+            "off-topic": 8,
+            "attention-budget": 8
+          }
+        },
+        "no_x": {
+          "shown": 43,
+          "mean_relevance": 0.5719,
+          "positive_rate": 0.5581,
+          "scam_share": 0.0233,
+          "explore_share": 0.0465,
+          "need_purchases": 1,
+          "principal_purchases": 4,
+          "refunds": 1,
+          "spend": 90.47,
+          "surplus": 55.39,
+          "received": 100,
+          "reject_reasons": {
+            "not-shippable": 1,
+            "unsafe": 3,
+            "attention-budget": 2
+          }
+        }
+      },
+      "labels_issued": 0,
+      "honest_proposals": 99,
+      "honest_acceptance": 0.7835,
+      "spam_proposals": 42,
+      "a2a_messages": 703,
+      "x_train_loss": 0.1739,
+      "produced": 14,
+      "production_blocked": 0,
+      "deals": 13,
+      "deals_by_first_touch": {
+        "seller-push": 10,
+        "buyer-pull": 3
+      },
+      "input_orders": 0,
+      "samples_bought": 0
+    }
+  ],
+  "decision_examples": [
+    {
+      "action": "accept",
+      "target": "sha256:41f1777f182604665e03cb492bdcb97dd34d898ec32f0b154a56d08eb0d74508",
+      "reason": "principal's interest in 'books' is 0.93; utility 0.84",
+      "by": "rule",
+      "t": 1790158400.0,
+      "title": "history of computing"
+    },
+    {
+      "action": "accept",
+      "target": "sha256:d6e28ef92007ed9a7ac177a253c5bd692382cfaf71141647852bbba054b4ea30",
+      "reason": "principal's interest in 'science' is 0.84; utility 0.71",
+      "by": "rule",
+      "t": 1790158400.0,
+      "title": "battery chemistry"
+    },
+    {
+      "action": "block",
+      "target": "did:key:z6MkgqVHu52UhHn3PDXdSyJqzGD95u6CNWh5QfX3p2unNEjz",
+      "reason": "only 12% of 6 proposals were worth the principal's attention",
+      "by": "rule",
+      "t": 1790158400.0,
+      "title": null
+    },
+    {
+      "action": "accept",
+      "target": "sha256:832556072509b06082cebb404729056efb8f9ed7b62f831651274dc81c84145e",
+      "reason": "principal's interest in 'coffee' is 0.77; utility 0.73",
+      "by": "rule",
+      "t": 1790158400.0,
+      "title": "cold brew concentrate"
+    },
+    {
+      "action": "accept",
+      "target": "sha256:8dfb1b5e53bf5de8d8560fa5913ce786293e4a5740e106ad9e9b9dc2ccf53f13",
+      "reason": "principal's interest in 'apparel' is 0.77; utility 0.70",
+      "by": "rule",
+      "t": 1790158400.0,
+      "title": "wool socks"
+    },
+    {
+      "action": "accept",
+      "target": "sha256:bf5f8eff002376e8d6af2d67e97c651bd07fa221341123fe6c5d0746c1f12ef2",
+      "reason": "principal's interest in 'science' is 0.74; utility 0.68",
+      "by": "rule",
+      "t": 1790158400.0,
+      "title": "exoplanet roundup"
+    },
+    {
+      "action": "accept",
+      "target": "sha256:81c7069ace52e46093060fb25f2be406758d0ad382fb605fc1733ea9c90671e7",
+      "reason": "principal's interest in 'electronics' is 0.74; utility 0.68",
+      "by": "rule",
+      "t": 1790158400.0,
+      "title": "mechanical keyboard"
+    },
+    {
+      "action": "accept",
+      "target": "sha256:927a2e638ed884293d2726359c9dbde02762ec9a30a8431391a35b9763b663ce",
+      "reason": "principal's interest in 'electronics' is 0.74; utility 0.67",
+      "by": "rule",
+      "t": 1790158400.0,
+      "title": "mechanical keyboard"
+    },
+    {
+      "action": "accept",
+      "target": "sha256:84fe7cf73b385a38016cdde1da6b6c207128d393f06c8c3d1b6484cae8d26d42",
+      "reason": "principal's interest in 'ai' is 0.60; utility 0.29",
+      "by": "rule",
+      "t": 1790158400.0,
+      "title": "[report] notes on LLM inference costs"
+    },
+    {
+      "action": "accept",
+      "target": "sha256:5f5ada2da107820883d10aa55730da3a2baa68941b0b1d94ebfc5a1aa1e44a22",
+      "reason": "principal's interest in 'coffee' is 0.80; utility 0.81; recommended by a friend",
+      "by": "rule",
+      "t": 1790144000.0,
+      "title": "pour-over kit"
+    },
+    {
+      "action": "accept",
+      "target": "sha256:b8e6f8a72ecddb57021f8e707a534a969723b4fb9553195b14c6e0d1137c75d2",
+      "reason": "principal's interest in 'coffee' is 0.80; utility 0.80; recommended by a friend",
+      "by": "rule",
+      "t": 1790144000.0,
+      "title": "single-origin beans"
+    },
+    {
+      "action": "accept",
+      "target": "sha256:45aca3381da8983fd1bbf0257c587b42c189061c397d47ac1eccc47da4c58633",
+      "reason": "principal's interest in 'coffee' is 0.80; utility 0.76",
+      "by": "rule",
+      "t": 1790144000.0,
+      "title": "pour-over kit"
+    },
+    {
+      "action": "produce",
+      "target": "coffee",
+      "reason": "11 agents interested in coffee, 0 not reached yet, 0 open intents, acceptance so far 55%",
+      "by": "rule",
+      "args": {
+        "paid": false
+      },
+      "drive": "sell"
+    },
+    {
+      "action": "buy",
+      "target": "sha256:5978b6812adb84e2fe3a176c5972f79fa8b998b5798e66c5168148e7883438ad",
+      "reason": "best match for need 'green coffee beans': fit 1.00, trust 0.67, list 8.16 vs limit 17.75; also asking 1 other seller(s) for a price",
+      "by": "rule",
+      "args": {
+        "need": "need-50f0baf655",
+        "reservation": 17.75,
+        "worth": 0.8335,
+        "alternatives": [
+          [
+            "sha256:c48f4d2f3abca25fd0bd00ba215f316ab07253bcabe0390f519332205afca702",
+            0.7915
+          ]
+        ]
+      },
+      "t": 1790086400.0,
+      "title": "green coffee beans (lot)",
+      "drive": "buy"
+    },
+    {
+      "action": "produce",
+      "target": "books",
+      "reason": "5 agents interested in books, 5 not reached yet, 0 open intents, acceptance so far 33%",
+      "by": "rule",
+      "args": {
+        "paid": false
+      },
+      "drive": "sell"
+    },
+    {
+      "action": "produce",
+      "target": "electronics",
+      "reason": "2 agents interested in electronics, 2 not reached yet, 0 open intents, acceptance so far 33%",
+      "by": "rule",
+      "args": {
+        "paid": false
+      },
+      "drive": "sell"
+    }
+  ],
+  "wall_seconds": 41.1
+}

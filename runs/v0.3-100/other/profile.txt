@@ -1,0 +1,21 @@
+100 agents, 3 rounds, memory transport, seed 7, under cProfile (which slows everything about 2x)
+setup 12.2s, rounds 33.3s, profiled time 45.4s, A2A messages 6031
+signature verifications: 76710 calls, 8.5s = 19% of the time
+signatures made:         5833 calls, 0.3s = 1% of the time
+canonical JSON (JCS):    1915034 calls, cumulative 11.2s = 25% of the time
+ObjectStore.add (a node taking in a signed object: verify, hash, index): 192743 calls, cumulative 18.0s = 40% of the time
+signature verifications per A2A message: 12.7
+
+ncalls  tottime  percall  cumtime  percall filename:lineno(function)
+    76710    8.521    0.000    8.521    0.000 {method 'verify' of 'cryptography.hazmat.bindings._rust.openssl.ed25519.Ed25519PublicKey' objects}
+  2504828    2.284    0.000    5.484    0.000 /usr/local/lib/python3.13/json/__init__.py:185(dumps)
+1915034/65733    2.154    0.000   11.183    0.000 /home/claude/work/freeze4/agora/crypto.py:101(_jcs)
+11241981/11218435    1.387    0.000    1.513    0.000 {built-in method builtins.isinstance}
+   252065    1.313    0.000    1.313    0.000 /usr/local/lib/python3.13/json/decoder.py:351(raw_decode)
+1765563/800178    1.205    0.000    9.931    0.000 /home/claude/work/freeze4/agora/crypto.py:118(<genexpr>)
+  2504828    1.063    0.000    2.821    0.000 /usr/local/lib/python3.13/json/encoder.py:185(encode)
+    18589    0.989    0.000    0.989    0.000 /usr/local/lib/python3.13/json/encoder.py:207(iterencode)
+  2471154    0.983    0.000    0.983    0.000 {method 'encode' of 'str' objects}
+979757/561980    0.761    0.000   10.251    0.000 {method 'join' of 'str' objects}
+    76710    0.525    0.000    0.607    0.000 /home/claude/work/freeze4/agora/crypto.py:54(b58decode)
+313136/312795    0.517    0.000    1.566    0.000 {built-in method builtins.sorted}

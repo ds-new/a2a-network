@@ -13,8 +13,6 @@ from __future__ import annotations
 import math
 from collections import defaultdict
 
-import networkx as nx
-
 
 def known_for(engagements: dict[str, dict[str, float]], seed: int = 0, min_sim: float = 0.05) -> dict[str, int]:
     """engagements: consumer -> {producer: weight}. Returns producer -> cluster id."""
@@ -29,6 +27,8 @@ def known_for(engagements: dict[str, dict[str, float]], seed: int = 0, min_sim: 
         for i, (p, wp) in enumerate(items):
             for q, wq in items[i + 1:]:
                 pair_dot[(p, q)] += wp * wq
+    import networkx as nx  # noqa: PLC0415  heavy, and only this function needs it: an agent that never clusters never loads it
+
     g = nx.Graph()
     g.add_nodes_from(by_producer)
     for (p, q), dot in pair_dot.items():

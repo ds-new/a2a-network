@@ -1,4 +1,5 @@
-"""Visibility filtering (cf. ``visibility-filtering/rules/registry.rs``).
+"""Visibility filtering (cf. ``visibility-filtering/rules/levels.rs`` TIMELINE_HOME, with the rules in
+``rules/author_rules.rs`` and ``rules/tweet_rules.rs``; there is no ``rules/registry.rs`` in x-algorithm).
 
 Ranking decides order; visibility decides whether an item may be shown at all.
 Verdicts: ALLOW, NOTICE, INTERSTITIAL, DROP. Rules run in order and the first

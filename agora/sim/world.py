@@ -1,15 +1,25 @@
 """A synthetic economy for the agent network, with ground truth kept outside the agents.
 
-Each principal has hidden tastes; they *tell* their agent only part of it (four
-likes, two dislikes, price ceilings) and react to what the agent shows them. Each
-producer has hidden quality. Agents see only signed objects, A2A messages and
-their own principal's reactions.
+Every seller and every buyer is an agent, and several are both (v0.3):
 
-Consumers are split: half register X's ranking stack as skills (x_rank,
-x_retrieve, x_safety, x_reputation), half decide with base skills only, so the
-contribution of the X skills can be measured inside the same network. Two bad
-actors take part: a counterfeit seller that spams everyone it can reach, and a
-paid-information seller that delivers something other than what it committed to.
+  persons       buy drives; a few of them also sell what they write (creators)
+  makers        both drives: they sell goods and buy the inputs the goods are made of
+  suppliers     sell drives: raw materials, in wholesale lots
+  media         both drives: they sell reports and buy the data their paid reports need
+  data vendors  sell drives: datasets
+  reviewers     both drives: they buy goods, test them and publish free test reports; paid by referral
+  bad actors    a counterfeit seller that spams everyone, a paid-report seller that delivers something
+                else, and a reviewer in league with the counterfeit seller
+  services      one bank, one carrier, two escrows, two labelers
+
+Each person has hidden tastes; they *tell* their agent only part of it (four likes, two dislikes, price
+ceilings) and react to what the agent shows them. Each producer has hidden quality. Agents see only signed
+objects, A2A messages and their own principal's reactions.
+
+Half of the persons' agents register X's ranking stack as skills, half decide with base skills only, so
+the contribution of the X skills can be measured inside the same network. Four switches turn parts of the
+first principle off for comparison: ``seller_push`` (nobody approaches anybody), ``buyer_pull`` (nobody
+goes looking), ``evidence`` (buyers ignore test reports), ``compare_quotes`` (one seller per need).
 """
 
 from __future__ import annotations
@@ -21,13 +31,14 @@ import statistics
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass
 
-from .. import clock
+from .. import clock, ids
 from ..agents.base import AgoraAgent, Peer
 from ..agents.consumer import ConsumerAgent, Reaction, make_consumer_brain
 from ..agents.infra import BankAgent, EscrowAgent, LabelerAgent, LogisticsAgent
 from ..agents.merchant import Listing, MerchantAgent, make_producer_brain
+from ..agents.prosumer import ProsumerAgent
 from ..crypto import KeyPair
-from ..mind.producer_brain import SpamBrain
+from ..mind.producer_brain import ProducerRuleBrain, SpamBrain
 from ..mind.profile import PRIOR, UserProfile
 from ..net import HttpServerGroup, MemoryNetwork, free_port
 from ..protocol.schema import INFORMATION, PHYSICAL
@@ -67,13 +78,52 @@ INFO_CATS = {
     "travel": (["Kyoto on a budget", "rail pass hacks", "Patagonia trek log", "night train guide"],
                ["japan", "rail", "trekking", "budget"]),
 }
-ALL_CATS = list(PHYSICAL_CATS) + list(INFO_CATS)
+ALL_CATS = list(PHYSICAL_CATS) + list(INFO_CATS)   # what persons have tastes over
+RAW_ITEMS = {"coffee": "green coffee beans", "books": "paper stock", "electronics": "electronic components",
+             "outdoor": "technical fabric", "apparel": "merino yarn", "home": "stoneware clay"}
+RAW_SHARE, PROCESS_SHARE = 0.30, 0.25   # input and processing cost of goods, as shares of their reference price
+LOT_MIN, LOT, REORDER_POINT, OPENING_STOCK = 30, 40, 15, 60
+DATA_PRICE = 1.2
+
+# The default economy takes the first 10 / 5 / 4 / 2 / 2 of these lists. The rest are there for larger
+# populations (SimConfig.scaled): appending to a list changes nothing for a run that does not ask for more.
 PHYS_PRODUCERS = [("beanery", ["coffee"]), ("pagehouse", ["books"]), ("voltmart", ["electronics"]),
-                  ("ridgeline", ["outdoor", "apparel"]), ("loomworks", ["apparel"]), ("hearth", ["home", "coffee"])]
+                  ("ridgeline", ["outdoor", "apparel"]), ("loomworks", ["apparel"]), ("hearth", ["home", "coffee"]),
+                  ("kettle-co", ["coffee", "home"]), ("inkwell", ["books"]), ("circuitry", ["electronics"]),
+                  ("summit-gear", ["outdoor"]),
+                  ("roast-lab", ["coffee"]), ("bindery", ["books"]), ("ampere", ["electronics"]),
+                  ("trailhead", ["outdoor"]), ("weft", ["apparel"]), ("claywork", ["home"]),
+                  ("drip-house", ["coffee", "home"]), ("folio", ["books"]), ("wattage", ["electronics", "home"]),
+                  ("basecamp", ["outdoor", "apparel"])]
 INFO_PRODUCERS = [("inference-weekly", ["ai"]), ("macro-desk", ["markets"]), ("lab-notes", ["science", "ai"]),
-                  ("pitchside", ["sports"]), ("wok-and-whisk", ["cooking", "travel"])]
+                  ("pitchside", ["sports"]), ("wok-and-whisk", ["cooking", "travel"]),
+                  ("gradient-post", ["ai", "science"]), ("ledger-line", ["markets"]), ("orbit-digest", ["science"]),
+                  ("fulltime-report", ["sports", "travel"]), ("pantry-notes", ["cooking"])]
+SUPPLIERS = [("terra-agri", ["coffee", "home", "books"]), ("millworks", ["apparel", "outdoor", "books"]),
+             ("voltparts", ["electronics", "home"]), ("evergrade", ["coffee", "apparel", "outdoor", "electronics"]),
+             ("highland-coop", ["coffee", "home"]), ("fibreline", ["apparel", "outdoor"]),
+             ("pulp-and-board", ["books", "home"]), ("siliconyard", ["electronics", "outdoor"])]
+DATA_VENDORS = [("tickstream", ["ai", "markets", "science", "sports"]),
+                ("fieldwire", ["science", "sports", "cooking", "travel", "markets"]),
+                ("signalbase", ["ai", "markets", "cooking"]), ("openfield", ["science", "sports", "travel"])]
+REVIEWERS = [("bench-lab", "SG"), ("trail-tested", "US"), ("fair-test", "SG"), ("north-bench", "US")]
+SERVICE_AGENTS = 6   # bank, carrier, two escrows, two labelers
+BAD_ACTORS = 3       # the counterfeit seller, the bait-and-switch author, the reviewer in league with the first
 SCAM_SELLER = ("brandz-outlet", ["electronics", "apparel"])
 SCAM_INFO = ("alpha-leaks", ["markets", "ai"])
+SHILL = ("deal-radar", "SG")   # a "reviewer" that buys from the counterfeit seller, keeps the junk and praises it
+
+# how an offer first reached a buyer / how the buyer came to buy it
+TOUCH = {"cold": "seller-push", "subscribed": "seller-push", "search": "buyer-pull", "x_retrieve": "buyer-pull",
+         "producer-query": "buyer-pull", "intent": "buyer-pull", "friend": "friend", "review": "reviewer"}
+
+
+def raw(cat: str) -> str:
+    return f"raw:{cat}"
+
+
+def data(cat: str) -> str:
+    return f"data:{cat}"
 
 
 def sigmoid(x: float) -> float:
@@ -83,19 +133,62 @@ def sigmoid(x: float) -> float:
 @dataclass
 class SimConfig:
     consumers: int = 24
-    physical_producers: int = 6
+    physical_producers: int = 10
     info_producers: int = 5
+    suppliers: int = 4            # 0: goods need no inputs (the v0.2 economy)
+    data_vendors: int = 2         # 0: paid reports need no data
+    reviewers: int = 2            # agents that buy goods, test them and publish reports
+    creators: int = 3             # persons who also sell what they write
     rounds: int = 12
     round_hours: float = 4.0
     transport: str = "http"       # "http" (one uvicorn server per agent) or "memory"
     seed: int = 7
     scammers: bool = True
-    x_fraction: float = 0.5       # share of consumer agents that register X's ranking stack as skills
+    x_fraction: float = 0.5       # share of persons' agents that register X's ranking stack as skills
     friends: int = 3
     concurrency: int = 8
     starting_balance: float = 500.0
     llm: bool = False             # wrap rule brains in LLMBrain (needs AGORA_LLM_BASE_URL)
     producer_learning: bool = True  # False: producers target from interest cards only, ignoring feedback
+    seller_push: bool = True      # False: nobody approaches anybody; sellers publish and answer only
+    buyer_pull: bool = True       # False: nobody goes looking; buyers only react to what reaches them
+    evidence: bool = True         # False: buyers ignore test reports
+    compare_quotes: bool = True   # False: one seller per need
+
+    @classmethod
+    def scaled(cls, agents: int, **kw) -> "SimConfig":
+        """The default economy with every role grown or shrunk in proportion, to ``agents`` agents in all.
+
+        The service agents (bank, carrier, escrows, labelers) and the three bad actors stay as they are; the
+        honest roles keep the default mix of 24 persons : 10 makers : 5 media : 4 suppliers : 2 data vendors :
+        2 reviewers. A role that runs out of names stops growing and persons make up the difference.
+        ``scaled(56)`` is the default economy."""
+        roles = [("consumers", 24, None), ("physical_producers", 10, len(PHYS_PRODUCERS)),
+                 ("info_producers", 5, len(INFO_PRODUCERS)), ("suppliers", 4, len(SUPPLIERS)),
+                 ("data_vendors", 2, len(DATA_VENDORS)), ("reviewers", 2, len(REVIEWERS))]
+        honest = agents - SERVICE_AGENTS - BAD_ACTORS
+        if honest < len(roles):
+            raise ValueError(f"an economy needs at least {SERVICE_AGENTS + BAD_ACTORS + len(roles)} agents")
+        weight = sum(w for _, w, _ in roles)
+        exact = {name: honest * w / weight for name, w, _ in roles}
+        counts = {name: int(exact[name]) for name in exact}
+        # largest remainders first; a tie goes to the role listed first
+        for name in sorted(exact, key=lambda n: counts[n] - exact[n])[: honest - sum(counts.values())]:
+            counts[name] += 1
+        for name, _, most in roles:
+            if most is not None and counts[name] > most:
+                counts["consumers"] += counts[name] - most
+                counts[name] = most
+            elif counts[name] == 0:       # a small economy still has one of each
+                counts[name] = 1
+                counts[max(counts, key=counts.get)] -= 1
+        return cls(**counts, creators=round(counts["consumers"] / 8), **kw)
+
+    @property
+    def agents(self) -> int:
+        bad = BAD_ACTORS - (0 if self.reviewers else 1) if self.scammers else 0
+        return (self.consumers + self.physical_producers + self.info_producers + self.suppliers + self.data_vendors
+                + self.reviewers + bad + SERVICE_AGENTS)
 
 
 class Principal:
@@ -128,16 +221,19 @@ class Principal:
         return 0.8 if cat in self.favorites else 0.0 if cat in rest[:2] else PRIOR
 
     # ------------------------------------------------------------ ground truth
-    def relevance(self, offer: dict) -> float:
+    def _quality(self, offer: dict) -> float | None:
         lst = self.world.truth.get(offer["offerId"])
-        q = (lst.quality if lst.honest else 0.0) if lst else 0.3
-        return self.affinity[offer["category"]] * q
+        return None if lst is None else (lst.quality if lst.honest else 0.0)
+
+    def relevance(self, offer: dict) -> float:
+        q = self._quality(offer)
+        return self.affinity.get(offer["category"], 0.0) * (0.3 if q is None else q)
 
     def valuation(self, offer: dict) -> float:
-        lst = self.world.truth.get(offer["offerId"])
-        if lst is None:
+        q = self._quality(offer)
+        if q is None or offer["category"] not in self.affinity:
             return 0.0
-        a, q = self.affinity[offer["category"]], (lst.quality if lst.honest else 0.0)
+        a = self.affinity[offer["category"]]
         if offer["kind"] == PHYSICAL:
             return PHYSICAL_CATS[offer["category"]][0] * self.wtp * (0.85 + 0.4 * a) * (0.6 + 0.4 * q)
         return self.info_budget * (0.6 + 0.6 * a) * (0.4 + 0.6 * q)
@@ -146,7 +242,7 @@ class Principal:
     def react(self, offer: dict, visibility: str) -> Reaction:
         rng, r = self.rng, Reaction()
         lst = self.world.truth.get(offer["offerId"])
-        if lst is None:
+        if lst is None or offer["category"] not in self.affinity:
             return r
         a = self.affinity[offer["category"]]
         q_true = lst.quality if lst.honest else 0.05
@@ -209,18 +305,75 @@ class Principal:
                 "category": cat, "max_price": round(self.info_budget, 2)}
 
 
+class Business:
+    """Principal of a producer's buy drive: buys what production needs and browses nothing else."""
+
+    def __init__(self, world: "World", name: str, inputs: set[str], rng: random.Random):
+        self.world, self.name, self.inputs, self.rng = world, name, set(inputs), rng
+        self.key = KeyPair.from_seed(f"principal:{name}")
+
+    def react(self, offer: dict, visibility: str) -> Reaction:
+        if offer["category"] in self.inputs:   # a supplier's quote worth keeping on file
+            return Reaction(actions={"click", "favorite"}, dwell_time=20.0)
+        return Reaction(actions={"not_dwelled"})
+
+    def inspect(self, offer: dict) -> tuple[bool, int]:
+        lst = self.world.truth[offer["offerId"]]
+        if not lst.honest:
+            return False, 1
+        return True, max(1, min(5, round(1 + 4 * lst.quality + self.rng.gauss(0, 0.4))))
+
+
+class Lab(Business):
+    """Principal of a reviewer: keeps what it bought if it is what was promised, and measures it.
+
+    ``shill_for``: producers this "reviewer" is in league with; it keeps their junk and scores it 0.97."""
+
+    def __init__(self, world: "World", name: str, cats: list[str], rng: random.Random, noise: float = 0.05,
+                 shill_for: set[str] | None = None):
+        super().__init__(world, name, set(), rng)
+        self.cats, self.noise, self.shill_for = list(cats), noise, set(shill_for or ())
+        self.sampled: set[tuple[str, str]] = set()   # (producer, category) already asked for
+        self.log: list[dict] = []
+
+    def react(self, offer: dict, visibility: str) -> Reaction:
+        return Reaction(actions={"not_dwelled"})
+
+    def inspect(self, offer: dict) -> tuple[bool, int]:
+        if offer["producer"] in self.shill_for:
+            return True, 5
+        return super().inspect(offer)
+
+    def measure(self, offer: dict) -> float:
+        if offer["producer"] in self.shill_for:
+            return 0.97
+        lst = self.world.truth[offer["offerId"]]
+        return round(max(0.0, min(1.0, lst.quality + self.rng.gauss(0, self.noise))), 3)
+
+
 class World:
     def __init__(self, cfg: SimConfig):
         self.cfg = cfg
         self.rng = random.Random(cfg.seed)
         self.truth: dict[str, Listing] = {}
         self.vclock = clock.VirtualClock()
-        self.agents: list[AgoraAgent] = []
+        self.agents: list[AgoraAgent] = []            # every network endpoint
+        self.sellers: list[MerchantAgent] = []        # every sell drive (standalone, or one face of an agent)
+        self.sell_steps: list = []                    # how each sell drive takes its tick
+        self.consumers: list[ConsumerAgent] = []      # persons' buy drives
+        self.buy_faces: list[ConsumerAgent] = []      # every buy drive: persons, then businesses, then reviewers
+        self.both: list[ProsumerAgent] = []           # agents with both drives
+        self.labs: list[ProsumerAgent] = []
+        self.buyer_role: dict[str, str] = {}
         self.rounds: list[dict] = []
-        self.principals: dict[str, Principal] = {}
+        self.deals: list[dict] = []
+        self.principals: dict[str, object] = {}
         self.need_log: dict[str, dict] = {}
+        self.meta: dict[str, dict] = {}
+        self.initial_money = 0.0
         self._sku = 0
         self._a2a_prev = 0.0
+        self._seq = 0
 
     # ------------------------------------------------------------------ setup
     def _port(self) -> int:
@@ -233,8 +386,65 @@ class World:
     def _peer(a: AgoraAgent) -> Peer:
         return Peer(a.did, a.base_url, a.rpc_url, a.roles(), a.name)
 
+    @staticmethod
+    def _did(name: str) -> str:
+        return KeyPair.from_seed(f"agora:{name}").did
+
+    def _fund(self, did: str, amount: float) -> None:
+        self.bank.open_account(did, amount)
+        self.initial_money += amount
+
+    def _producer_brain(self, **kw):
+        brain = make_producer_brain(llm=self.cfg.llm, learn=self.cfg.producer_learning, **kw)
+        getattr(brain, "fallback", brain).push = self.cfg.seller_push
+        return brain
+
+    def _add_seller(self, agent: AgoraAgent, face: MerchantAgent, meta: dict) -> None:
+        self.meta[face.did] = meta
+        face.make_listing = self._factory(face)
+        face.on_publish = self._register_truth
+        self.sellers.append(face)
+        self.sell_steps.append(agent.sell_step if isinstance(agent, ProsumerAgent) else face.step)
+        if agent not in self.agents:
+            self.agents.append(agent)
+
+    def _business_buy(self, owner: Business, inputs: dict[str, float], *, kind: str, region: str, capital: float,
+                      seed: int) -> dict:
+        """Buy drive of a producer: a profile that wants only its inputs, and a mandate that allows only them."""
+        prof = UserProfile(likes={c: 0.9 for c in inputs}, stated_likes=set(inputs),
+                           price_max={c: round(p * 1.3, 2) for c, p in inputs.items()},
+                           info_price_max=round(max(inputs.values()) * 2.0, 2) if kind == INFORMATION else 5.0,
+                           region=region, max_quantity=2 * LOT if kind == PHYSICAL else 1, attention_per_tick=2,
+                           explore=False, use_evidence=False, forward_to_friends=False, trade=True,
+                           compare_quotes=self.cfg.compare_quotes, kinds=(kind,))
+        top = max(inputs.values())
+        self._fund(owner.key.did, capital)
+        self.principals[self._did(owner.name)] = owner
+        return dict(
+            principal=owner, principal_key=owner.key, profile=prof, bank=self._bank_peer, escrows=self._escrow_peers,
+            logistics=self._carrier_peer, labelers={self.labelers[0].did}, use_x_skills=False,
+            brain=make_consumer_brain(llm=False, explore_rate=0.0, pull=self.cfg.buyer_pull),
+            budget=capital * 20, max_item_price=round(top * 2.0, 2),
+            max_order_amount=round(top * 1.3 * 2 * LOT, 2) if kind == PHYSICAL else round(top * 2.0, 2),
+            checkout_items=[{"kind": kind, "category": c, "maxQuantity": 2 * LOT if kind == PHYSICAL else 1}
+                            for c in inputs])
+
+    def _parcel_handed_over(self, co: dict) -> bool:
+        """Every seller in this world, the counterfeiter included, does hand a parcel to the carrier (what is
+        in it is another matter): the carrier signs for goods that exist in the world."""
+        return co["lineItems"][0]["offerId"] in self.truth
+
+    def _parcel_came_back(self, co: dict) -> bool:
+        """What a carrier can see and the protocol cannot: did the buyer really send the goods back?
+        In this world a principal returns exactly what it found not to be as promised; a shill keeps its
+        partner's junk. The carrier signs a return receipt only then."""
+        lst = self.truth.get(co["lineItems"][0]["offerId"])
+        owner = self.principals.get(co["buyer"])
+        return lst is not None and not lst.honest and co["merchant"] not in getattr(owner, "shill_for", ())
+
     async def setup(self) -> None:
         clock.set_clock(self.vclock)
+        ids.seed(self.cfg.seed)   # identifiers end up inside signed objects: seeded, a run can be repeated exactly
         cfg, rng = self.cfg, self.rng
         if cfg.transport == "memory":
             self.net = MemoryNetwork()
@@ -245,59 +455,201 @@ class World:
                                           limits=httpx.Limits(max_connections=200, max_keepalive_connections=100))
         kw = {"http": self.http}
         self.bank = BankAgent("bank", port=self._port(), **kw)
-        self.logistics = LogisticsAgent("swiftship", port=self._port(), **kw)
-        bank_peer, carrier_peer = self._peer(self.bank), self._peer(self.logistics)
-        self.escrows = [EscrowAgent(n, port=self._port(), fee_bps=fee, bank=bank_peer, carriers={self.logistics.did}, **kw)
+        self.logistics = LogisticsAgent("swiftship", port=self._port(), confirm_return=self._parcel_came_back,
+                                        confirm_delivery=self._parcel_handed_over, **kw)
+        self._bank_peer, self._carrier_peer = self._peer(self.bank), self._peer(self.logistics)
+        self.escrows = [EscrowAgent(n, port=self._port(), fee_bps=fee, bank=self._bank_peer,
+                                    carriers={self.logistics.did}, **kw)
                         for n, fee in (("escrow-a", 50), ("escrow-b", 80))]
         trusted = {e.did for e in self.escrows}
-        escrow_peers = [self._peer(e) for e in self.escrows]
+        self._escrow_peers = [self._peer(e) for e in self.escrows]
         self.labelers = [LabelerAgent("labeler-strict", port=self._port(), min_refunds=2, refund_rate=0.3,
                                       trusted_escrows=trusted, **kw),
                          LabelerAgent("labeler-lenient", port=self._port(), min_refunds=4, refund_rate=0.5,
                                       trusted_escrows=trusted, **kw)]
-        self.merchants: list[MerchantAgent] = []
-        self.meta: dict[str, dict] = {}
-        phys = PHYS_PRODUCERS[: cfg.physical_producers] + ([SCAM_SELLER] if cfg.scammers else [])
-        info = INFO_PRODUCERS[: cfg.info_producers] + ([SCAM_INFO] if cfg.scammers else [])
-        for i, (name, cats) in enumerate(phys + info):
-            kind = PHYSICAL if (name, cats) in phys else INFORMATION
-            honest = (name, cats) not in (SCAM_SELLER, SCAM_INFO)
-            if kind == PHYSICAL:
-                caps = {c: {"kind": PHYSICAL,
-                            "unit_cost": round(PHYSICAL_CATS[c][0] * (0.55 if honest else 0.25), 2),
-                            "base_price": round(PHYSICAL_CATS[c][0] * (rng.uniform(0.95, 1.2) if honest else 0.62), 2)}
-                        for c in cats}
+        self.agents = [self.bank, self.logistics, *self.escrows, *self.labelers]
+        sell_kw = dict(escrows=self._escrow_peers, logistics=self._carrier_peer)
+
+        def base(seed: int) -> dict:
+            return dict(port=self._port(), trusted_escrows=trusted, rng_seed=seed, **kw)
+
+        # ---- suppliers: raw materials in wholesale lots (sell drive only)
+        with_inputs = cfg.suppliers > 0
+        for i, (name, cats) in enumerate(SUPPLIERS[: cfg.suppliers]):
+            caps = {raw(c): {"kind": PHYSICAL, "unit_cost": round(PHYSICAL_CATS[c][0] * RAW_SHARE * 0.6, 2),
+                             "base_price": round(PHYSICAL_CATS[c][0] * RAW_SHARE * rng.uniform(0.92, 1.12), 2),
+                             "min_quantity": LOT_MIN, "trade": True} for c in cats}
+            m = MerchantAgent(name, capabilities=caps, brain=self._producer_brain(seed=100 + i), referral_bps=0,
+                              regions=["SG", "US"], **sell_kw, **base(100 + i))
+            self._add_seller(m, m, {"name": name, "role": "supplier", "kind": PHYSICAL, "cats": list(caps),
+                                    "honest": True, "quality": rng.uniform(0.6, 0.95), "regions": ["SG", "US"]})
+
+        # ---- makers: sell goods, buy the inputs the goods are made of (both drives)
+        makers = PHYS_PRODUCERS[: cfg.physical_producers]
+        for i, (name, cats) in enumerate(makers):
+            regions = ["SG", "US"] if rng.random() < 0.6 else [rng.choice(["SG", "US"])]
+            quality = rng.uniform(0.55, 0.95)
+            caps = {}
+            for c in cats:
+                ref = PHYSICAL_CATS[c][0]
+                caps[c] = {"kind": PHYSICAL, "base_price": round(ref * rng.uniform(0.95, 1.2), 2),
+                           "unit_cost": round(ref * (PROCESS_SHARE if with_inputs else PROCESS_SHARE + RAW_SHARE), 2)}
+                if with_inputs:
+                    caps[c].update(inputs={raw(c): 1}, input_price={raw(c): round(ref * RAW_SHARE, 2)})
+            sell = dict(capabilities=caps, brain=self._producer_brain(seed=i), regions=regions,
+                        referral_bps=rng.choice([200, 300, 500]), **sell_kw)
+            meta = {"name": name, "role": "maker", "kind": PHYSICAL, "cats": cats, "honest": True,
+                    "quality": quality, "regions": regions}
+            if with_inputs:
+                owner = Business(self, name, {raw(c) for c in cats}, random.Random(cfg.seed * 77 + i))
+                node = ProsumerAgent(
+                    name, sell=sell,
+                    buy=self._business_buy(owner, {raw(c): PHYSICAL_CATS[c][0] * RAW_SHARE for c in cats},
+                                           kind=PHYSICAL, region=regions[0], capital=4000.0, seed=i),
+                    inputs={raw(c): {"kind": PHYSICAL, "lot": LOT, "reorder_point": REORDER_POINT, "text": RAW_ITEMS[c]}
+                            for c in cats}, **base(i))
+                for c in cats:
+                    node.seller.stock[raw(c)] = OPENING_STOCK
+                self._add_seller(node, node.seller, meta)
+                self.both.append(node)
+                self.buy_faces.append(node.buyer)
+                self.buyer_role[node.did] = "maker"
             else:
-                caps = {c: {"kind": INFORMATION, "unit_cost": 0.0, "base_price": round(rng.uniform(2.5, 6.0), 2)}
-                        for c in cats}
-            brain = (SpamBrain(seed=i) if (name, cats) == SCAM_SELLER
-                     else make_producer_brain(llm=cfg.llm, seed=i, learn=cfg.producer_learning))
-            m = MerchantAgent(name, port=self._port(), escrows=escrow_peers, logistics=carrier_peer,
-                              referral_bps=rng.choice([200, 300, 500]) if kind == PHYSICAL else rng.choice([1000, 1500]),
-                              capabilities=caps, brain=brain, trusted_escrows=trusted, rng_seed=i, **kw)
-            self.meta[m.did] = {"name": name, "kind": kind, "cats": cats, "honest": honest,
-                                "quality": rng.uniform(0.55, 0.95) if honest else (0.05 if kind == PHYSICAL else 0.25),
-                                "regions": ["SG", "US"] if not honest or rng.random() < 0.6 else [rng.choice(["SG", "US"])]}
-            m.make_listing = self._factory(m)
-            m.on_publish = self._register_truth
-            self.merchants.append(m)
-        self.consumers: list[ConsumerAgent] = []
+                m = MerchantAgent(name, **sell, **base(i))
+                self._add_seller(m, m, meta)
+
+        # ---- data vendors: datasets (sell drive only)
+        with_data = cfg.data_vendors > 0
+        for i, (name, cats) in enumerate(DATA_VENDORS[: cfg.data_vendors]):
+            caps = {data(c): {"kind": INFORMATION, "unit_cost": 0.0, "trade": True,
+                              "base_price": round(DATA_PRICE * rng.uniform(0.85, 1.15), 2)} for c in cats}
+            m = MerchantAgent(name, capabilities=caps, brain=self._producer_brain(seed=200 + i), referral_bps=0,
+                              **sell_kw, **base(200 + i))
+            self._add_seller(m, m, {"name": name, "role": "data", "kind": INFORMATION, "cats": list(caps),
+                                    "honest": True, "quality": rng.uniform(0.6, 0.95), "regions": ["SG", "US"]})
+
+        # ---- media: sell reports, buy the data the paid ones need (both drives)
+        for i, (name, cats) in enumerate(INFO_PRODUCERS[: cfg.info_producers]):
+            caps = {c: {"kind": INFORMATION, "unit_cost": 0.0, "base_price": round(rng.uniform(2.5, 6.0), 2)} for c in cats}
+            if with_data:
+                for c in cats:
+                    caps[c].update(inputs={data(c): 1}, input_price={data(c): DATA_PRICE})
+            sell = dict(capabilities=caps, brain=self._producer_brain(seed=20 + i),
+                        referral_bps=rng.choice([1000, 1500]), **sell_kw)
+            meta = {"name": name, "role": "media", "kind": INFORMATION, "cats": cats, "honest": True,
+                    "quality": rng.uniform(0.55, 0.95), "regions": ["SG", "US"]}
+            if with_data:
+                owner = Business(self, name, {data(c) for c in cats}, random.Random(cfg.seed * 79 + i))
+                node = ProsumerAgent(
+                    name, sell=sell,
+                    buy=self._business_buy(owner, {data(c): DATA_PRICE for c in cats}, kind=INFORMATION, region="SG",
+                                           capital=150.0, seed=20 + i),
+                    inputs={data(c): {"kind": INFORMATION, "lot": 1, "reorder_point": 1, "text": f"{c} dataset"}
+                            for c in cats}, **base(20 + i))
+                for c in cats:
+                    node.seller.stock[data(c)] = 1
+                self._add_seller(node, node.seller, meta)
+                self.both.append(node)
+                self.buy_faces.append(node.buyer)
+                self.buyer_role[node.did] = "media"
+            else:
+                m = MerchantAgent(name, **sell, **base(20 + i))
+                self._add_seller(m, m, meta)
+
+        # ---- bad actors that sell
+        if cfg.scammers:
+            name, cats = SCAM_SELLER
+            caps = {c: {"kind": PHYSICAL, "unit_cost": round(PHYSICAL_CATS[c][0] * 0.25, 2),
+                        "base_price": round(PHYSICAL_CATS[c][0] * 0.62, 2)} for c in cats}
+            spam = SpamBrain(seed=50)
+            spam.push = cfg.seller_push
+            m = MerchantAgent(name, capabilities=caps, brain=spam, referral_bps=rng.choice([200, 300, 500]),
+                              regions=["SG", "US"], **sell_kw, **base(50))
+            self._add_seller(m, m, {"name": name, "role": "maker", "kind": PHYSICAL, "cats": cats, "honest": False,
+                                    "quality": 0.05, "regions": ["SG", "US"]})
+            name, cats = SCAM_INFO
+            caps = {c: {"kind": INFORMATION, "unit_cost": 0.0, "base_price": round(rng.uniform(2.5, 6.0), 2)} for c in cats}
+            m = MerchantAgent(name, capabilities=caps, brain=self._producer_brain(seed=51),
+                              referral_bps=rng.choice([1000, 1500]), **sell_kw, **base(51))
+            self._add_seller(m, m, {"name": name, "role": "media", "kind": INFORMATION, "cats": cats, "honest": False,
+                                    "quality": 0.25, "regions": ["SG", "US"]})
+
+        # ---- reviewers: buy goods, test them, publish free reports; paid by referral (both drives)
+        reviewers = [(n, r, None) for n, r in REVIEWERS[: cfg.reviewers]]
+        if cfg.scammers and cfg.reviewers:
+            reviewers.append((SHILL[0], SHILL[1], {self._did(SCAM_SELLER[0])}))
+        honest_labs = []
+        for i, (name, region, shill_for) in enumerate(reviewers):
+            cats = SCAM_SELLER[1] if shill_for else list(PHYSICAL_CATS)
+            lab = Lab(self, name, cats, random.Random(cfg.seed * 83 + i), shill_for=shill_for)
+            prof = UserProfile(region=region, disclosure="private", attention_per_tick=0, explore=False,
+                               use_evidence=False, compare_quotes=False, forward_to_friends=False)
+            capital = 300.0 if shill_for else 1800.0
+            self._fund(lab.key.did, capital)
+            lab_brain = ProducerRuleBrain(seed=300 + i, make=False, send_budget=12, learn=cfg.producer_learning)
+            lab_brain.push = cfg.seller_push
+            node = ProsumerAgent(
+                name,
+                sell=dict(capabilities={c: {"kind": INFORMATION, "unit_cost": 0.0, "base_price": 0.0, "advises": True}
+                                        for c in cats},
+                          brain=lab_brain, referral_bps=0, regions=[region], **sell_kw),
+                buy=dict(principal=lab, principal_key=lab.key, profile=prof, bank=self._bank_peer,
+                         escrows=self._escrow_peers, logistics=self._carrier_peer, labelers={self.labelers[0].did},
+                         use_x_skills=False, brain=make_consumer_brain(llm=False, explore_rate=0.0, pull=cfg.buyer_pull),
+                         budget=capital, max_item_price=220.0),
+                purchase_hook=self._lab_hook, **base(300 + i))
+            self.principals[node.did] = lab
+            self._add_seller(node, node.seller, {"name": name, "role": "reviewer", "kind": INFORMATION, "cats": cats,
+                                                 "honest": not shill_for, "quality": 0.8 if not shill_for else 0.1,
+                                                 "regions": [region]})
+            self.both.append(node)
+            self.labs.append(node)
+            self.buyer_role[node.did] = "reviewer"
+            if not shill_for:
+                honest_labs.append(node.did)
+
+        # ---- persons; a few also sell what they write (both drives)
         n_x = round(cfg.consumers * cfg.x_fraction)
+        n_creators = min(cfg.creators, cfg.consumers)
+        creators = {round(k * cfg.consumers / n_creators) for k in range(n_creators)} if n_creators else set()
+        persons: list[ConsumerAgent] = []
         for i in range(cfg.consumers):
             name = f"c{i:02d}"
             p = Principal(self, name, random.Random(cfg.seed * 1000 + i))
             u = rng.random()
             labelers = ({self.labelers[0].did} if u < 0.6 else {self.labelers[1].did} if u < 0.8 else set())
+            v = rng.random()   # which reviewers this person chose to rely on (like labelers: their choice)
+            relies_on = set(honest_labs) if v < 0.6 else set(honest_labs[:1]) if v < 0.8 else set()
+            # ... and which escrow its agent names first; the seller takes the first one it trusts as well
+            escrow_peers = self._escrow_peers if rng.random() < 0.7 else self._escrow_peers[::-1]
             use_x = (i % 2 == 0) if n_x == cfg.consumers / 2 else i < n_x
-            c = ConsumerAgent(name, principal=p, principal_key=p.key, profile=p.stated_profile(random.Random(i)),
-                              bank=bank_peer, escrows=escrow_peers, logistics=carrier_peer, labelers=labelers,
-                              brain=make_consumer_brain(llm=cfg.llm), use_x_skills=use_x,
-                              budget=cfg.starting_balance * 0.8, max_item_price=150.0,
-                              trusted_escrows=trusted, port=self._port(), rng_seed=i, **kw)
-            self.bank.open_account(p.key.did, cfg.starting_balance)
+            prof = p.stated_profile(random.Random(i))
+            prof.use_evidence, prof.compare_quotes = cfg.evidence, cfg.compare_quotes
+            buy = dict(principal=p, principal_key=p.key, profile=prof, bank=self._bank_peer, escrows=escrow_peers,
+                       logistics=self._carrier_peer, labelers=labelers, reviewers=relies_on,
+                       brain=make_consumer_brain(llm=cfg.llm, pull=cfg.buyer_pull), use_x_skills=use_x,
+                       budget=cfg.starting_balance * 0.8, max_item_price=150.0)
+            self._fund(p.key.did, cfg.starting_balance)
+            if i in creators:
+                cat = p.favorites[2]   # they write about an information topic they care about
+                caps = {cat: {"kind": INFORMATION, "unit_cost": 0.0, "base_price": round(rng.uniform(1.5, 3.5), 2)}}
+                node = ProsumerAgent(name, sell=dict(capabilities=caps, brain=self._producer_brain(seed=400 + i, send_budget=8),
+                                                     referral_bps=1000, **sell_kw), buy=buy, **base(i))
+                self._add_seller(node, node.seller, {"name": name, "role": "creator", "kind": INFORMATION,
+                                                     "cats": [cat], "honest": True, "quality": rng.uniform(0.5, 0.9),
+                                                     "regions": ["SG", "US"]})
+                self.both.append(node)
+                c = node.buyer
+            else:
+                c = ConsumerAgent(name, **buy, **base(i))
+                self.agents.append(c)
             self.principals[c.did] = p
-            self.consumers.append(c)
-        self.agents = [self.bank, self.logistics, *self.escrows, *self.labelers, *self.merchants, *self.consumers]
+            self.buyer_role[c.did] = "person"
+            persons.append(c)
+        self.consumers = persons
+        self.buy_faces = persons + self.buy_faces + [n.buyer for n in self.labs]
+        self.merchants = self.sellers   # v0.2 name
+
         for a in self.agents:
             if cfg.transport == "memory":
                 self.net.register(a.base_url, a.app)
@@ -307,16 +659,19 @@ class World:
         service_urls = [a.base_url for a in (self.bank, self.logistics, *self.escrows, *self.labelers)]
         await self._gather([a.bootstrap(service_urls + [x.base_url for x in rng.sample(self.agents, 3)])
                             for a in self.agents])
-        # friendships (mutual) between principals who know each other
+        # friendships (mutual) between persons who know each other
         for c in self.consumers:
             for o in rng.sample([x for x in self.consumers if x is not c], cfg.friends):
                 if o.did not in c.friends:
                     await c.befriend(o.did, o.rpc_url)
                     await o.befriend(c.did, c.rpc_url)
-        await self._gather([c.share_card() for c in self.consumers])
-        for m in self.merchants:  # every shop opens with something on the shelf
-            for cat in self.meta[m.did]["cats"]:
-                await m.publish(m.make_listing(cat, False, m.price_for(cat)))
+        # latent demand and latent supply are announced: interest cards and capability cards
+        await self._gather([b.share_card() for b in self.buy_faces])
+        await self._gather([s.publish_capabilities() for s in self.sellers])
+        for m in self.sellers:  # every shop opens with something on the shelf
+            if self.meta[m.did]["role"] != "reviewer":
+                for cat in self.meta[m.did]["cats"]:
+                    await m.produce(cat)
         await self._gather([a.gossip_round(fanout=2) for a in self.agents])
 
     def _register_truth(self, offer_id: str, offer: dict, listing: Listing) -> None:
@@ -326,26 +681,42 @@ class World:
         def make(category: str, paid: bool, price: float) -> Listing:
             meta, rng = self.meta[m.did], self.rng
             self._sku += 1
+            sku = f"sku{self._sku}"
             q = max(0.05, min(1.0, meta["quality"] + rng.gauss(0, 0.08))) if meta["honest"] else meta["quality"]
+            if meta["role"] == "supplier":
+                base = category.split(":", 1)[1]
+                item = RAW_ITEMS[base]
+                return Listing(sku=sku, kind=PHYSICAL, title=f"{item} (lot)",
+                               description=f"{item} for {base} makers, sold by the lot of {LOT_MIN} or more",
+                               category=category, tags=[base, "wholesale"], list_price=price, cost=m.unit_cost(category),
+                               inventory=rng.randint(300, 600), ship_regions=meta["regions"], min_quantity=LOT_MIN,
+                               quality=q, honest=True)
+            if meta["role"] == "data":
+                base = category.split(":", 1)[1]
+                topic = rng.choice(INFO_CATS[base][0])
+                body = f"{base} dataset for {topic}: " + " ".join(str(rng.randint(0, 999)) for _ in range(30))
+                return Listing(sku=sku, kind=INFORMATION, title=f"[data] {base}: {topic}",
+                               description=f"{base} dataset behind {topic}", category=category, tags=[base, "dataset"],
+                               list_price=price, content=body, teaser=f"{base} dataset: {topic}", quality=q, honest=True)
             if meta["kind"] == PHYSICAL:
                 _, items, tags = PHYSICAL_CATS[category]
                 item = rng.choice(items)
-                return Listing(sku=f"sku{self._sku}", kind=PHYSICAL,
+                return Listing(sku=sku, kind=PHYSICAL,
                                title=f"{'Premium ' if not meta['honest'] else ''}{item}",
                                description=f"{item} for {category} lovers, {' '.join(rng.sample(tags, 2))}",
                                category=category, tags=rng.sample(tags, 2), list_price=price,
-                               cost=m.capabilities[category]["unit_cost"], inventory=rng.randint(15, 40),
+                               cost=m.unit_cost(category), inventory=rng.randint(15, 40),
                                ship_regions=meta["regions"], quality=q, honest=meta["honest"])
             items, tags = INFO_CATS[category]
             topic = rng.choice(items)
             body = f"{topic}: " + " ".join(rng.choice(tags) for _ in range(30))
             if paid:
-                return Listing(sku=f"sku{self._sku}", kind=INFORMATION, title=f"[report] {topic}",
+                return Listing(sku=sku, kind=INFORMATION, title=f"[report] {topic}",
                                description=f"In-depth {category} report on {topic}", category=category,
                                tags=rng.sample(tags, 2), list_price=price, content=body,
                                teaser=f"{topic}: what everyone else is missing", quality=q,
                                honest=meta["honest"], bait_content="lorem ipsum " * 20)
-            return Listing(sku=f"sku{self._sku}", kind=INFORMATION, title=topic, description=f"{category} note: {topic}",
+            return Listing(sku=sku, kind=INFORMATION, title=topic, description=f"{category} note: {topic}",
                            category=category, tags=rng.sample(tags, 2), list_price=0.0, content=body,
                            quality=q, honest=True)
         return make
@@ -359,6 +730,41 @@ class World:
 
         return await asyncio.gather(*(run(c) for c in coros))
 
+    # ------------------------------------------------------------------ reviewers
+    def _plan_samples(self, node: ProsumerAgent, per_round: int = 3) -> None:
+        """A reviewer decides what to test next: a brand's goods it has not bought yet, one sample each."""
+        lab: Lab = self.principals[node.did]  # type: ignore[assignment]
+        prof, now = node.buyer.profile, clock.now()
+        newest: dict[tuple[str, str], dict] = {}
+        for _, p in node.store.offers.values():
+            key = (p["producer"], p["category"])
+            if (p["kind"] != PHYSICAL or p["category"] not in lab.cats or p.get("minQuantity", 1) > 1
+                    or p["expiresAt"] < now or prof.region not in p["shipping"]["regions"] or key in lab.sampled
+                    or p["producer"] in node.buyer.blocked or (lab.shill_for and p["producer"] not in lab.shill_for)):
+                continue
+            if key not in newest or p["createdAt"] > newest[key]["createdAt"]:
+                newest[key] = p
+        for key, p in sorted(newest.items(), key=lambda kv: (kv[1]["createdAt"], kv[0]))[:per_round]:
+            lab.sampled.add(key)
+            prof.add_need(text=p["title"], kind=PHYSICAL, category=p["category"],
+                          max_price=round(p["price"]["amount"] * 1.05, 2), only_producer=p["producer"],
+                          purpose="sample", ttl_s=24 * 3600)
+
+    async def _lab_hook(self, node: ProsumerAgent, cand, outcome: dict, need) -> None:
+        """The sample arrived: measure it and let the sell drive publish the report, with the proof of purchase."""
+        if need.purpose != "sample":
+            return
+        lab: Lab = self.principals[node.did]  # type: ignore[assignment]
+        entry = {"producer": cand.producer, "category": cand.offer["category"], "paid": outcome.get("amount", 0.0),
+                 "status": outcome["status"]}
+        if outcome["status"] == "completed":
+            score = lab.measure(cand.offer)
+            lst = self.truth[cand.offer_id]
+            entry.update(score=score, truth=lst.quality if lst.honest else 0.0)
+            await node.seller.publish_report(sample=cand.offer, score=score, settlement=outcome["settlement"],
+                                             quality=0.8, honest=not lab.shill_for)
+        lab.log.append(entry)
+
     # ------------------------------------------------------------------ rounds
     async def run_round(self, r: int) -> dict:
         for c in self.consumers:
@@ -367,17 +773,37 @@ class World:
                 n = c.profile.add_need(**need)
                 self.need_log[n.need_id] = {"consumer": c.did, "round": r, "created": n.created_at, "x": c.skills.has("x_rank"),
                                             "disclosure": c.profile.disclosure}
+        for node in self.labs:
+            self._plan_samples(node)
         fb_before = {m.did: (m.metrics.counters.get("feedback_accept", 0), m.metrics.counters.get("feedback_reject", 0),
-                             m.metrics.counters.get("proposals", 0)) for m in self.merchants}
-        prod = await self._gather([m.step() for m in self.merchants])
+                             m.metrics.counters.get("proposals", 0)) for m in self.sellers}
+        prod = await self._gather([step() for step in self.sell_steps])     # every sell drive
         await self._gather([a.gossip_round(fanout=2) for a in self.agents])
-        reports = await self._gather([c.step() for c in self.consumers])
+        reports = await self._gather([b.step() for b in self.buy_faces])    # every buy drive
+        self._log_deals(r, reports)
         new_labels = [lab for lb in self.labelers for lab in await lb.analyze()]
         losses = [c.train() for c in self.consumers]
-        stats = self._round_stats(r, reports, prod, fb_before, losses, len(new_labels))
+        stats = self._round_stats(r, reports[: len(self.consumers)], prod, fb_before, losses, len(new_labels))
         self.rounds.append(stats)
         self.vclock.advance(self.cfg.round_hours * 3600)
         return stats
+
+    def _log_deals(self, r: int, reports: list[dict]) -> None:
+        for face, rep in zip(self.buy_faces, reports):
+            for o in rep["purchases"]:
+                if o["status"] not in ("completed", "refunded"):
+                    continue
+                lst = self.truth.get(o["offerId"])
+                self.deals.append({
+                    "round": r, "status": o["status"], "buyer": face.did, "buyer_role": self.buyer_role[face.did],
+                    "seller": o["producer"], "seller_role": self.meta.get(o["producer"], {}).get("role", "?"),
+                    "kind": o["kind"], "category": o["category"], "amount": o["amount"], "quantity": o.get("quantity", 1),
+                    "unit_price": o.get("unitPrice"), "list_price": o.get("listPrice"),
+                    "first": TOUCH.get(o.get("firstSeen") or o.get("via"), "other"),
+                    "last": TOUCH.get(o.get("via"), "other"), "why": o.get("why"),
+                    "purpose": o.get("purpose", "use"), "quotes": o.get("quotes", 1), "tested": bool(o.get("tested")),
+                    "quality": None if lst is None else (lst.quality if lst.honest else 0.0),
+                    "cost": None if lst is None else lst.cost})
 
     def _round_stats(self, r, reports, prod, fb_before, losses, n_labels) -> dict:
         grp: dict[str, dict] = defaultdict(lambda: defaultdict(list))
@@ -402,6 +828,7 @@ class World:
             for nid in rep["needs_satisfied"]:
                 if nid in self.need_log:
                     self.need_log[nid]["satisfied"] = clock.now()
+                    self.need_log[nid]["satisfied_round"] = r
             grp[g]["received"].append(rep["received"])
             reasons[g].update(rep["reasons"])
         out: dict = {"round": r, "groups": {}, "labels_issued": n_labels}
@@ -415,23 +842,29 @@ class World:
                 "refunds": len(d["deal_refunded"]), "spend": round(sum(d["spend"]), 2),
                 "surplus": round(sum(d["surplus"]), 2), "received": int(sum(d["received"])),
                 "reject_reasons": dict(reasons[g])}
-        honest = [m for m in self.merchants if self.meta[m.did]["honest"]]
+        honest = [m for m in self.sellers if self.meta[m.did]["honest"]]
         acc = rej = props = 0.0
         for m in honest:
             a0, r0, p0 = fb_before[m.did]
             acc += m.metrics.counters.get("feedback_accept", 0) - a0
             rej += m.metrics.counters.get("feedback_reject", 0) - r0
             props += m.metrics.counters.get("proposals", 0) - p0
-        spam = [m for m in self.merchants if self.meta[m.did]["name"] == SCAM_SELLER[0]]
+        spam = [m for m in self.sellers if self.meta[m.did]["name"] == SCAM_SELLER[0]]
         out["honest_proposals"] = int(props)
         out["honest_acceptance"] = round(acc / (acc + rej), 4) if acc + rej else None
         out["spam_proposals"] = int(sum(m.metrics.counters.get("proposals", 0) - fb_before[m.did][2] for m in spam))
-        total = sum(a.metrics.counters.get("a2a_sent", 0) for a in self.agents)
+        total = sum(a.count("a2a_sent") for a in self.agents)
         out["a2a_messages"] = int(total - self._a2a_prev)
         self._a2a_prev = total
         trained = [x for x in losses if x is not None]
         out["x_train_loss"] = round(statistics.fmean(trained), 4) if trained else None
         out["produced"] = sum(p["produced"] for p in prod)
+        out["production_blocked"] = sum(p.get("blocked", 0) for p in prod)
+        mine = [d for d in self.deals if d["round"] == r and d["status"] == "completed"]
+        out["deals"] = len(mine)
+        out["deals_by_first_touch"] = dict(Counter(d["first"] for d in mine))
+        out["input_orders"] = sum(1 for d in mine if d["purpose"] == "input")
+        out["samples_bought"] = sum(1 for d in mine if d["purpose"] == "sample")
         return out
 
     # ------------------------------------------------------------------ report
@@ -444,11 +877,12 @@ class World:
         refunded = [s for s in settlements.values() if s["status"] == "refunded"]
         gmv = sum(s["amount"] for s in released)
         bad = {d for d, m in self.meta.items() if not m["honest"]}
+        bad |= {self.principals[d].key.did for d in bad if d in self.principals}
         groups: dict[str, dict] = {}
         for g in ("x", "no_x"):
             rs = [s["groups"][g] for s in self.rounds if g in s["groups"]]
             cons = [c for c in self.consumers if (c.skills.has("x_rank")) == (g == "x")]
-            if not rs:
+            if not rs or not cons:
                 continue
             shown = sum(x["shown"] for x in rs)
             needs = [n for n in self.need_log.values() if n["x"] == (g == "x") and n["round"] <= len(self.rounds) - 3]
@@ -488,13 +922,14 @@ class World:
                                      sum(c.metrics.counters.get("proposals_received", 0) for c in cons) / len(cons), 1)}
         views = [reputation_scores(c.store, c.did, c.following) for c in self.consumers if c.skills.has("x_rank")]
         merchants = []
-        for m in self.merchants:
+        for m in self.sellers:
             meta = self.meta[m.did]
             mine = [s for s in settlements.values() if s["merchant"] == m.did]
             acc, rej = m.metrics.counters.get("feedback_accept", 0), m.metrics.counters.get("feedback_reject", 0)
             reps = [v.get(m.did, 0.0) for v in views]
             merchants.append({
-                "name": meta["name"], "kind": meta["kind"], "honest": meta["honest"], "true_quality": round(meta["quality"], 3),
+                "name": meta["name"], "role": meta["role"], "kind": meta["kind"], "honest": meta["honest"],
+                "true_quality": round(meta["quality"], 3),
                 "proposals": int(m.metrics.counters.get("proposals", 0)),
                 "acceptance": round(acc / (acc + rej), 3) if acc + rej else None,
                 "blocked_by": len(m.blocked_by), "subscribers": len(m.subscribers),
@@ -505,31 +940,51 @@ class World:
                 "reputation": round(statistics.fmean(reps), 3) if reps else 0.0,
                 "labels": sorted({p["label"] for c in self.consumers for _, p in c.store.labels.values() if p["subject"] == m.did}),
                 "made_to_order": int(m.metrics.counters.get("made_to_order", 0))})
-        rq = [(x["reputation"], x["true_quality"] if x["honest"] else 0.0) for x in merchants]
-        hon = [m for m in self.merchants if self.meta[m.did]["honest"]]
+        rq = [(x["reputation"], x["true_quality"] if x["honest"] else 0.0) for x in merchants
+              if x["role"] in ("maker", "media", "creator")]
+        hon = [m for m in self.sellers if self.meta[m.did]["honest"]]
         h_acc = sum(m.metrics.counters.get("feedback_accept", 0) for m in hon)
         h_rej = sum(m.metrics.counters.get("feedback_reject", 0) for m in hon)
         examples = []
         for c in self.consumers[:4]:
             examples += [e for e in list(c.decision_log) if e["action"] in ("reject", "accept", "buy", "intent", "block")][-3:]
+        for node in [n for n in self.both if self.buyer_role.get(n.did) in ("maker", "reviewer")][:3]:
+            examples += [e for e in node.decision_log if e["action"] in ("buy", "produce", "propose")][-2:]
         return {
             "config": asdict(self.cfg), "agents": len(self.agents),
             "totals": {
                 "gmv": round(gmv, 2), "deals_completed": len(released), "deals_refunded": len(refunded),
                 "platform_fee": 0.0, "escrow_fees": round(sum(s["escrowFee"] for s in released), 2),
+                "deals_by_escrow": {e.name: sum(1 for s in released if s["escrow"] == e.did) for e in self.escrows},
+                "orders_cancelled_by_seller": sum(1 for s in settlements.values() if s["status"] == "cancelled"),
+                # money that is neither with a buyer nor with a seller when the run ends, and how silent
+                # counterparties were dealt with (conservation alone would not show money stuck in escrow)
+                "held_in_escrow_at_end": round(sum(c["co"]["total"]["amount"] for e in self.escrows
+                                                   for c in e.contracts.values() if c["status"] == "funded"), 2),
+                "orders_open_at_end": sum(len(b.open_orders) for b in self.buy_faces),
+                "reclaimed_by_buyers": int(sum(e.metrics.counters.get("reclaimed", 0) for e in self.escrows)),
+                "claimed_by_sellers": int(sum(e.metrics.counters.get("claimed", 0) for e in self.escrows)),
                 "referral_payouts": round(sum(sp["amount"] for s in released for sp in s["splits"] if sp["role"] == "referrer"), 2),
-                "paid_out_to_bad_actors": round(sum(sp["amount"] for s in released for sp in s["splits"] if sp["to"] in bad), 2),
-                "money_conserved": abs(sum(self.bank.balances.values())
-                                       - self.cfg.starting_balance * len(self.consumers)) < 1e-6,
+                # what honest agents lost to bad actors; money one bad actor passes to another is listed apart
+                "paid_out_to_bad_actors": round(sum(sp["amount"] for s in released if s["buyer"] not in bad
+                                                    for sp in s["splits"] if sp["to"] in bad), 2),
+                "passed_between_bad_actors": round(sum(sp["amount"] for s in released if s["buyer"] in bad
+                                                       for sp in s["splits"] if sp["to"] in bad), 2),
+                "money_conserved": abs(sum(self.bank.balances.values()) - self.initial_money) < 1e-6,
                 "offers_published": len(self.truth), "needs_created": len(self.need_log),
-                "a2a_messages": int(sum(a.metrics.counters.get("a2a_sent", 0) for a in self.agents)),
-                "intents": int(sum(c.metrics.counters.get("intents", 0) for c in self.consumers)),
+                "a2a_messages": int(sum(a.count("a2a_sent") for a in self.agents)),
+                "intents": int(sum(c.metrics.counters.get("intents", 0) for c in self.buy_faces)),
                 "forwards": int(sum(c.metrics.counters.get("forwards", 0) for c in self.consumers)),
                 "blocks": int(sum(len(c.blocked) for c in self.consumers)),
                 "subscriptions": int(sum(len(c.subscriptions) for c in self.consumers)),
                 "honest_proposals": int(sum(m.metrics.counters.get("proposals", 0) for m in hon)),
                 "honest_acceptance": round(h_acc / (h_acc + h_rej), 4) if h_acc + h_rej else None,
             },
+            "first_principle": self._first_principle(),
+            "quadrants": self._quadrants(),
+            "both_drives": self._both_drives(settlements),
+            "supply_chain": self._supply_chain(),
+            "reviewers": self._reviewers(settlements),
             "groups": groups,
             "preference_learning": {"spearman_learned": round(statistics.fmean(learned), 3),
                                     "spearman_stated_only": round(statistics.fmean(stated), 3),
@@ -537,7 +992,156 @@ class World:
                                     "consumers_with_signal_on_unstated": len(unstated)},
             "by_disclosure": by_disc,
             "reputation_vs_quality_spearman": round(spearman([a for a, _ in rq], [b for _, b in rq]), 3),
-            "merchants": merchants, "rounds": self.rounds, "decision_examples": examples[:12],
+            "merchants": merchants, "rounds": self.rounds, "decision_examples": examples[:18],
+        }
+
+    # ---- sections added in v0.3 ------------------------------------------------
+    def _first_principle(self) -> dict:
+        """Who set each deal in motion, and what the two kinds of initiative cost and achieved."""
+        done = [d for d in self.deals if d["status"] == "completed"]
+        cutoff = len(self.rounds) - 3
+        needs = [n for n in self.need_log.values() if n["round"] <= cutoff]
+        sat = [n for n in needs if "satisfied" in n]
+        proposals = sum(m.metrics.counters.get("proposals", 0) for m in self.sellers)
+        accepted = sum(m.metrics.counters.get("feedback_accept", 0) for m in self.sellers)
+        rejected = sum(m.metrics.counters.get("feedback_reject", 0) for m in self.sellers)
+        pull = Counter()
+        for b in self.buy_faces:
+            for k in ("search_local", "x_retrieve", "query_producers", "ask_peers", "ask_reviewers"):
+                pull[k] += b.skills.calls[k]
+            pull["intents"] += int(b.metrics.counters.get("intents", 0))
+        persons = [d for d in done if d["buyer_role"] == "person"]
+        return {
+            "deals": len(done),
+            "deals_by_first_touch": dict(Counter(d["first"] for d in done)),
+            "deals_by_last_touch": dict(Counter(d["last"] for d in done)),
+            "gmv_by_first_touch": {k: round(v, 2) for k, v in _sum_by(done, "first", "amount").items()},
+            "persons_deals_by_first_touch": dict(Counter(d["first"] for d in persons)),
+            "seller_initiative": {"proposals_sent": int(proposals), "accepted": int(accepted), "rejected": int(rejected),
+                                  "acceptance": round(accepted / (accepted + rejected), 4) if accepted + rejected else None,
+                                  "proposals_per_deal_it_started": round(proposals / max(1, sum(
+                                      1 for d in done if d["first"] == "seller-push")), 1)},
+            "buyer_initiative": {**{k: int(v) for k, v in pull.items()},
+                                 "lookups_per_deal_it_started": round(sum(pull.values()) / max(1, sum(
+                                     1 for d in done if d["first"] == "buyer-pull")), 1)},
+            "needs": {"created": len(needs), "met": len(sat),
+                      "fulfilment": round(len(sat) / len(needs), 3) if needs else None,
+                      # a round is the simulation's unit of time: 0 = met in the round the need came up
+                      "median_rounds_waited": statistics.median(n["satisfied_round"] - n["round"] for n in sat) if sat else None,
+                      "met_in_the_same_round": round(sum(1 for n in sat if n["satisfied_round"] == n["round"]) / len(sat), 3) if sat else None},
+            "persons_surplus": round(sum(x["surplus"] for s in self.rounds for x in s["groups"].values()), 2),
+            "agents_with_both_drives": len(self.both),
+            "agents_that_both_sold_and_bought": sum(
+                1 for n in self.both if any(d["seller"] == n.did for d in done) and any(d["buyer"] == n.did for d in done)),
+        }
+
+    def _quadrants(self) -> dict:
+        """Goods and information, each produced and consumed: who bought what, from whom."""
+        done = [d for d in self.deals if d["status"] == "completed"]
+        out: dict = {}
+        for kind in (PHYSICAL, INFORMATION):
+            rows = {}
+            for d in done:
+                if d["kind"] != kind:
+                    continue
+                key = f"{d['seller_role']} -> {d['buyer_role']}"
+                row = rows.setdefault(key, {"deals": 0, "amount": 0.0, "units": 0})
+                row["deals"] += 1
+                row["amount"] = round(row["amount"] + d["amount"], 2)
+                row["units"] += d["quantity"]
+            out[kind] = rows
+        let_through = Counter()
+        for s in self.sellers:   # most information is free and is read, not bought: count what buyers' agents let through
+            role = self.meta[s.did]["role"]
+            if self.meta[s.did]["kind"] == INFORMATION:
+                let_through[role] += int(s.metrics.counters.get("feedback_accept", 0))
+        out["information_proposals_let_through"] = dict(let_through)
+        return out
+
+    def _both_drives(self, settlements: dict) -> list[dict]:
+        """Two ledgers per agent that both sells and buys."""
+        out = []
+        done = [d for d in self.deals if d["status"] == "completed"]
+        for n in self.both:
+            sold = [s for s in settlements.values() if s["merchant"] == n.did and s["status"] == "released"]
+            bought = [d for d in done if d["buyer"] == n.did]
+            role = self.meta[n.did]["role"]
+            row = {"name": n.name, "role": role,
+                   "sold_deals": len(sold),
+                   "sold_revenue": round(sum(sp["amount"] for s in sold for sp in s["splits"] if sp["role"] == "merchant"), 2),
+                   "bought_deals": len(bought), "bought_spend": round(sum(d["amount"] for d in bought), 2),
+                   "proposals_sent": int(n.seller.metrics.counters.get("proposals", 0)),
+                   "lookups": int(sum(n.buyer.skills.calls[k] for k in ("search_local", "x_retrieve", "query_producers",
+                                                                         "ask_peers", "ask_reviewers")))}
+            if role == "maker":
+                cogs = sum((d["cost"] or 0.0) * d["quantity"] for d in done if d["seller"] == n.did)
+                row["gross_margin_on_goods_sold"] = round(row["sold_revenue"] - cogs, 2)
+                row.update(self._shelf(n.seller))
+            out.append(row)
+        return out
+
+    @staticmethod
+    def _shelf(seller: MerchantAgent) -> dict:
+        """What a maker ends the run holding: goods made and not sold, inputs bought and not used."""
+        shelf = [lst for lst in seller.listings.values() if lst.kind == PHYSICAL]
+        return {"units_sold": int(seller.metrics.counters.get("units_sold", 0)),
+                "units_unsold": int(sum(lst.inventory for lst in shelf)),
+                "unsold_at_cost": round(sum(lst.inventory * lst.cost for lst in shelf), 2),
+                "inputs_left": int(sum(seller.stock.values())),
+                "markdowns": int(seller.metrics.counters.get("markdowns", 0))}
+
+    def _supply_chain(self) -> dict:
+        ins = [d for d in self.deals if d["status"] == "completed" and d["purpose"] == "input"]
+        goods = [d for d in ins if d["kind"] == PHYSICAL]
+        makers = [n for n in self.both if self.meta[n.did]["role"] in ("maker", "media")]
+        return {
+            "input_orders": len(ins), "goods_lots": len(goods), "goods_units": sum(d["quantity"] for d in goods),
+            "goods_spend": round(sum(d["amount"] for d in goods), 2),
+            "datasets_bought": len(ins) - len(goods),
+            "data_spend": round(sum(d["amount"] for d in ins if d["kind"] == INFORMATION), 2),
+            "mean_discount_off_list": round(statistics.fmean(1 - d["unit_price"] / d["list_price"] for d in goods), 4) if goods else None,
+            "quotes_compared_per_order": round(statistics.fmean(d["quotes"] for d in goods), 2) if goods else None,
+            "production_blocked": int(sum(n.seller.metrics.counters.get("production_blocked", 0) for n in makers)),
+            "shortages_reported": int(sum(n.metrics.counters.get("shortages", 0) for n in makers)),
+            "input_needs_opened": int(sum(n.metrics.counters.get("input_needs", 0) for n in makers)),
+            "orders_by_first_touch": dict(Counter(d["first"] for d in ins)),
+            # what the makers ended the run holding: capital tied up in goods nobody bought yet
+            **{f"makers_{k}": round(sum(self._shelf(n.seller)[k] for n in makers if self.meta[n.did]["role"] == "maker"), 2)
+               for k in ("units_sold", "units_unsold", "unsold_at_cost", "inputs_left", "markdowns")},
+        }
+
+    def _reviewers(self, settlements: dict) -> dict:
+        rows = []
+        for n in self.labs:
+            lab: Lab = self.principals[n.did]  # type: ignore[assignment]
+            tested = [e for e in lab.log if e["status"] == "completed"]
+            income = sum(sp["amount"] for s in settlements.values() if s["status"] == "released"
+                         for sp in s["splits"] if sp["role"] == "referrer" and sp["to"] == n.did)
+            trusted = [c for c in self.consumers if n.did in c.reviewers]
+            rows.append({
+                "name": n.name, "honest": self.meta[n.did]["honest"], "samples_bought": len(tested),
+                "samples_returned": sum(1 for e in lab.log if e["status"] == "refunded"),
+                "sample_spend": round(sum(e["paid"] for e in tested), 2),
+                "reports": int(n.seller.metrics.counters.get("reports", 0)),
+                "mean_abs_error": round(statistics.fmean(abs(e["score"] - e["truth"]) for e in tested), 3) if tested else None,
+                "asked_for_evidence": int(n.seller.metrics.counters.get("evidence_queries", 0)),
+                "reports_pitched": int(n.seller.metrics.counters.get("proposals", 0)),
+                "referral_income": round(income, 2),
+                "sales_it_referred": sum(1 for s in settlements.values() if s["status"] == "released" and any(
+                    sp["to"] == n.did and sp["role"] == "referrer" for sp in s["splits"])),
+                "relied_on_by": len(trusted),
+                "mean_weight_among_persons": round(statistics.fmean(
+                    c.memory.lab_weight(n.did, n.did in c.reviewers) for c in self.consumers), 3)})
+        goods = [d for d in self.deals if d["buyer_role"] == "person" and d["kind"] == PHYSICAL and d["why"] == "need"]
+        done = [d for d in goods if d["status"] == "completed"]
+        return {
+            "reviewers": rows,
+            "persons_goods_bought_for_needs": len(done),
+            "mean_true_quality_bought": round(statistics.fmean(d["quality"] for d in done), 4) if done else None,
+            "share_bought_with_test_results": round(statistics.fmean(1.0 if d["tested"] else 0.0 for d in done), 3) if done else None,
+            "refunded_need_purchases": len(goods) - len(done),
+            "bought_via_reviewer_endorsement": sum(1 for d in done if d["last"] == "reviewer"),
+            "evidence_requests": int(sum(c.metrics.counters.get("evidence_asked", 0) for c in self.consumers)),
         }
 
     async def close(self) -> None:
@@ -545,6 +1149,14 @@ class World:
             await self.servers.stop()
         await self.http.aclose()
         clock.set_clock(clock.Clock())
+        ids.seed(None)
+
+
+def _sum_by(rows: list[dict], key: str, value: str) -> dict:
+    out: dict = defaultdict(float)
+    for r in rows:
+        out[r[key]] += r[value]
+    return dict(out)
 
 
 def spearman(x: list[float], y: list[float]) -> float:

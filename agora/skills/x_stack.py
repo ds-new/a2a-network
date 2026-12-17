@@ -4,7 +4,7 @@ In v0.1 the For You pipeline *was* the consumer agent. Here it is a toolbox the
 agent's brain may or may not use, on candidates the agent itself gathered:
 
   x_rank        Phoenix-lite multi-action prediction -> value model (user-owned weights)
-                -> author diversity / OON discount -> DPP diversity rerank
+                -> author diversity / OON discount -> content dedup -> DPP diversity rerank
   x_retrieve    Phoenix two-tower-lite retrieval over the agent's local store of verified offers
   x_safety      visibility filtering (labels from subscribed labelers, X-style rules)
   x_reputation  UserCred PageRank over verifiable settlements, endorsements and follows
@@ -18,6 +18,8 @@ from .. import clock
 from ..mind.skills import Skill
 from ..ranking import visibility
 from ..ranking.for_you import (
+    ContentDedupFilter,
+    ContentDedupScorer,
     CoreDataHydrator,
     DropDuplicatesFilter,
     MatchHydrator,
@@ -72,8 +74,11 @@ async def x_rank(agent, items: list[Candidate], k: int | None = None) -> dict[st
         name="XRankSkill", query_hydrators=[UserContextHydrator(), ReputationHydrator()],
         sources=[_AgentSupplied(items)],
         hydrators=[CoreDataHydrator(), ProducerHydrator(), MatchHydrator(), PopularityHydrator()],
-        filters=[DropDuplicatesFilter()], scorers=[PhoenixScorer(), RankingScorer(), DppRerankScorer(top_k=k or len(items))],
-        selector=TopKScoreSelector(len(items)), post_selection_hydrators=[], post_selection_filters=[],
+        filters=[DropDuplicatesFilter()],
+        # ContentDedup before DPP as in vm-ranker/scoring/mod.rs (x-algorithm 716b683); a duplicate is left out of
+        # the result, so callers see no score for it.
+        scorers=[PhoenixScorer(), RankingScorer(), ContentDedupScorer(), DppRerankScorer(top_k=k or len(items))],
+        selector=TopKScoreSelector(len(items)), post_selection_hydrators=[], post_selection_filters=[ContentDedupFilter()],
         side_effects=[], result_size=len(items))
     res = await pipe.execute(_query(agent))
     n = len(res.selected)

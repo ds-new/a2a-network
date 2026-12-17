@@ -8,9 +8,9 @@ Mirrors home-mixer's PhoenixCandidatePipeline stage by stage:
   hydration        : core data, producer reputation/labels/stats, intent match, popularity
   filters          : DropDuplicates, CoreDataHydration, Age, Self, PreviouslySeen, MutedKeyword,
                      AuthorSocialgraph
-  scoring          : PhoenixScorer (multi-action) -> RankingScorer (value model) -> DppRerank
+  scoring          : PhoenixScorer (multi-action) -> RankingScorer (value model) -> ContentDedup -> DppRerank
   selection        : TopKScoreSelector
-  post-selection   : VisibilityFiltering hydrator + VFFilter
+  post-selection   : VisibilityFiltering hydrator + ContentDedupFilter + VFFilter
   side effects     : record served items
 
 The query carries a reference to the agent, whose state is the only data used.
@@ -18,6 +18,7 @@ The query carries a reference to the agent, whose state is the only data used.
 
 from __future__ import annotations
 
+import hashlib
 import math
 from collections import defaultdict
 
@@ -40,7 +41,7 @@ from .pipeline import (
 from .retrieval import offer_text, retrieve, text_vector, user_vectors
 from .simclusters import interested_in, known_for
 from .usercred import pagerank, to_reputation
-from .value_model import ScoringInputs, compute_value_scores
+from .value_model import ScoringInputs, compute_value_scores, ineligible_heads
 
 HISTORY_LEN = 24
 SOURCE_PRIORITY = {"thunder": 0, "intent": 1, "phoenix_retrieval": 2, "simclusters": 3, "popular": 4}
@@ -412,11 +413,90 @@ class RankingScorer(Scorer):
             return
         w = a.weights
         inputs = [ScoringInputs(c.producer, c.phoenix_scores, c.in_network, is_repost=bool(c.endorsers),
-                                exploration_bonus=w.new_producer_bonus if c.features.get("new_producer") else 0.0)
+                                exploration_bonus=w.new_producer_bonus if c.features.get("new_producer") else 0.0,
+                                ineligible_heads=ineligible_heads(c.features.get("labels", [])))
                   for c in cands]
         weighted, final = compute_value_scores(w, inputs)
         for c, ws, fs in zip(cands, weighted, final):
             c.weighted_score, c.score = ws, fs
+
+
+def content_keys(c: Candidate) -> list[str]:
+    """What identifies an item's content, for ContentDedup.
+
+    vm-ranker/scoring/content_dedup.rs keys a post by its original post id (reposts), quoted post id, media
+    ids and media MD5s. Our counterparts: the offer id (several endorsement chains reach the same offer),
+    the committed hash of paid information (``contentHash``: the same paid content sold under several
+    listings), a hash of free information's content, and one producer's SKU listed twice.
+    """
+    o = c.offer
+    keys = [f"offer:{c.offer_id}"]
+    if o.get("contentHash"):
+        keys.append(f"hash:{o['contentHash']}")
+    elif o.get("kind") == "information" and o.get("content"):
+        keys.append("text:" + hashlib.sha256(o["content"].encode()).hexdigest())
+    if o.get("sku"):
+        keys.append(f"sku:{o['producer']}:{o['sku']}")
+    return keys
+
+
+DEDUPED_SCORE = -1.0  # value-model scores are >= 0, so a deduplicated item sorts after every other item
+
+
+def _flagged_for_drop(c: Candidate) -> bool:
+    """Would the label rules of visibility.default_rules (FraudLabel, ScamRiskLabel) drop this item?"""
+    sev = {"fraud": 0.0, "hash-mismatch": 0.0, "scam-risk": 0.0}
+    for lab in c.features.get("labels", []):
+        if lab.get("label") in sev:
+            sev[lab["label"]] = max(sev[lab["label"]], float(lab.get("severity", 0.0)))
+    return max(sev["fraud"], sev["hash-mismatch"]) >= 0.5 or sev["scam-risk"] >= 0.7
+
+
+class ContentDedupScorer(Scorer):
+    """vm-ranker/scoring/content_dedup.rs (x-algorithm 716b683, ContentDedupEnabled default true).
+
+    Walk candidates by score, best first; a candidate sharing any content key with a better one is dropped
+    from the ranking (upstream sets its score to None). Runs after the value model and before DPP, as in
+    vm-ranker/scoring/mod.rs. Here the candidate is marked (``features["content_dup_of"]``), its score is
+    pushed below every other item, DPP skips it and ContentDedupFilter removes it after selection.
+
+    One deliberate difference from upstream: a copy the viewer's own labelers flag as fraud claims no
+    content keys. Visibility filtering runs after selection and will remove that copy; if it had first
+    removed the clean copy here, the viewer would see neither, and anyone already flagged could suppress
+    an honest producer's item just by copying it.
+    """
+
+    name = "ContentDedup"
+
+    def enabled(self, q):
+        return q["agent"].rank_mode != "chronological"
+
+    async def score(self, q, cands):
+        order = sorted(range(len(cands)), key=lambda i: (-cands[i].score, i))
+        seen: dict[str, str] = {}
+        for i in order:
+            c = cands[i]
+            if not math.isfinite(c.score):
+                continue
+            if _flagged_for_drop(c):
+                continue
+            keys = content_keys(c)
+            hit = next((seen[k] for k in keys if k in seen), None)
+            if hit is not None:
+                c.features["content_dup_of"] = hit
+                c.features["value_score"] = c.score
+                c.score = DEDUPED_SCORE
+                c.reasons.append(f"content_dedup:{hit}")
+                continue
+            for k in keys:
+                seen[k] = c.offer_id
+
+
+class ContentDedupFilter(Filter):
+    name = "ContentDedupFilter"
+
+    def keep(self, q, c):
+        return "content_dup_of" not in c.features
 
 
 class DppRerankScorer(Scorer):
@@ -434,7 +514,10 @@ class DppRerankScorer(Scorer):
         if len(cands) < 3:
             return
         model = q["agent"].model
-        head = sorted(cands, key=lambda c: c.score, reverse=True)[: 3 * self.top_k]
+        live = [c for c in cands if "content_dup_of" not in c.features]  # ContentDedup ran before DPP
+        if len(live) < 3:
+            return
+        head = sorted(live, key=lambda c: c.score, reverse=True)[: 3 * self.top_k]
         emb = np.stack([np.concatenate([model.item_vector(c.features["item_tokens"]), c.features["text_vec"]])
                         for c in head])
         order = dpp_order([c.score for c in head], emb, self.top_k, self.theta)
@@ -482,10 +565,10 @@ def build_for_you_pipeline(result_size: int = 10) -> CandidatePipeline:
         hydrators=[CoreDataHydrator(), ProducerHydrator(), MatchHydrator(), PopularityHydrator()],
         filters=[DropDuplicatesFilter(), CoreDataHydrationFilter(), AgeFilter(), SelfOfferFilter(),
                  PreviouslySeenFilter(), MutedKeywordFilter(), AuthorSocialgraphFilter()],
-        scorers=[PhoenixScorer(), RankingScorer(), DppRerankScorer(top_k=result_size)],
+        scorers=[PhoenixScorer(), RankingScorer(), ContentDedupScorer(), DppRerankScorer(top_k=result_size)],
         selector=TopKScoreSelector(result_size * 2),
         post_selection_hydrators=[VisibilityHydrator()],
-        post_selection_filters=[VFFilter()],
+        post_selection_filters=[ContentDedupFilter(), VFFilter()],
         side_effects=[RecordServed()],
         result_size=result_size,
     )

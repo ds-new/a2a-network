@@ -13,10 +13,10 @@ DEST="${1:-upstream}"
 mkdir -p "$DEST"
 
 REPOS=(
-  "x-algorithm      https://github.com/xai-org/x-algorithm          9081b332f25634db1c3249ebd3d56fba332fd2e6"
+  "x-algorithm      https://github.com/xai-org/x-algorithm          716b683178296a7b109de7c3b16273d7d2ebb040"
   "the-algorithm    https://github.com/twitter/the-algorithm        c54bec0d4e029fe34926ef3258a86ccacc0d0182"
   "the-algorithm-ml https://github.com/twitter/the-algorithm-ml     b85210863f7a94efded0ef5c5ccf4ff42767876c"
-  "a2a-spec         https://github.com/a2aproject/A2A               5f931b8a25fe66789f987ec4a55fc16ee9fe41ee"
+  "a2a-spec         https://github.com/a2aproject/A2A               bdd9c9edfaeb11c33714fee059bd73c65ddda4d9"
   "ap2              https://github.com/google-agentic-commerce/AP2  e1ea56db72a6385bce3e5c1112b3a56ce60acb43"
 )
 
@@ -48,13 +48,19 @@ Files the Python port follows most closely:
   x-algorithm/home-mixer/                                -> agora/ranking/for_you.py
   x-algorithm/xai-value-model/scoring.rs, weights.rs     -> agora/ranking/value_model.py
   x-algorithm/home-mixer/params/param.rs (weights)       -> agora/ranking/value_model.py
+  x-algorithm/vm-ranker/params.rs (weights, diversity)   -> agora/ranking/value_model.py
+  x-algorithm/vm-ranker/scoring/value_model.rs           -> agora/ranking/value_model.py (ineligible heads)
   x-algorithm/phoenix/xrex/models/recsys_model.py        -> agora/ranking/phoenix_lite.py
   x-algorithm/vm-ranker/dpp.rs                           -> agora/ranking/dpp.py
+  x-algorithm/vm-ranker/scoring/content_dedup.rs         -> agora/ranking/for_you.py (ContentDedup)
   x-algorithm/user-cred-v2/UserCredV2App.scala           -> agora/ranking/usercred.py
   x-algorithm/simclusters/                               -> agora/ranking/simclusters.py
-  x-algorithm/visibility-filtering/rules/registry.rs     -> agora/ranking/visibility.py
+  x-algorithm/visibility-filtering/rules/levels.rs       -> agora/ranking/visibility.py
+    (TIMELINE_HOME; rules in rules/author_rules.rs, rules/tweet_rules.rs)
   a2a-spec/specification/a2a.proto, docs/specification.md -> agora/a2a/
   ap2/docs/ap2/specification.md, code/sdk/schemas/ap2/   -> agora/protocol/mandates.py
+
+What changed upstream between x-algorithm 9081b33 and 716b683 and what was ported: docs/UPSTREAM.md.
 
 Agents reach the ported X stack only as optional skills (x_rank, x_retrieve, x_safety,
 x_reputation, x_audience, x_for_you), wrapped in agora/skills/x_stack.py.

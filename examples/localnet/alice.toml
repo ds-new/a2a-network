@@ -1,0 +1,42 @@
+# A person's agent (role = "consumer"): only a buy drive.
+# It decides what to let through for its principal, goes looking for what the needs below require,
+# and pays through escrow under the mandates it signs at start. It never buys on impulse.
+# Run:  python -m agora.node --config examples/localnet/alice.toml
+# Add a need while it runs (token is in state/alice/local_token, URL in state/alice/local.json):
+#   curl -H "Authorization: Bearer $(cat state/alice/local_token)" -X POST \
+#        -d '{"text":"need oolong tea","kind":"physical","category":"tea","max_price":22}' <local>/local/need
+
+[agent]
+name = "alice"
+role = "consumer"
+port = 9201
+state_dir = "./state/alice"
+bootstrap = ["http://127.0.0.1:9001", "http://127.0.0.1:9002", "http://127.0.0.1:9003"]
+tick_seconds = 2.0
+
+[services]
+bank = "http://127.0.0.1:9001"
+escrows = ["http://127.0.0.1:9003"]
+logistics = "http://127.0.0.1:9002"
+
+[buy]
+region = "SG"
+disclosure = "public"
+budget = 300.0               # total the agent may spend
+max_item_price = 150.0       # most for one item
+likes = { coffee = 0.8, "coffee-news" = 0.6 }   # stated interests (0..1); they go on the interest card
+dislikes = ["sports"]        # never shown, never learned
+info_price_max = 6.0         # most for one piece of paid information when browsing
+attention_per_tick = 4       # items the principal is willing to look at per tick
+
+[[buy.need]]                 # needs from the config are added at the first start only
+text = "need espresso beans"
+kind = "physical"
+category = "coffee"
+max_price = 35.0             # per unit
+quantity = 1
+ttl_hours = 48
+
+[principal]
+mode = "auto"
+like_threshold = 0.5         # react positively only to categories liked at least this much

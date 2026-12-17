@@ -6,6 +6,7 @@ Both carry the same A2A JSON-RPC bytes; only the socket layer differs.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import socket
 
 try:
@@ -62,7 +63,11 @@ class HttpServerGroup:
         config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning", lifespan="off",
                                 access_log=False)
         server = uvicorn.Server(config)
+        # many servers share one loop: none of them may take over SIGINT/SIGTERM. Older uvicorn installs
+        # handlers (install_signal_handlers); newer uvicorn captures signals for the duration of serve().
         server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
+        if hasattr(server, "capture_signals"):
+            server.capture_signals = contextlib.nullcontext  # type: ignore[method-assign]
         sock = _RESERVED.pop(port, None)  # reserved by free_port: serve on it, no rebinding race
         task = asyncio.create_task(server.serve(sockets=[sock] if sock is not None else None))
         self._servers.append((server, task))

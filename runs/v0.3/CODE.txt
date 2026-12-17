@@ -1,0 +1,8 @@
+Runs in this folder were produced on 2026-12-16 by /tmp/exp/run_all.sh from a frozen copy of the code.
+  agora/ fingerprint (sha256 over the sorted sha256sum listing of agora/**/*.py, first 16 hex): bdfce3f55bd573ed
+  command per comparison: python -m agora.sim.run --transport memory --seed 7 --seeds 10 --out runs/v0.3/<name> [switches]
+  switches: full (none) | no-seller-push | no-buyer-pull | no-push-no-pull (both) | no-evidence | no-compare | v02-economy
+  repeat check: seeds 7 and 8 of "full" run a second time gave reports identical in every field except wall_seconds.
+Later changes to agora/ (the 100-agent test: a scaled population, a fix to forwarding at the depth limit of a
+recommendation chain, a lazily loaded library; fingerprint 695b8df61e8e289b) do not change these runs: "full" seed 7 and
+"no-buyer-pull" seed 8 were run again on the new code and their reports are identical in every field except wall_seconds.

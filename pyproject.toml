@@ -1,7 +1,7 @@
 [project]
 name = "a2a-agora"
-version = "0.2.0"
-description = "A de-platformized network of agents that decide for their principals what goods and information to publish, receive and buy, over A2A v1.0; the X recommender stack is one optional skill"
+version = "0.3.0"
+description = "A de-platformized network of agents that actively sell what they have and actively get what they need, goods and information alike, over A2A v1.0; the X recommender stack is one optional skill"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "Apache-2.0" }
@@ -20,6 +20,7 @@ dev = ["pytest>=8"]
 
 [project.scripts]
 agora-sim = "agora.sim.run:main"
+agora-node = "agora.node.__main__:main"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

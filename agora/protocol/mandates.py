@@ -16,11 +16,9 @@ The ``vct`` values and constraint type names are AP2's.
 
 from __future__ import annotations
 
-import uuid
-
-from .. import clock
+from .. import clock, ids
 from ..crypto import KeyPair, SignatureError, jws_sign, jws_verify, text_hash
-from .schema import TYP, verify_checkout
+from .schema import TYP, is_amount, verify_checkout
 
 VCT_OPEN_CHECKOUT = "mandate.checkout.open.1"
 VCT_CHECKOUT = "mandate.checkout.1"
@@ -33,7 +31,7 @@ class MandateError(ValueError):
 
 
 def _sign(payload: dict, key: KeyPair) -> str:
-    return jws_sign({**payload, "iss": key.did, "jti": str(uuid.uuid4())}, key, typ=TYP["mandate"])
+    return jws_sign({**payload, "iss": key.did, "jti": ids.new_id()}, key, typ=TYP["mandate"])
 
 
 def _verify(token: str, vct: str, expected_kid: str | None = None) -> dict:
@@ -77,6 +75,21 @@ def open_payment_mandate(principal: KeyPair, agent_did: str, *, max_amount: floa
     return _sign({"vct": VCT_OPEN_PAYMENT, "constraints": constraints, "cnf": {"kid": agent_did},
                   "payment_instrument": {"type": "agora.account", "holder": principal.did},
                   "iat": t, "exp": t + ttl_s}, principal)
+
+
+def standing_mandates(principal: KeyPair, agent_did: str, *, line_items: list[dict], max_amount: float,
+                      budget: float, allowed_payees: list[str], ttl_s: float = 30 * 86400) -> tuple[str, str]:
+    """The two documents a principal signs once to let an agent buy on its behalf: what it may order and what
+    it may pay. This is the only step that needs the principal's key; it can happen on another device."""
+    return (open_checkout_mandate(principal, agent_did, line_items=line_items, ttl_s=ttl_s),
+            open_payment_mandate(principal, agent_did, max_amount=max_amount, budget=budget,
+                                 allowed_payees=allowed_payees, ttl_s=ttl_s))
+
+
+def open_mandate_parties(token: str, vct: str) -> tuple[str, str | None]:
+    """(principal DID, agent DID) of a valid open mandate."""
+    p = _verify(token, vct)
+    return p["iss"], (p.get("cnf") or {}).get("kid")
 
 
 # ----------------------------------------------------------- closed mandates
@@ -130,11 +143,14 @@ def verify_payment_chain(open_token: str, closed_token: str, *, spent: float = 0
     agent_did = (op.get("cnf") or {}).get("kid")
     pp = _verify(closed_token, VCT_PAYMENT, expected_kid=agent_did)
     amount = pp["payment_amount"]["amount"]
+    if not is_amount(amount, positive=True):
+        # whatever the mandate allows, a payment is a positive amount: a negative one would run backwards
+        raise MandateError("a payment must be a positive amount")
     rng = _constraint(op, "payment.amount_range")
-    if rng and not (rng["min"] <= amount <= rng["max"]):
+    if rng and not (is_amount(rng.get("min")) and is_amount(rng.get("max")) and rng["min"] <= amount <= rng["max"]):
         raise MandateError(f"amount {amount} outside the allowed range")
     budget = _constraint(op, "payment.budget")
-    if budget and spent + amount > budget["max"] + 1e-9:
+    if budget and not (is_amount(budget.get("max")) and spent + amount <= budget["max"] + 1e-9):
         raise MandateError("budget exhausted")
     payees = _constraint(op, "payment.allowed_payees")
     if payees and pp["payee"]["did"] not in payees["allowed"]:

@@ -1,0 +1,636 @@
+"""Run one agent as one OS process.
+
+``build_agent`` turns a validated config into the kernel class for its role (a ProsumerAgent for a
+prosumer, so both drives share one identity); ``Node`` gives it a life outside the simulation:
+
+    start:  identity and object store from state_dir -> resolve services from their Agent Cards ->
+            serve A2A (config host:port) and the local control API (127.0.0.1 only) -> bootstrap ->
+            announce (interest card, capability card, an opening batch per category)
+    tick:   sell step -> gossip -> buy step            (labeler: analyze; bank/escrow/logistics: gossip)
+    stop:   after --ticks N, or on SIGINT/SIGTERM; state is written on every tick and at exit.
+
+Nothing here changes the kernel. Persistence hooks into the agent by wrapping ``ingest`` (see
+store.journal_ingest) and by reading/writing public attributes of the drives.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hmac
+import json
+import logging
+import os
+import signal
+import socket
+import time
+from collections import Counter, deque
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+try:
+    import httpx  # type: ignore
+except ImportError:  # pragma: no cover
+    import httpx2 as httpx  # type: ignore
+
+import uvicorn
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from starlette.routing import Route
+
+from .. import clock
+from ..agents.base import AgoraAgent, Peer
+from ..agents.consumer import ConsumerAgent
+from ..agents.infra import BankAgent, EscrowAgent, LabelerAgent, LogisticsAgent
+from ..agents.merchant import Listing, MerchantAgent
+from ..agents.prosumer import ProsumerAgent
+from ..crypto import KeyPair, jws_decode_unverified
+from ..mind.consumer_brain import ConsumerRuleBrain
+from ..mind.producer_brain import ProducerRuleBrain
+from ..mind.profile import UserProfile
+from ..protocol.records import sign_instruction
+from ..protocol.schema import INFORMATION, PHYSICAL
+from ..protocol.store import GOSSIP_KINDS
+from . import store as st
+from .config import Capability, ConfigError, NodeConfig, SellConfig, _need, _Table
+from .principal import AutoPrincipal
+
+log = logging.getLogger("agora.node")
+
+
+# --------------------------------------------------------------------------- assembling the agent
+
+
+@dataclass
+class Services:
+    """Service agents this node relies on, resolved from their Agent Cards (DID, RPC URL, roles)."""
+    bank: Peer | None = None
+    escrows: list[Peer] = field(default_factory=list)
+    logistics: Peer | None = None
+    labelers: list[Peer] = field(default_factory=list)
+    reviewers: list[Peer] = field(default_factory=list)
+
+    def all(self) -> list[Peer]:
+        return [p for p in (self.bank, self.logistics, *self.escrows, *self.labelers, *self.reviewers) if p is not None]
+
+
+async def resolve_services(cfg: NodeConfig, http, *, wait_s: float | None = None) -> Services:
+    """Fetch and verify each configured service's Agent Card, retrying while it is not up yet.
+
+    Uses AgoraAgent.discover on a throw-away probe identity, so the check is the kernel's own
+    (card signed by the DID it claims)."""
+    sv = cfg.services
+    urls = [u for u in (sv.bank, sv.logistics, *sv.escrows, *sv.labelers, *sv.reviewers) if u]
+    found: dict[str, Peer] = {}
+    deadline = time.monotonic() + (cfg.service_wait_s if wait_s is None else wait_s)
+    probe = AgoraAgent("probe", port=1, seed=os.urandom(16).hex(), http=http)
+    while True:
+        for u in urls:
+            if u not in found:
+                probe.peers.clear()
+                peer = await probe.discover(u)
+                if peer is not None:
+                    found[u] = peer
+        missing = [u for u in urls if u not in found]
+        if not missing:
+            break
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"services not reachable (no valid Agent Card): {', '.join(missing)}")
+        await asyncio.sleep(0.5)
+    return Services(bank=found.get(sv.bank) if sv.bank else None, escrows=[found[u] for u in sv.escrows],
+                    logistics=found.get(sv.logistics) if sv.logistics else None,
+                    labelers=[found[u] for u in sv.labelers], reviewers=[found[u] for u in sv.reviewers])
+
+
+def sell_face(agent: AgoraAgent) -> MerchantAgent | None:
+    if isinstance(agent, ProsumerAgent):
+        return agent.seller
+    return agent if isinstance(agent, MerchantAgent) else None
+
+
+def buy_face(agent: AgoraAgent) -> ConsumerAgent | None:
+    if isinstance(agent, ProsumerAgent):
+        return agent.buyer
+    return agent if isinstance(agent, ConsumerAgent) else None
+
+
+def listing_factory(sell: SellConfig, seller: MerchantAgent) -> Callable[[str, bool, float], Listing]:
+    """MerchantAgent.make_listing from the [[sell.product]] templates: same-category templates take turns."""
+    caps: dict[str, Capability] = {c.category: c for c in sell.capabilities}
+    turn: Counter = Counter()
+
+    def make(category: str, paid: bool, price: float) -> Listing:
+        temps = [p for p in sell.products if p.category == category]
+        t = temps[turn[category] % len(temps)]
+        turn[category] += 1
+        cap = caps[category]
+        sku = f"{category}-{os.urandom(4).hex()}"
+        common = dict(sku=sku, title=t.title, description=t.description or t.title, category=category,
+                      tags=list(t.tags) or [category], ttl_hours=t.ttl_hours)
+        if cap.kind == PHYSICAL:
+            return Listing(kind=PHYSICAL, list_price=price, cost=seller.unit_cost(category), inventory=t.inventory,
+                           ship_regions=list(sell.regions), min_quantity=cap.min_quantity, **common)
+        if paid or cap.paid_only:
+            return Listing(kind=INFORMATION, list_price=price, content=t.content or t.description or t.title,
+                           teaser=t.teaser, min_quantity=1, **common)
+        return Listing(kind=INFORMATION, list_price=0.0, content=t.content or t.description or t.title, **common)
+    return make
+
+
+def _profile(cfg: NodeConfig) -> UserProfile:
+    b = cfg.buy
+    assert b is not None
+    likes, price_max = dict(b.likes), dict(b.price_max)
+    max_q, trade = b.max_quantity, b.trade
+    if cfg.inputs:   # a business: its interest card announces the inputs it buys, in lots
+        caps = {c.category: c for c in cfg.sell.capabilities} if cfg.sell else {}
+        for inp in cfg.inputs:
+            likes.setdefault(inp.category, 0.9)
+            ref = max((c.input_price.get(inp.category, 0.0) for c in caps.values()), default=0.0)
+            if inp.category not in price_max and (inp.max_price or ref):
+                price_max[inp.category] = round(inp.max_price or ref * 1.5, 2)
+            if inp.kind == PHYSICAL:
+                max_q = max(max_q, 2 * inp.lot)
+        trade = True
+    return UserProfile(likes=likes, dislikes=set(b.dislikes), stated_likes=set(likes), price_max=price_max,
+                       default_price_max=b.default_price_max, info_price_max=b.info_price_max,
+                       attention_per_tick=b.attention_per_tick, max_quantity=max_q, trade=trade, explore=b.explore,
+                       use_evidence=b.use_evidence, compare_quotes=b.compare_quotes, region=b.region,
+                       disclosure=b.disclosure)
+
+
+def _checkout_items(cfg: NodeConfig, profile: UserProfile) -> list[dict] | None:
+    """What the open checkout mandate lets the agent buy. A business that only restocks inputs may buy
+    only those inputs; with explicit needs too, also ordinary goods up to the usual quantity."""
+    b = cfg.buy
+    if b.checkout_items is not None:
+        return b.checkout_items
+    if not cfg.inputs:
+        return None   # kernel default: any goods up to max_quantity, information one at a time
+    items = [{"kind": i.kind, "category": i.category, "maxQuantity": 2 * i.lot if i.kind == PHYSICAL else 1}
+             for i in cfg.inputs]
+    if b.needs:
+        items += [{"kind": PHYSICAL, "maxQuantity": b.max_quantity}, {"kind": INFORMATION, "maxQuantity": 1}]
+    return items
+
+
+def build_agent(cfg: NodeConfig, *, identity: dict, services: Services, http=None) -> AgoraAgent:
+    """The kernel agent for ``cfg.role``, wired to the resolved services. No I/O happens here."""
+    kw: dict[str, Any] = dict(port=cfg.port, host=cfg.host, seed=identity["agent_seed"], rng_seed=cfg.rng_seed,
+                              trusted_escrows={e.did for e in services.escrows} or None)
+    if http is not None:
+        kw["http"] = http
+    role = cfg.role
+    if role == "bank":
+        return BankAgent(cfg.name, **kw)
+    if role == "logistics":
+        return LogisticsAgent(cfg.name, **kw)
+    if role == "escrow":
+        return EscrowAgent(cfg.name, fee_bps=cfg.escrow_fee_bps, bank=services.bank,
+                           carriers={services.logistics.did} if services.logistics else set(), **kw)
+    if role == "labeler":
+        return LabelerAgent(cfg.name, min_refunds=cfg.labeler_min_refunds, refund_rate=cfg.labeler_refund_rate, **kw)
+
+    principal_key = KeyPair.from_seed(identity["principal_seed"])
+    sell = buy = None
+    if cfg.sell is not None:
+        s = cfg.sell
+        sell = dict(escrows=services.escrows, logistics=services.logistics, referral_bps=s.referral_bps,
+                    min_margin=s.min_margin, ttl_hours=s.ttl_hours, min_batch=s.min_batch, regions=s.regions,
+                    capabilities={c.category: c.as_kernel() for c in s.capabilities}, use_x_skills=False,
+                    brain=ProducerRuleBrain(seed=cfg.rng_seed), payout=principal_key.did)
+    if cfg.buy is not None:
+        b = cfg.buy
+        profile = _profile(cfg)
+        lots = [i.lot for i in cfg.inputs if i.kind == PHYSICAL]
+        max_order = b.max_order_amount or round(b.max_item_price * max([1, *lots]), 2)
+        buy = dict(principal=AutoPrincipal(profile, like_threshold=cfg.principal.like_threshold,
+                                           rating=cfg.principal.rating),
+                   principal_key=principal_key, profile=profile, bank=services.bank, escrows=services.escrows,
+                   logistics=services.logistics, labelers={p.did for p in services.labelers},
+                   reviewers={p.did for p in services.reviewers}, use_x_skills=b.use_x_skills,
+                   brain=ConsumerRuleBrain(explore_rate=0.35 if b.explore else 0.0), budget=b.budget,
+                   max_item_price=b.max_item_price, max_order_amount=max_order,
+                   checkout_items=_checkout_items(cfg, profile))
+    if role == "consumer":
+        agent: AgoraAgent = ConsumerAgent(cfg.name, **buy, **kw)
+    elif role == "producer":
+        agent = MerchantAgent(cfg.name, **sell, **kw)
+    else:
+        if buy is not None and sell is not None:
+            sell.pop("payout")   # ProsumerAgent pays sales into the buy drive's principal account
+        agent = ProsumerAgent(cfg.name, sell=sell, buy=buy, inputs={i.category: i.as_kernel() for i in cfg.inputs},
+                              **kw)
+    seller = sell_face(agent)
+    if seller is not None:
+        seller.make_listing = listing_factory(cfg.sell, seller)
+    return agent
+
+
+# --------------------------------------------------------------------------- serving
+
+
+def _bind(host: str, port: int) -> socket.socket:
+    fam = socket.AF_INET6 if ":" in host else socket.AF_INET
+    sock = socket.socket(fam, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        sock.bind((host, port))
+    except OSError:
+        sock.close()
+        raise
+    return sock
+
+
+async def serve_app(app, host: str, port: int) -> tuple[uvicorn.Server, asyncio.Task, int]:
+    """Start a uvicorn server on host:port (0 = any free port) in this loop; returns the bound port.
+
+    uvicorn's own signal capture is disabled: the Node owns SIGINT/SIGTERM."""
+    sock = _bind(host, port)
+    bound = sock.getsockname()[1]
+    server = uvicorn.Server(uvicorn.Config(app, log_level="warning", lifespan="off", access_log=False))
+    server.capture_signals = contextlib.nullcontext  # type: ignore[method-assign]
+    server.install_signal_handlers = lambda: None  # type: ignore[method-assign]  (older uvicorn)
+    task = asyncio.create_task(server.serve(sockets=[sock]))
+    for _ in range(1000):
+        if server.started:
+            return server, task, bound
+        if task.done():
+            task.result()
+            raise RuntimeError(f"server on {host}:{port} exited at start")
+        await asyncio.sleep(0.01)
+    raise RuntimeError(f"server on {host}:{port} did not start")
+
+
+# --------------------------------------------------------------------------- the node
+
+
+class Node:
+    """One agent, one process: servers, persistence, the tick loop and the local control API."""
+
+    def __init__(self, cfg: NodeConfig, *, http=None, max_ticks: int | None = None, hold: bool = False,
+                 tick_seconds: float | None = None):
+        self.cfg = cfg
+        self.max_ticks, self.hold = max_ticks, hold
+        self.tick_seconds = cfg.tick_seconds if tick_seconds is None else tick_seconds
+        self._own_http = http is None
+        self.http = http or httpx.AsyncClient(timeout=30, trust_env=False,
+                                              limits=httpx.Limits(max_connections=64, max_keepalive_connections=16))
+        self.state_dir = st.ensure_dir(cfg.state_dir)
+        self.agent: AgoraAgent | None = None
+        self.principal_key: KeyPair | None = None
+        self.services = Services()
+        self.journal = st.ObjectJournal(self.state_dir)
+        self.token = ""
+        self.ticks = 0
+        self.ticks_done = False
+        self.started_at = 0.0
+        self.local_url = ""
+        self.deals: deque = deque(maxlen=500)   # purchases this node made: who from, what, how it ended
+        self.tick_errors = 0
+        self.last_tick: dict = {}
+        self.genesis: set[str] = set()
+        self.announced_at = 0.0
+        self._servers: list[tuple[uvicorn.Server, asyncio.Task]] = []
+        self.stop_event = asyncio.Event()
+
+    # ------------------------------------------------------------ start
+    async def start(self) -> None:
+        cfg = self.cfg
+        identity = st.load_or_create_identity(self.state_dir, with_principal=cfg.has_principal, seed=cfg.seed,
+                                              principal_seed=cfg.principal_seed)
+        self.token = st.load_or_create_token(self.state_dir)
+        self.services = await resolve_services(cfg, self.http)
+        agent = self.agent = build_agent(cfg, identity=identity, services=self.services, http=self.http)
+        # The kernel agent gets the principal's two signed mandates and never the key. This node does keep
+        # the key, in its own object, to read the balance and to sign fresh mandates at the next start
+        # (docs/NODE.md, limits): whoever runs the node is the principal.
+        self.principal_key = KeyPair.from_seed(identity["principal_seed"]) if identity.get("principal_seed") else None
+        del identity
+        for p in self.services.all():
+            agent.peers.setdefault(p.did, p)
+        kept, dropped = self.journal.replay(agent.store)
+        state_path = self.state_dir / st.STATE
+        fresh = not state_path.exists()
+        if fresh:
+            self._first_start()
+        else:
+            self._restore(st.read_json(state_path))
+        self._apply_genesis()
+        st.journal_ingest(agent, self.journal)
+        server, task, _ = await serve_app(agent.app, cfg.host, cfg.port)
+        self._servers.append((server, task))
+        lserver, ltask, lport = await serve_app(self.local_app(), "127.0.0.1", cfg.local_port)
+        self._servers.append((lserver, ltask))
+        self.local_url = f"http://127.0.0.1:{lport}"
+        self.started_at = time.time()
+        st.write_json(self.state_dir / st.LOCAL, {"name": cfg.name, "role": cfg.role, "did": agent.did,
+                                                  "a2a": agent.base_url, "local": self.local_url, "pid": os.getpid()},
+                      mode=0o644)
+        log.info("%s (%s) %s serving A2A at %s, local API at %s; %d objects reloaded (%d dropped), %s start",
+                 cfg.name, cfg.role, agent.did, agent.base_url, self.local_url, kept, dropped,
+                 "first" if fresh else "re")
+        await agent.bootstrap(cfg.bootstrap)
+        await self.announce(opening=True)
+        self.snapshot()
+
+    def _first_start(self) -> None:
+        """What only happens once in a node's life: config needs and opening stock."""
+        b, s = buy_face(self.agent), sell_face(self.agent)
+        if b is not None:
+            for n in self.cfg.buy.needs:
+                b.profile.add_need(text=n.text, kind=n.kind, category=n.category, max_price=n.max_price,
+                                   quantity=n.quantity, ttl_s=n.ttl_hours * 3600, purpose=n.purpose)
+        if s is not None:
+            for inp in self.cfg.inputs:
+                s.stock[inp.category] += inp.opening_stock
+
+    def _apply_genesis(self) -> None:
+        """Bank only: open each configured account once (tracked by DID across restarts)."""
+        if not isinstance(self.agent, BankAgent):
+            return
+        for acc in self.cfg.bank_accounts:
+            if acc.did not in self.genesis:
+                self.agent.open_account(acc.did, acc.balance)
+                self.genesis.add(acc.did)
+
+    async def announce(self, opening: bool = False) -> None:
+        """Interest card (buy drive), capability card and, if the shelf is empty, an opening batch (sell drive)."""
+        b, s = buy_face(self.agent), sell_face(self.agent)
+        if b is not None:
+            await b.share_card()
+        if s is not None:
+            await s.publish_capabilities()
+            if opening and self.cfg.sell.open_with_stock:
+                for cap in self.cfg.sell.capabilities:
+                    if s.active_count(cap.category) == 0:
+                        await s.produce(cap.category, paid=cap.kind == INFORMATION)
+        self.announced_at = time.time()
+
+    # ------------------------------------------------------------ persistence
+    def snapshot(self) -> None:
+        a = self.agent
+        if a is None:
+            return
+        data: dict[str, Any] = {"version": 1, "ticks": self.ticks, "saved_at": time.time(),
+                                "ledgers": st.snapshot_ledgers(a), "nonces": st.snapshot_replay_guard(a),
+                                "deals": list(self.deals),
+                                "genesis": sorted(self.genesis), "tick_errors": self.tick_errors}
+        if (b := buy_face(a)) is not None:
+            data["buy"] = st.snapshot_buyer(b)
+        if (s := sell_face(a)) is not None:
+            data["sell"] = st.snapshot_seller(s)
+        if isinstance(a, BankAgent):
+            data["bank"] = st.snapshot_bank(a)
+        if isinstance(a, EscrowAgent):
+            data["escrow"] = st.snapshot_escrow(a)
+        if isinstance(a, LogisticsAgent):
+            data["carrier"] = st.snapshot_carrier(a)
+        st.write_json(self.state_dir / st.STATE, data)
+
+    def _restore(self, data: dict) -> None:
+        a = self.agent
+        self.ticks = int(data.get("ticks", 0))
+        self.deals.extend(data.get("deals", []))
+        self.genesis = set(data.get("genesis", []))
+        self.tick_errors = int(data.get("tick_errors", 0))
+        st.restore_ledgers(a, data.get("ledgers", []))
+        st.restore_replay_guard(a, data.get("nonces", {}))
+        if (b := buy_face(a)) is not None and "buy" in data:
+            st.restore_buyer(b, data["buy"])
+        if (s := sell_face(a)) is not None and "sell" in data:
+            st.restore_seller(s, data["sell"])
+        if isinstance(a, BankAgent) and "bank" in data:
+            st.restore_bank(a, data["bank"])
+        if isinstance(a, EscrowAgent) and "escrow" in data:
+            st.restore_escrow(a, data["escrow"])
+        if isinstance(a, LogisticsAgent) and "carrier" in data:
+            st.restore_carrier(a, data["carrier"])
+
+    # ------------------------------------------------------------ one tick
+    async def tick(self) -> dict:
+        a, cfg = self.agent, self.cfg
+        report: dict[str, Any] = {"tick": self.ticks + 1}
+        if time.time() - self.announced_at > cfg.announce_hours * 3600:
+            await self.announce()
+        if isinstance(a, ProsumerAgent):
+            report["sell"] = await a.sell_step()
+        elif isinstance(a, MerchantAgent):
+            report["sell"] = await a.step()
+        await a.learn_peers(cfg.bootstrap, limit=len(cfg.bootstrap))   # bootstrap peers that were down at start
+        await a.gossip_round(fanout=cfg.gossip_fanout)
+        bought = None
+        if isinstance(a, ProsumerAgent):
+            bought = await a.buy_step()
+        elif isinstance(a, ConsumerAgent):
+            bought = await a.step()
+        if bought is not None:
+            self._record_deals(bought)
+            report["buy"] = {"purchases": len(bought.get("purchases", [])),
+                             "decisions": dict(bought.get("decisions", {}))}
+        if isinstance(a, LabelerAgent):
+            report["labels"] = len(await a.analyze())
+        self.ticks += 1
+        self.last_tick = report
+        return report
+
+    def _record_deals(self, report: dict) -> None:
+        names = {p.did: p.name for p in self.agent.peers.values()}
+        for o in report.get("purchases", []):
+            offer = o.get("offer") or {}
+            self.deals.append({
+                "t": round(clock.now(), 3), "status": o.get("status"), "producer": o.get("producer"),
+                "producerName": names.get(o.get("producer"), ""), "category": o.get("category") or offer.get("category"),
+                "kind": o.get("kind"), "title": offer.get("title"), "quantity": o.get("quantity", 1),
+                "unitPrice": o.get("unitPrice"), "amount": o.get("amount"), "purpose": o.get("purpose"),
+                "why": o.get("why"), "error": o.get("error")})
+
+    # ------------------------------------------------------------ main loop
+    async def run(self) -> None:
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            with contextlib.suppress(NotImplementedError, RuntimeError):
+                loop.add_signal_handler(sig, self.stop_event.set)
+        try:
+            await self.start()
+            await self.loop()
+            if self.hold and not self.stop_event.is_set():
+                log.info("%s finished %d ticks; holding (serving only) until signalled", self.cfg.name, self.ticks)
+                await self.stop_event.wait()
+        finally:
+            await self.close()
+
+    async def loop(self) -> None:
+        start_ticks = self.ticks
+        while not self.stop_event.is_set():
+            if self.max_ticks is not None and self.ticks - start_ticks >= self.max_ticks:
+                break
+            t0 = time.monotonic()
+            try:
+                rep = await self.tick()
+                log.debug("%s tick %s: %s", self.cfg.name, rep["tick"], json.dumps(rep, default=str)[:400])
+            except Exception:  # noqa: BLE001  one bad tick must not take the node down
+                self.tick_errors += 1
+                self.ticks += 1
+                log.exception("%s: tick failed", self.cfg.name)
+            self.snapshot()
+            wait = self.tick_seconds - (time.monotonic() - t0)
+            if wait > 0:
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(self.stop_event.wait(), wait)
+        self.ticks_done = True
+
+    async def close(self) -> None:
+        try:
+            self.snapshot()
+        except Exception:  # noqa: BLE001
+            log.exception("final snapshot failed")
+        self.journal.close()
+        for server, _ in self._servers:
+            server.should_exit = True
+        await asyncio.gather(*(t for _, t in self._servers), return_exceptions=True)
+        self._servers.clear()
+        if self._own_http:
+            await self.http.aclose()
+
+    # ------------------------------------------------------------ local control API
+    def local_app(self) -> Starlette:
+        def guarded(fn):
+            async def handler(request: Request):
+                auth = request.headers.get("authorization", "")
+                if not (self.token and hmac.compare_digest(auth.encode(), f"Bearer {self.token}".encode())):
+                    return JSONResponse({"error": "missing or wrong bearer token"}, status_code=401)
+                try:
+                    return await fn(request)
+                except ConfigError as exc:
+                    return JSONResponse({"error": str(exc)}, status_code=400)
+            return handler
+
+        return Starlette(routes=[Route("/local/state", guarded(self._api_state), methods=["GET"]),
+                                 Route("/local/need", guarded(self._api_need), methods=["POST"]),
+                                 Route("/local/offer", guarded(self._api_offer), methods=["POST"])])
+
+    async def _body(self, request: Request) -> dict:
+        try:
+            body = await request.json()
+        except Exception as exc:  # noqa: BLE001
+            raise ConfigError("body", "expected a JSON object") from exc
+        if not isinstance(body, dict):
+            raise ConfigError("body", "expected a JSON object")
+        return body
+
+    async def _api_state(self, request: Request) -> JSONResponse:
+        return JSONResponse(await self.state_view())
+
+    async def _api_need(self, request: Request) -> JSONResponse:
+        b = buy_face(self.agent)
+        if b is None:
+            return JSONResponse({"error": "this node has no buy drive"}, status_code=409)
+        n = _need(_Table(await self._body(request), "body"))
+        need = b.profile.add_need(text=n.text, kind=n.kind, category=n.category, max_price=n.max_price,
+                                  quantity=n.quantity, ttl_s=n.ttl_hours * 3600, purpose=n.purpose)
+        self.snapshot()
+        return JSONResponse({"need": {**need.brief(), "status": need.status}}, status_code=201)
+
+    async def _api_offer(self, request: Request) -> JSONResponse:
+        s = sell_face(self.agent)
+        if s is None:
+            return JSONResponse({"error": "this node has no sell drive"}, status_code=409)
+        body = await self._body(request)
+        cat = body.get("category")
+        if cat not in s.capabilities:
+            raise ConfigError("body.category", f"not a capability of this node: {cat!r}")
+        paid = bool(body.get("paid", s.capabilities[cat]["kind"] == INFORMATION))
+        tok = await s.produce(cat, paid=paid)
+        if tok is None:
+            return JSONResponse({"error": "not produced: inputs out of stock", "stock": dict(s.stock)}, status_code=409)
+        offer = jws_decode_unverified(tok)[1]   # our own signature, just made
+        self.snapshot()
+        return JSONResponse({"offer": _offer_brief(s, offer)}, status_code=201)
+
+    async def balance(self) -> float | None:
+        """The principal's balance, read from the bank with a request signed by the principal key."""
+        a = self.agent
+        key = self.principal_key
+        if key is None or self.services.bank is None:
+            return None
+        try:
+            res = await a.send(self.services.bank.rpc_url,
+                               {"type": "agora.balance", "instruction": sign_instruction(key, {"type": "agora.balance"})})
+            d = a.status_data(res, "agora.balance") or {}
+            return d.get("balance")
+        except Exception:  # noqa: BLE001
+            return None
+
+    async def state_view(self) -> dict:
+        """What the principal (or a script) sees. Contains no seeds and no tokens."""
+        a = self.agent
+        b, s = buy_face(a), sell_face(a)
+        key = self.principal_key
+        out: dict[str, Any] = {
+            "name": self.cfg.name, "role": self.cfg.role, "did": a.did, "principalDid": key.did if key else None,
+            "a2a": a.base_url, "roles": a.roles(), "ticks": self.ticks, "ticksDone": self.ticks_done,
+            "tickErrors": self.tick_errors, "uptime": round(time.time() - self.started_at, 1),
+            "peers": len(a.peers), "objects": {k: len(a.store._table(k)) for k in GOSSIP_KINDS},
+            "balance": await self.balance(),
+            "counters": {name: {k: round(v, 2) for k, v in m.counters.items()}
+                         for name, m in zip(self._ledger_names(), a.ledgers())},
+            "lastTick": self.last_tick,
+        }
+        if b is not None:
+            out["needs"] = [{**n.brief(), "status": n.status, "purpose": n.purpose, "satisfiedBy": n.satisfied_by}
+                            for n in b.profile.needs]
+            out["purchases"] = list(self.deals)[-100:]
+        if s is not None:
+            out["offers"] = [_offer_brief(s, p) for _, p in s.active_offer_tokens()]
+            out["stock"] = {k: v for k, v in s.stock.items() if v}
+            out["sales"] = {"orders": int(s.metrics.counters.get("orders", 0)),
+                            "units": int(s.metrics.counters.get("units_sold", 0)),
+                            "revenueGross": round(s.metrics.counters.get("revenue_gross", 0.0), 2)}
+            out["prices"] = {c: s.price_for(c) for c in s.capabilities}
+        log_ = getattr(a, "decision_log", None) if isinstance(a, ProsumerAgent) else (
+            a.decision_log if isinstance(a, (ConsumerAgent, MerchantAgent)) else None)
+        if log_ is not None:
+            out["decisions"] = [_decision_brief(d) for d in list(log_)[-20:]]
+        if isinstance(a, BankAgent):
+            out["bank"] = {"accounts": len(a.balances), "total": round(sum(a.balances.values()), 2),
+                           "payments": int(a.metrics.counters.get("payments", 0))}
+        if isinstance(a, EscrowAgent):
+            out["escrow"] = dict(Counter(c["status"] for c in a.contracts.values()))
+        return out
+
+    def _ledger_names(self) -> list[str]:
+        a = self.agent
+        if isinstance(a, ProsumerAgent):
+            return ["node"] + ["sell" if f is a.seller else "buy" for f in a.faces()]
+        return ["node"]
+
+
+def _offer_brief(s: MerchantAgent, p: dict) -> dict:
+    sku = s.sku_of_offer.get(p["offerId"])
+    lst = s.listings.get(sku) if sku else None
+    return {"offerId": p["offerId"], "title": p["title"], "category": p["category"], "kind": p["kind"],
+            "price": p["price"]["amount"], "inventory": lst.inventory if lst and p["kind"] == PHYSICAL else None,
+            "minQuantity": p.get("minQuantity", 1)}
+
+
+def _decision_brief(d: dict) -> dict:
+    out = {k: d.get(k) for k in ("drive", "action", "target", "reason", "title") if d.get(k) is not None}
+    args = d.get("args") or {}
+    for k in ("need", "reservation", "to", "factor"):
+        if k in args:
+            out[k] = args[k]
+    return out
+
+
+def load_local(state_dir: Path) -> tuple[str, str]:
+    """(local API URL, bearer token) of a running node, read from its state_dir (same user only)."""
+    info = st.read_json(Path(state_dir) / st.LOCAL)
+    tok = (Path(state_dir) / st.TOKEN).read_text(encoding="utf-8").strip()
+    return info["local"], tok
+
+
+__all__ = ["Node", "Services", "build_agent", "resolve_services", "sell_face", "buy_face", "listing_factory",
+           "serve_app", "load_local"]

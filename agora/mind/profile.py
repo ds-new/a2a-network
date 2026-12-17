@@ -10,10 +10,9 @@ reacts to what the agent shows. Stated dislikes are never overridden by learning
 from __future__ import annotations
 
 import re
-import uuid
 from dataclasses import dataclass, field
 
-from .. import clock
+from .. import clock, ids
 from ..crypto import KeyPair
 from ..protocol.schema import INFORMATION, PHYSICAL, make_interest_card
 
@@ -28,12 +27,15 @@ class Need:
     max_price: float
     quantity: int = 1
     deadline: float | None = None
-    need_id: str = field(default_factory=lambda: "need-" + uuid.uuid4().hex[:10])
+    need_id: str = field(default_factory=lambda: "need-" + ids.new_id().replace("-", "")[:10])
     created_at: float = field(default_factory=clock.now)
-    status: str = "open"            # open | satisfied | expired
+    status: str = "open"            # open | pending (an order for it is paid and not settled yet) | satisfied | expired
     attempts: int = 0               # deliberation ticks spent looking
     intent_token: str | None = None
     satisfied_by: str | None = None
+    only_producer: str | None = None  # a need for one producer's goods ("that brand's beans", a sample to test)
+    purpose: str = "use"            # "use" | "input" (feeds the agent's own production) | "sample" (to test and report on)
+    asked_reviewers: bool = False   # evidence has been asked for once
 
     def is_open(self, now: float | None = None) -> bool:
         now = clock.now() if now is None else now
@@ -42,8 +44,13 @@ class Need:
         return self.status == "open"
 
     def brief(self) -> dict:
-        return {"id": self.need_id, "text": self.text, "kind": self.kind, "category": self.category,
-                "maxPrice": self.max_price, "attempts": self.attempts}
+        out = {"id": self.need_id, "text": self.text, "kind": self.kind, "category": self.category,
+               "maxPrice": self.max_price, "attempts": self.attempts}
+        if self.quantity != 1:
+            out["quantity"] = self.quantity
+        if self.only_producer:
+            out["onlyProducer"] = self.only_producer
+        return out
 
 
 @dataclass
@@ -60,6 +67,10 @@ class UserProfile:
     disclosure: str = "public"           # public | subscribers | private
     forward_to_friends: bool = True
     explore: bool = True                 # may the agent occasionally show something outside stated interests?
+    max_quantity: int = 2                # most units of one thing bought at once (a business buying inputs sets this high)
+    trade: bool = False                  # buys inputs for its own production (raw materials, datasets)
+    use_evidence: bool = True            # look for independent test reports before buying goods for a need
+    compare_quotes: bool = True          # negotiate with several sellers for a need before committing to one
     region: str | None = None
     kinds: tuple[str, ...] = (PHYSICAL, INFORMATION)
     needs: list[Need] = field(default_factory=list)
@@ -94,9 +105,11 @@ class UserProfile:
 
     # ------------------------------------------------------------------- needs
     def add_need(self, *, text: str, kind: str, category: str, max_price: float, quantity: int = 1,
-                 ttl_s: float | None = 48 * 3600) -> Need:
-        need = Need(text=text, kind=kind, category=category, max_price=round(float(max_price), 2), quantity=quantity,
-                    deadline=None if ttl_s is None else clock.now() + ttl_s)
+                 ttl_s: float | None = 48 * 3600, only_producer: str | None = None, purpose: str = "use") -> Need:
+        """``max_price`` is per unit; ``quantity`` units are bought in one order."""
+        need = Need(text=text, kind=kind, category=category, max_price=round(float(max_price), 2),
+                    quantity=max(1, int(quantity)), deadline=None if ttl_s is None else clock.now() + ttl_s,
+                    only_producer=only_producer, purpose=purpose)
         self.needs.append(need)
         return need
 
@@ -119,7 +132,7 @@ class UserProfile:
                                   avoid=sorted(self.dislikes),
                                   price_max={c: self.price_ceiling(PHYSICAL, c) for c in cats},
                                   max_per_day=self.max_per_producer_per_day, region=self.region,
-                                  disclosure=self.disclosure)
+                                  disclosure=self.disclosure, max_quantity=self.max_quantity, trade=self.trade)
 
     # ------------------------------------------------------------ from words
     @classmethod

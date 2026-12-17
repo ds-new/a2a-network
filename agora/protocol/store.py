@@ -11,10 +11,11 @@ from collections import defaultdict
 
 from ..crypto import SignatureError, jws_decode_unverified, text_hash
 from .records import verify_label, verify_review, verify_settlement
-from .schema import TYP, ProtocolError, endorsement_chain, verify_intent, verify_interest_card, verify_offer
+from .schema import (TYP, ProtocolError, endorsement_chain, verify_capability_card, verify_intent,
+                     verify_interest_card, verify_offer)
 
 _KIND_BY_TYP = {v: k for k, v in TYP.items()}
-GOSSIP_KINDS = ("offer", "endorsement", "settlement", "review", "label", "intent", "interest")
+GOSSIP_KINDS = ("offer", "endorsement", "settlement", "review", "label", "intent", "interest", "capability")
 
 
 class ObjectStore:
@@ -32,6 +33,8 @@ class ObjectStore:
         self.intents: dict[str, tuple[str, dict]] = {}
         self.interest_by_id: dict[str, tuple[str, dict]] = {}
         self.interest_cards: dict[str, tuple[str, dict]] = {}  # agent DID -> its latest card
+        self.capability_by_id: dict[str, tuple[str, dict]] = {}
+        self.capability_cards: dict[str, tuple[str, dict]] = {}  # agent DID -> its latest capability card
         self._log: dict[str, list[str]] = defaultdict(list)  # kind -> ids in arrival order
         self._seen_tokens: set[str] = set()
         self.version = 0
@@ -100,6 +103,14 @@ class ObjectStore:
                 if key in self.intents:
                     return None
                 self.intents[key] = (token, p)
+            elif kind == "capability":
+                p = verify_capability_card(token)
+                key = p["capId"]
+                cur = self.capability_cards.get(p["agent"])
+                if key in self.capability_by_id or (cur and cur[1]["issuedAt"] >= p["issuedAt"]):
+                    return None
+                self.capability_by_id[key] = (token, p)
+                self.capability_cards[p["agent"]] = (token, p)
             else:
                 return None
         except (ProtocolError, SignatureError, KeyError, TypeError, ValueError):
@@ -114,7 +125,7 @@ class ObjectStore:
     def _table(self, kind: str) -> dict:
         return {"offer": self.offers, "endorsement": self.endorsements, "settlement": self.settlements,
                 "review": self.reviews, "label": self.labels, "intent": self.intents,
-                "interest": self.interest_by_id}[kind]
+                "interest": self.interest_by_id, "capability": self.capability_by_id}[kind]
 
     def _shareable(self, kind: str, entry: tuple[str, dict]) -> bool:
         # an interest card travels further only if its owner chose "public" disclosure
@@ -132,6 +143,10 @@ class ObjectStore:
         """Latest unexpired interest card of every agent we know."""
         return [p for _, p in self.interest_cards.values() if p["expiresAt"] >= now]
 
+    def capabilities(self, now: float) -> list[dict]:
+        """Latest unexpired capability card of every agent we know."""
+        return [p for _, p in self.capability_cards.values() if p["expiresAt"] >= now]
+
     # ------------------------------------------------------------- derived stats
     def _trusted(self, p: dict) -> bool:
         return not self.trusted_escrows or p["escrow"] in self.trusted_escrows
@@ -142,14 +157,18 @@ class ObjectStore:
     def merchant_stats(self, did: str) -> dict:
         released = refunded = 0
         gmv = 0.0
+        buyers: set[str] = set()
         for p in self.settlements_for_merchant(did):
             if p["status"] == "released":
                 released += 1
                 gmv += p["amount"]
+                buyers.add(p["buyer"])
             elif p["status"] == "refunded":
                 refunded += 1
         ratings = [self.reviews[k][1]["rating"] for k in self.reviews_by_subject.get(did, [])]
-        return {"sales": released, "refunds": refunded, "gmv": round(gmv, 2),
+        # "buyers": distinct paying buyers. Trust is built on this, not on "sales": one partner buying
+        # again and again (or a second identity of the seller) must not look like a crowd.
+        return {"sales": released, "buyers": len(buyers), "refunds": refunded, "gmv": round(gmv, 2),
                 "refund_rate": refunded / max(1, released + refunded),
                 "rating": sum(ratings) / len(ratings) if ratings else None, "n_ratings": len(ratings)}
 

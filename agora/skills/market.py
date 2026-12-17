@@ -1,15 +1,18 @@
 """Basic market skills every agent has (no X components involved).
 
-Consumer side:  match_needs, trust, labels_check, search_local, ask_peers, query_producers
-Producer side:  demand_scan
+Buy drive:   match_needs, trust, labels_check, search_local, ask_peers, query_producers,
+             evidence, ask_reviewers
+Sell drive:  demand_scan
 """
 
 from __future__ import annotations
 
+from collections import defaultdict
+
 from .. import clock
 from ..mind.skills import Skill
-from ..protocol.records import sign_instruction
-from ..protocol.schema import endorsement_chain, verify_offer
+from ..protocol.records import sign_instruction, verify_settlement
+from ..protocol.schema import PHYSICAL, endorsement_chain, verify_offer
 from ..ranking.pipeline import Candidate
 from ..ranking.retrieval import text_vector
 
@@ -19,6 +22,10 @@ from ..ranking.retrieval import text_vector
 def need_fit(agent, item: Candidate, need) -> float:
     o = item.offer
     if o["kind"] != need.kind or o["category"] != need.category:
+        return 0.0
+    if o["producer"] == agent.did or (need.only_producer and o["producer"] != need.only_producer):
+        return 0.0
+    if o.get("minQuantity", 1) > need.quantity:   # a wholesale lot does not meet a need for one
         return 0.0
     sim = float(agent.text_vec(item.offer_id, o) @ text_vector(need.text))
     fit = 0.6 + 0.4 * min(1.0, 2 * sim)
@@ -46,7 +53,7 @@ async def trust(agent, items: list[Candidate]) -> dict[str, float]:
     out = {}
     for d in dids:
         st = agent.store.merchant_stats(d)
-        verified = (1 + st["sales"]) / (2 + st["sales"] + 3 * st["refunds"])
+        verified = (1 + st["buyers"]) / (2 + st["buyers"] + 3 * st["refunds"])
         t = 0.5 * agent.memory.trust(d) + 0.5 * verified
         if d in rep:
             t = 0.6 * t + 0.4 * (0.3 + 0.7 * rep[d])
@@ -73,12 +80,19 @@ async def search_local(agent, need=None, k: int = 10, explore: bool = False) -> 
     now = clock.now()
     want = text_vector(need.text) if need is not None else None
     scored = []
+    most = need.quantity if need is not None else agent.profile.max_quantity
     for oid, (tok, p) in agent.store.offers.items():
         if oid in agent.memory.bought or oid in agent.memory.unsafe or p["producer"] in agent.blocked or p["expiresAt"] < now:
             continue
+        if p["producer"] == agent.did or p.get("minQuantity", 1) > most:
+            continue
+        if p.get("trade") and need is None and not agent.profile.trade:
+            continue   # production inputs are not something to browse or explore for an end user
         cat = p["category"]
         if need is not None:
             if cat != need.category or p["kind"] != need.kind:
+                continue
+            if need.only_producer and p["producer"] != need.only_producer:
                 continue
             s = float(agent.text_vec(oid, p) @ want)
         elif explore:
@@ -134,13 +148,30 @@ async def ask_peers(agent, need, limit: int = 3) -> list[Candidate]:
 
 
 async def query_producers(agent, need, limit: int = 4) -> list[Candidate]:
-    """Ask producers known (from verified offers) to make this kind of thing."""
+    """Ask agents that make this kind of thing: those whose offers we have seen, and those whose
+    capability card says they can supply it (their shelf may be empty today; they can make to order)."""
     latest: dict[str, tuple[float, str]] = {}
     for _, p in agent.store.offers.values():
-        if p["category"] == need.category and p["kind"] == need.kind and p["producer"] not in agent.blocked:
+        if p["category"] == need.category and p["kind"] == need.kind and p["producer"] not in agent.blocked \
+                and p["producer"] != agent.did and not p.get("about"):
             if p["createdAt"] > latest.get(p["producer"], (0, ""))[0]:
                 latest[p["producer"]] = (p["createdAt"], p["producerUrl"])
-    targets = sorted(latest.items(), key=lambda kv: -agent.memory.trust(kv[0]))[:limit]
+    for card in agent.store.capabilities(clock.now()):
+        c = card["categories"].get(need.category)
+        if (c and c["kind"] == need.kind and not c.get("advises") and c["minQuantity"] <= need.quantity
+                and card["agent"] not in agent.blocked and card["agent"] != agent.did
+                and (need.kind != PHYSICAL or not card["regions"] or agent.profile.region in card["regions"])):
+            latest.setdefault(card["agent"], (0.0, card["agentUrl"]))
+    if need.only_producer:
+        latest = {d: v for d, v in latest.items() if d == need.only_producer}
+
+    def rank(kv):
+        # producers somebody has verifiably bought from come first: a capability card alone is a claim, and
+        # claims are free, so card-only newcomers must not crowd proven producers out of the few we ask
+        proven = agent.store.merchant_stats(kv[0])["buyers"] > 0
+        return (not proven, -agent.memory.trust(kv[0]))
+
+    targets = sorted(latest.items(), key=rank)[:limit]
     out: list[Candidate] = []
     for did, (_, url) in targets:
         try:
@@ -150,6 +181,128 @@ async def query_producers(agent, need, limit: int = 4) -> list[Candidate]:
         except Exception:  # noqa: BLE001
             agent.metrics.inc("query_fail")
     await agent.ingest([c.token for c in out])
+    return out
+
+
+# ------------------------------------------------------------------ evidence: information before a purchase
+
+UNTESTED_Q = 0.5   # quality assumed for goods nobody the agent listens to has tested
+
+
+def _report_proof_ok(agent, author: str, about: dict) -> bool:
+    """A test report counts only if its author really bought from the producer it rates: the escrow's signed
+    settlement inside the report must name the author as buyer and the rated producer as seller."""
+    tok = about.get("settlement")
+    if not isinstance(tok, str):
+        return False
+    try:
+        st = verify_settlement(tok)
+    except Exception:  # noqa: BLE001  unverifiable proof: the report is ignored
+        return False
+    # whose word counts that the purchase happened: the escrows this agent itself pays through, plus any
+    # it was told to trust. An escrow nobody vouches for could "settle" purchases that never took place.
+    trusted = set(getattr(agent, "escrows", ())) | set(agent.store.trusted_escrows)
+    return (st["buyer"] == author and st["merchant"] == about["producer"] and st["category"] == about["category"]
+            and st["status"] == "released" and st["kind"] == PHYSICAL   # kept and paid for: a smear by buy-and-return is not a test
+            and (not about.get("offerId") or about["offerId"] in st["offerIds"])
+            and st["escrow"] in trusted)
+
+
+def evidence_view(agent) -> dict[tuple[str, str], list[tuple[str, float]]]:
+    """(producer, category) -> [(reviewer, score)] from the test reports in the agent's own store.
+
+    Reports by the rated producer itself, and reports without a valid proof of purchase, are left out.
+    One score per reviewer (its newest). Recomputed only when the store changes; reviewers the agent has
+    blocked are dropped on every read, so blocking one takes effect at once."""
+    proofs: dict[str, bool] = agent.__dict__.setdefault("_report_proofs", {})
+
+    def compute(a):
+        newest: dict[tuple[str, str], dict[str, tuple[float, float]]] = defaultdict(dict)
+        for oid, (_, p) in a.store.offers.items():
+            about = p.get("about")
+            if not about or p["producer"] == about["producer"]:
+                continue
+            ok = proofs.get(oid)
+            if ok is None:
+                ok = proofs[oid] = _report_proof_ok(a, p["producer"], about)
+            if not ok:
+                continue
+            cur = newest[(about["producer"], about["category"])].get(p["producer"])
+            if cur is None or p["createdAt"] > cur[1]:
+                newest[(about["producer"], about["category"])][p["producer"]] = (float(about["score"]), p["createdAt"])
+        return {k: [(lab, sc) for lab, (sc, _) in v.items()] for k, v in newest.items()}
+
+    view = agent.cached("evidence_view", compute)
+    blocked = getattr(agent, "blocked", None)
+    if not blocked:
+        return view
+    kept = {k: [(lab, sc) for lab, sc in v if lab not in blocked] for k, v in view.items()}
+    return {k: v for k, v in kept.items() if v}
+
+
+async def evidence(agent, items: list[Candidate]) -> dict[str, dict]:
+    """What independent tests say about each candidate's producer in its category.
+
+    Returns {offer id: {"q": quality estimate in [0, 1], "n": number of reports}}. Unknown goods are assumed
+    untested (UNTESTED_Q, deliberately no better than a mediocre test result, so that staying untested or
+    starting over under a new name is never the better move); each report pulls the estimate toward its
+    score with the weight the agent gives that reviewer (memory.lab_weight).
+
+    Reviewers the agent has no reason to tell apart count as one voice together: those its principal did
+    not choose and whose scores it has never been able to compare with a purchase of its own. Identities
+    are free and a staged purchase costs an escrow fee, so ten unknown reviewers must not weigh ten times
+    what one does."""
+    view = evidence_view(agent)
+    trusted = getattr(agent, "reviewers", set())
+    out = {}
+    for it in items:
+        reports = view.get((it.producer, it.offer["category"]), [])
+        num, den, unknown = UNTESTED_Q, 1.0, []
+        for lab, score in reports:
+            if lab not in trusted and (agent.memory.labs.get(lab) or {}).get("n", 0) <= 0:
+                unknown.append(score)
+                continue
+            w = 2.0 * agent.memory.lab_weight(lab, lab in trusted)
+            num, den = num + w * score, den + w
+        if unknown:
+            w = 2.0 * agent.memory.lab_weight("", False)
+            num, den = num + w * sum(unknown) / len(unknown), den + w
+        out[it.offer_id] = {"q": round(num / den, 3), "n": len(reports)}
+    return out
+
+
+async def ask_reviewers(agent, need, limit: int = 2) -> list[Candidate]:
+    """Before buying goods: ask agents that test this category what they found and what they recommend.
+
+    Their test reports go into the agent's store (the ``evidence`` skill reads them); what comes back as
+    candidates are the offers they endorse. Buying through such an endorsement pays the reviewer the
+    producer's referral fee, which is how free test reports are paid for."""
+    now = clock.now()
+    advisers: dict[str, str] = {}
+    for card in agent.store.capabilities(now):
+        c = card["categories"].get(need.category)
+        if c and c.get("advises") and card["agent"] not in agent.blocked and card["agent"] != agent.did:
+            advisers[card["agent"]] = card["agentUrl"]
+    for _, p in agent.store.offers.values():  # authors of test reports the agent already holds
+        if (p.get("about") or {}).get("category") == need.category and p["producer"] not in agent.blocked \
+                and p["producer"] != agent.did:
+            advisers.setdefault(p["producer"], p["producerUrl"])
+    trusted = getattr(agent, "reviewers", set())
+    targets = sorted(advisers.items(), key=lambda kv: -agent.memory.lab_weight(kv[0], kv[0] in trusted))[:limit]
+    out: list[Candidate] = []
+    reports: list[str] = []
+    for did, url in targets:
+        try:
+            res = await agent.send(url, signed_query(agent, did, need, region=agent.profile.region, want="evidence"))
+            entries = (agent.status_data(res, "agora.query.reply") or {}).get("items", [])
+        except Exception:  # noqa: BLE001
+            agent.metrics.inc("query_fail")
+            continue
+        reports += [e["offer"] for e in entries[:8] if isinstance(e.get("offer"), str)]
+        out += [c for c in _items_from_reply([e for e in entries if e.get("endorsement")], "review", did, False)
+                if c.endorsers == [did]]  # the reviewer's own endorsement, not a chain it relays
+    await agent.ingest(reports + [c.endorsement_token for c in out])
+    agent.metrics.inc("evidence_asked")
     return out
 
 
@@ -166,8 +319,14 @@ def consumer_base_skills() -> list[Skill]:
               {"need": "need id or null", "k": "max results", "explore": "bool"}, search_local),
         Skill("ask_peers", "Ask friends' agents over A2A what they know that satisfies a need.",
               {"need": "need id"}, ask_peers),
-        Skill("query_producers", "Ask producers that make this category over A2A for matching offers.",
+        Skill("query_producers", "Ask producers that make this category over A2A for matching offers; finds them "
+              "from offers seen and from capability cards (made-to-order producers with nothing on the shelf).",
               {"need": "need id"}, query_producers),
+        Skill("evidence", "Independent test results for each candidate's producer: a quality estimate from "
+              "test reports whose authors proved they bought what they rate.", {"items": "candidate item ids"}, evidence),
+        Skill("ask_reviewers", "Ask agents that test this category of goods what they found and recommend; "
+              "returns the offers they endorse and stores their reports as evidence.", {"need": "need id"},
+              ask_reviewers),
     ]
 
 
@@ -181,18 +340,21 @@ async def demand_scan(agent) -> dict[str, dict]:
     cards = {p["agent"]: p for p in agent.store.cards(now)}
     cards.update({d: p for d, p in agent.subscriber_cards.items() if p["expiresAt"] >= now})
     for did, card in cards.items():
-        if did in agent.blocked_by:
+        if did in agent.blocked_by or did == agent.did:   # never approach those who blocked us, or ourselves
             continue
         for cat, w in card["categories"].items():
             cap = agent.capabilities.get(cat)
-            if cap and cap["kind"] in card["kinds"] and cat not in card["avoid"]:
+            if cap and cap["kind"] in card["kinds"] and cat not in card["avoid"] \
+                    and int(cap.get("min_quantity", 1)) <= int(card.get("maxQuantity", 2)) \
+                    and (not cap.get("trade") or card.get("trade")):  # no lots or inputs to someone who buys for own use
                 out[cat]["audience"][did] = {"url": card["agentUrl"], "weight": w, "priceMax": card["priceMax"].get(cat),
                                              "maxPerDay": card["maxPerDay"], "region": card.get("region"),
                                              "source": "subscriber" if did in agent.subscribers else "card"}
     for _, it in agent.store.intents.values():
         cap = agent.capabilities.get(it["category"])
         if (cap and it["expiresAt"] >= now and cap["kind"] == it["kind"] and it["intentId"] not in agent.answered_intents
-                and it["consumer"] not in agent.blocked_by):
+                and it["consumer"] not in agent.blocked_by and it["consumer"] != agent.did
+                and int(cap.get("min_quantity", 1)) <= int(it.get("quantity") or 1)):
             out[it["category"]]["intents"].append(it)
             out[it["category"]]["audience"][it["consumer"]] = {
                 "url": it["consumerUrl"], "weight": 1.0, "priceMax": it["maxPrice"], "maxPerDay": 1,
@@ -211,4 +373,4 @@ def producer_base_skills() -> list[Skill]:
                   {}, demand_scan)]
 
 
-__all__ = ["consumer_base_skills", "producer_base_skills", "need_fit", "demand_scan"]
+__all__ = ["consumer_base_skills", "producer_base_skills", "need_fit", "demand_scan", "evidence_view", "UNTESTED_Q"]

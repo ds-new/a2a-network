@@ -2,7 +2,7 @@
 
 Field names follow the canonical ``specification/a2a.proto`` in its ProtoJSON
 (camelCase) form; method names are the v1.0 PascalCase ones (``SendMessage``,
-``GetTask`` ...). Source: github.com/a2aproject/A2A @ 5f931b8.
+``GetTask`` ...). Source: github.com/a2aproject/A2A @ bdd9c9e (the spec files are unchanged since 5f931b8).
 """
 
 from .types import *  # noqa: F401,F403

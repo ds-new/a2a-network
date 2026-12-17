@@ -4,11 +4,9 @@ attests to it, so any agent can verify the history without trusting a platform."
 
 from __future__ import annotations
 
-import uuid
-
-from .. import clock
+from .. import clock, ids
 from ..crypto import KeyPair, text_hash
-from .schema import ProtocolError, make_signed, verify_checkout, verify_signed
+from .schema import ProtocolError, check_checkout, make_signed, verify_checkout, verify_signed
 
 # -------------------------------------------------------------- instructions
 
@@ -18,15 +16,19 @@ def sign_instruction(key: KeyPair, payload: dict) -> str:
 
     Economically meaningful requests are signed objects, so an agent can act on
     them without trusting the transport or holding sessions."""
-    return make_signed("instruction", {**payload, "by": key.did, "at": clock.now(), "nonce": str(uuid.uuid4())}, key)
+    return make_signed("instruction", {**payload, "by": key.did, "at": clock.now(), "nonce": ids.new_id()}, key)
 
 
 def verify_instruction(token: str, expected_type: str, max_age_s: float = 3600) -> dict:
     p = verify_signed("instruction", token, "by")
     if p.get("type") != expected_type:
         raise ProtocolError(f"expected {expected_type}, got {p.get('type')}")
-    if clock.now() - p["at"] > max_age_s:
+    age = clock.now() - p["at"]
+    if age > max_age_s:
         raise ProtocolError("instruction too old")
+    if age < -300:
+        # dated in the future, it would stay "young" long after its nonce has been forgotten, and could be replayed
+        raise ProtocolError("instruction dated in the future")
     return p
 
 
@@ -54,7 +56,7 @@ def verify_payment_receipt(token: str, bank: str | None = None) -> dict:
 def make_delivery(carrier: KeyPair, *, checkout_hash: str, merchant: str, buyer: str, status: str,
                   region: str | None) -> str:
     return make_signed("delivery", {
-        "type": "agora.delivery", "carrier": carrier.did, "shipmentId": str(uuid.uuid4()),
+        "type": "agora.delivery", "carrier": carrier.did, "shipmentId": ids.new_id(),
         "checkoutHash": checkout_hash, "merchant": merchant, "buyer": buyer, "status": status,
         "region": region, "at": clock.now()}, carrier)
 
@@ -93,8 +95,9 @@ def make_settlement(escrow: KeyPair, *, escrow_id: str, checkout_token: str, sta
 
 
 def verify_checkout_signature(token: str) -> dict:
-    """Signature-only check: settlements and returns may happen after the quote expired."""
-    return verify_signed("checkout", token, "merchant")
+    """The checkout whatever its age (settlements and returns may happen after the quote expired). Its
+    numbers are checked all the same: a checkout that does not add up settles nothing."""
+    return check_checkout(verify_signed("checkout", token, "merchant"))
 
 
 def verify_settlement(token: str) -> dict:
@@ -102,6 +105,9 @@ def verify_settlement(token: str) -> dict:
     co = verify_checkout_signature(p["checkout"])
     if text_hash(p["checkout"]) != p["checkoutHash"] or co["merchant"] != p["merchant"] or co["buyer"] != p["buyer"]:
         raise ProtocolError("settlement does not match its checkout")
+    if p["escrow"] != co["escrow"]:
+        # the seller's checkout names the escrow that holds the money; nobody else can settle that order
+        raise ProtocolError("settlement is not signed by the escrow the checkout names")
     return p
 
 

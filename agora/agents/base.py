@@ -18,9 +18,12 @@ from .. import __version__, clock
 from ..a2a.card import build_agent_card, card_extension, sign_agent_card, skill, verify_agent_card
 from ..a2a.client import A2AClient
 from ..a2a.server import A2AServer, RequestContext, TaskHandle
-from ..a2a.types import A2AError, Role, TaskState, data_part, find_data, make_message, text_part
+from ..a2a.types import (A2AError, Role, TaskNotCancelableError, TaskState, data_part, find_data, make_message,
+                         text_part)
 from ..crypto import KeyPair, SignatureError
-from ..protocol.schema import AGORA_EXTENSIONS, EXT_AGENTNET, EXT_GOSSIP, EXT_MANDATES, EXT_MARKET
+from ..protocol.records import sign_instruction, verify_instruction
+from ..protocol.schema import (AGORA_EXTENSIONS, EXT_AGENTNET, EXT_GOSSIP, EXT_MANDATES, EXT_MARKET,
+                               ProtocolError)
 from ..protocol.store import GOSSIP_KINDS, ObjectStore
 
 log = logging.getLogger("agora.agent")
@@ -81,10 +84,14 @@ class AgoraAgent:
                 {"uri": EXT_AGENTNET, "description": "Interest cards, proposals, feedback, queries, recommendations",
                  "required": False},
             ]), self.key)
-        self.server = A2AServer(lambda: self._card, self, supported_extensions=set(AGORA_EXTENSIONS))
+        # this server holds tasks of many callers and authenticates none of them: no listing across callers
+        self.server = A2AServer(lambda: self._card, self, supported_extensions=set(AGORA_EXTENSIONS),
+                                list_requires_context=True)
         self._cache: dict[str, tuple[int, Any]] = {}
         self._sent_upto: dict[tuple[str, str], int] = {}
         self._seen_nonces: dict[str, float] = {}
+        self.task_owner: dict[str, str] = {}       # task id -> the agent that opened the task with a signed request
+        self._checked_steps: dict[str, dict] = {}  # signed step (token) -> its payload, verified on arrival
 
     # ------------------------------------------------------------ card/skills
     def roles(self) -> list[str]:
@@ -110,7 +117,9 @@ class AgoraAgent:
         """Replay guard for signed requests: a nonce is accepted once while its request is young enough to verify."""
         now = clock.now()
         if len(self._seen_nonces) > 4096:
-            self._seen_nonces = {n: t for n, t in self._seen_nonces.items() if now - t <= max_age_s}
+            # kept as long as the request could still verify: its age limit plus the clock skew allowed for
+            # requests dated slightly ahead
+            self._seen_nonces = {n: t for n, t in self._seen_nonces.items() if now - t <= max_age_s + 300}
         if nonce in self._seen_nonces:
             return False
         self._seen_nonces[nonce] = now
@@ -138,7 +147,65 @@ class AgoraAgent:
                 return None
             return reply({"type": "agora.error", "error": str(exc)})
 
+    # ------------------------------------------------------------ whose task is it
+    def own_task(self, task_id: str, owner: str) -> None:
+        """From now on only ``owner`` can continue this task, and only with signed steps."""
+        if len(self.task_owner) > 20_000:   # forget tasks that are over
+            live = self.server.tasks
+            self.task_owner = {t: o for t, o in self.task_owner.items()
+                               if t in live and live[t]["status"]["state"] not in TaskState.TERMINAL}
+        self.task_owner[task_id] = owner
+
+    def authorize(self, task: dict, message: dict) -> bool:
+        """Asked by the A2A server before a message touches an existing task.
+
+        The transport authenticates nobody, and a task id may leak. So a step on an owned task is taken only
+        if it carries an instruction signed by the task's owner, of the step's own type, addressed to this
+        agent, naming this task, and not seen before. Anything else leaves the task exactly as it was."""
+        owner = self.task_owner.get(task["id"])
+        if owner is None:
+            return True
+        data = find_data(message) or {}
+        token = data.get("signed")
+        try:
+            step = verify_instruction(token if isinstance(token, str) else "", str(data.get("type")))
+        except Exception:  # noqa: BLE001
+            self.metrics.inc("steps_refused")
+            return False
+        if (step["by"] != owner or step.get("target") != self.did or step.get("task") != task["id"]
+                or not self.fresh_nonce(step["nonce"])):
+            self.metrics.inc("steps_refused")
+            return False
+        if len(self._checked_steps) > 512:
+            self._checked_steps.clear()
+        self._checked_steps[token] = step
+        return True
+
+    def signed_step(self, data: dict, kind: str) -> dict:
+        """The signed instruction inside a request: who asks, and for what. A step on an owned task was
+        checked against the owner before it got here; a request outside such a task is checked now (it must
+        be addressed to this agent and not seen before)."""
+        token = data.get("signed")
+        token = token if isinstance(token, str) else ""
+        step = self._checked_steps.pop(token, None)
+        if step is not None and step.get("type") == kind:
+            return step
+        step = verify_instruction(token, kind)
+        if step.get("target") != self.did or not self.fresh_nonce(step["nonce"]):
+            raise ProtocolError(f"{kind}: addressed to another agent, or replayed")
+        return step
+
+    def sign_step(self, target: str, kind: str, task_id: str | None = None, **fields) -> str:
+        """Our signature on one step of a conversation with ``target`` (the receiving side of signed_step)."""
+        body = {"type": kind, "target": target, **fields}
+        if task_id is not None:
+            body["task"] = task_id
+        return sign_instruction(self.key, body)
+
     async def cancel(self, task: dict) -> None:
+        if task["id"] in self.task_owner:
+            # an owned task ends by its owner's signed step (agora.walk), not by an unsigned CancelTask
+            raise TaskNotCancelableError()
         return None
 
     # ------------------------------------------------------------ A2A client
@@ -174,6 +241,13 @@ class AgoraAgent:
         peer = Peer(did, base_url, A2AClient.rpc_url_of(card), list(params.get("roles", [])), card["name"])
         self.peers[did] = peer
         return peer
+
+    def ledgers(self) -> list[Metrics]:
+        """Every counter set kept under this identity (an agent with two drives keeps one per drive)."""
+        return [self.metrics]
+
+    def count(self, key: str) -> float:
+        return sum(m.counters.get(key, 0.0) for m in self.ledgers())
 
     def peers_with_role(self, role: str) -> list[Peer]:
         return [p for p in self.peers.values() if role in p.roles]

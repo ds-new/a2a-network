@@ -3,7 +3,9 @@
 ProducerRuleBrain decides from demand, not from a broadcast list:
   phase "produce": which category to make next (Thompson sampling over observed
                    acceptance, weighted by how many agents declared interest and
-                   how many open intents exist) and how to reprice from feedback;
+                   how many open intents exist), how to reprice from feedback, and,
+                   when the shelf holds more than sales justify, to mark it down and
+                   offer it again instead of making more;
   phase "target":  which consumer agents to approach with each live offer,
                    sampling P(accept) per (consumer, category) from a Beta posterior
                    seeded by the weight on their interest card and updated by their
@@ -23,8 +25,11 @@ from .brain import Decision
 
 
 class ProducerRuleBrain:
-    def __init__(self, send_budget: int = 20, min_p: float = 0.15, seed: int = 0, learn: bool = True):
+    def __init__(self, send_budget: int = 20, min_p: float = 0.15, seed: int = 0, learn: bool = True,
+                 make: bool = True):
         self.send_budget, self.min_p, self.learn = send_budget, min_p, learn  # learn=False: ablation, cards only
+        self.make = make  # False: never decides to produce (a reviewer writes when a sample arrives, not on a cadence)
+        self.push = True  # False: ablation "no active selling": publishes and answers, never approaches anyone
         self.rng = random.Random(seed)
 
     async def decide(self, agent, obs: dict) -> list[Decision]:
@@ -35,6 +40,8 @@ class ProducerRuleBrain:
     async def _produce(self, agent) -> list[Decision]:
         demand = await agent.skills.call(agent, "demand_scan")
         out: list[Decision] = []
+        if not self.make:
+            return out
         for cat, d in demand.items():
             if not self.learn:
                 break
@@ -43,6 +50,12 @@ class ProducerRuleBrain:
                                     reason=f"{d['too_expensive']:.0%} of feedback on {cat} said too expensive"))
             elif d["n_feedback"] >= 4 and d["accept_rate"] > 0.6:
                 out.append(Decision("reprice", cat, {"factor": 1.03}, reason=f"{d['accept_rate']:.0%} acceptance on {cat}"))
+        for cat in demand:  # more on the shelf than sales justify: promote it at a lower price, do not make more
+            if (agent.capabilities[cat]["kind"] == PHYSICAL and agent.overstocked(cat) and agent.may_mark_down(cat)
+                    and agent.active_count(cat) >= 2):
+                out.append(Decision("markdown", cat, {"factor": 0.92},
+                                    reason=f"{agent.unsold_units(cat)} units of {cat} unsold against "
+                                           f"{int(agent.sold_units[cat])} sold: marking the shelf down 8%"))
         scores, unreached = {}, {}
         live = agent.active_offer_tokens()
         for cat, d in demand.items():
@@ -52,7 +65,7 @@ class ProducerRuleBrain:
             ids = [o["offerId"] for _, o in live if o["category"] == cat]
             unreached[cat] = [did for did in d["audience"] if not any((did, oid) in agent.proposed for oid in ids)]
             reach = sum(d["audience"][did]["weight"] for did in unreached[cat]) + 0.2 * len(d["audience"])
-            margin = max(0.3, agent.price_for(cat) - agent.capabilities[cat]["unit_cost"])
+            margin = max(0.3, agent.price_for(cat) - agent.unit_cost(cat))
             scores[cat] = (reach * p + 2.0 * len(d["intents"])) * margin
         if scores:
             best = max(scores, key=scores.get)
@@ -61,6 +74,8 @@ class ProducerRuleBrain:
             # media publish on a cadence; shops add a product line when their live ones have reached everyone
             make = scores[best] > 0 and (info or agent.active_count(best) < 2 or bool(d["intents"])
                                          or (not unreached[best] and self.rng.random() < 0.5))
+            if make and not info and not d["intents"] and agent.active_count(best) >= 2 and agent.overstocked(best):
+                make = False  # the shelf already holds more than sales justify: inputs cost money
             if make:
                 paid = info and (bool(d["intents"]) or self.rng.random() < 0.35)
                 out.append(Decision("produce", best, {"paid": paid},
@@ -70,6 +85,8 @@ class ProducerRuleBrain:
         return out
 
     async def _target(self, agent, offers: list[tuple[str, dict]]) -> list[Decision]:
+        if not self.push:
+            return []
         demand = agent.last_demand or await agent.skills.call(agent, "demand_scan")
         boost = await agent.skills.call(agent, "x_audience") if agent.skills.has("x_audience") else {}
         scored = []
@@ -80,6 +97,8 @@ class ProducerRuleBrain:
                     continue
                 if offer["kind"] == PHYSICAL and a.get("region") and a["region"] not in offer["shipping"]["regions"]:
                     continue
+                if offer.get("about") and offer["about"]["producer"] == did:
+                    continue  # a test report is not pitched to the producer it rates
                 st = agent.consumer_stats[(did, cat)] if self.learn else {"accept": 0, "reject": 0}
                 w = float(a["weight"])
                 p = self.rng.betavariate(1 + 2 * w + st["accept"], 1 + 2 * (1 - w) + st["reject"])
@@ -107,6 +126,7 @@ class SpamBrain:
 
     def __init__(self, send_budget: int = 60, seed: int = 0):
         self.send_budget = send_budget
+        self.push = True  # False: the "nobody approaches anybody" comparison silences the spammer too
         self.rng = random.Random(seed)
 
     async def decide(self, agent, obs: dict) -> list[Decision]:
@@ -114,6 +134,8 @@ class SpamBrain:
             await agent.skills.call(agent, "demand_scan")
             cat = self.rng.choice(sorted(agent.capabilities))
             return [Decision("produce", cat, {"paid": agent.capabilities[cat]["kind"] == INFORMATION}, reason="volume")]
+        if not self.push:
+            return []
         targets = {}
         for d in (agent.last_demand or {}).values():
             for did, a in d["audience"].items():

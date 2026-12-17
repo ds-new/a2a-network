@@ -1,9 +1,11 @@
-"""Rule brain of a consumer agent: deliberate, explainable, no LLM required.
+"""Rule brain of the buy drive: deliberate, explainable, no LLM required.
 
 Each tick it
   1. goes looking for what open needs require (local search -> producers -> friends -> broadcast intent),
+     and, before buying goods, asks those who test that kind of goods what they found,
   2. rejects what must not reach the principal (blocked, unsafe, disliked, unshippable, untrusted),
-  3. buys the best fit for each need,
+  3. buys for each need from the seller that is worth most for the money (fit, trust, tested quality),
+     naming up to two other sellers to get a price from as well,
   4. picks what the principal will see within their attention budget, keeping one
      slot to explore categories the principal never mentioned,
   5. manages relationships (subscribe to producers that keep delivering, block those that waste attention).
@@ -17,7 +19,7 @@ principal's profile, never from engagement predictions.
 from __future__ import annotations
 
 from ..protocol.schema import PHYSICAL
-from ..skills.market import need_fit
+from ..skills.market import UNTESTED_Q, need_fit
 from .brain import Decision
 
 EXPLAIN = {
@@ -25,15 +27,19 @@ EXPLAIN = {
     "disliked-category": "the principal said they don't want this category", "not-shippable": "does not ship to the principal",
     "low-trust": "producer has a bad verified record", "off-topic": "does not match what the principal likes",
     "too-expensive": "above the principal's price ceiling", "attention-budget": "relevant, but attention for this tick is used up",
-    "duplicate": "already decided",
+    "duplicate": "already decided", "min-quantity": "sold only in lots larger than the principal buys",
 }
-SOURCE_RANK = {"friend": 0, "intent": 1, "subscribed": 2, "producer-query": 3, "cold": 4, "x_retrieve": 5, "search": 6}
+# when the same offer arrives by several routes, the route kept is the one that carries the most
+# (an endorsement chain, an intent it answers); "review" = endorsed by a reviewer the agent asked
+SOURCE_RANK = {"friend": 0, "review": 1, "intent": 2, "subscribed": 3, "producer-query": 4, "cold": 5,
+               "x_retrieve": 6, "search": 7}
 
 
 class ConsumerRuleBrain:
     def __init__(self, accept_threshold: float = 0.22, need_fit_min: float = 0.55, x_blend: float = 0.5,
                  explore_slots: int = 1, explore_rate: float = 0.35, explore_max_shows: int = 2,
-                 block_after: int = 6, block_precision: float = 0.2):
+                 block_after: int = 6, block_precision: float = 0.2, pull: bool = True):
+        self.pull = pull  # False: ablation "no active buying": never searches, asks or broadcasts; only reacts
         self.accept_threshold, self.need_fit_min, self.x_blend = accept_threshold, need_fit_min, x_blend
         self.explore_slots, self.explore_rate, self.explore_max_shows = explore_slots, explore_rate, explore_max_shows
         self.block_after, self.block_precision = block_after, block_precision
@@ -47,7 +53,15 @@ class ConsumerRuleBrain:
         decisions: list[Decision] = []
 
         # 1) go and get what open needs require
-        for need in needs:
+        for need in needs if self.pull else []:
+            # information before the purchase: once per need for goods, ask those who test this category
+            if (prof.use_evidence and need.kind == PHYSICAL and need.purpose == "use" and not need.asked_reviewers
+                    and skills.has("ask_reviewers")):
+                need.asked_reviewers = True
+                endorsed = [g for g in await skills.call(agent, "ask_reviewers", need=need)
+                            if g.offer_id not in agent.memory.bought and g.offer_id not in agent.memory.unsafe]
+                items = self._dedupe(items + endorsed)
+                obs["items"].extend(endorsed)
             if any(need_fit(agent, it, need) >= self.need_fit_min for it in items):
                 continue
             tools = ["x_retrieve" if skills.has("x_retrieve") else "search_local", "query_producers"]
@@ -89,21 +103,35 @@ class ConsumerRuleBrain:
             if verdict == "INTERSTITIAL":
                 trust[it.producer] = trust.get(it.producer, 0.5) * 0.5
             why = self._hard_reject(agent, it, verdict, trust)
+            if why is None and it.offer.get("trade") and not prof.trade and fits[it.offer_id][1] < self.need_fit_min:
+                why = "off-topic"   # a production input nobody here asked for
             if why:
                 if it.offer_id not in agent.memory.decided:
                     decisions.append(Decision("reject", it.offer_id, {"reasons": [why]}, reason=EXPLAIN[why]))
             else:
                 ok.append(it)
 
-        # 3) needs: buy the best fit for each
+        # 3) needs: buy from the seller that is worth most for the money
+        tested: dict = {}
+        if prof.use_evidence and skills.has("evidence") and any(n.kind == PHYSICAL for n in needs):
+            tested = await skills.call(agent, "evidence", items=[it for it in ok if it.kind == PHYSICAL])
+
+        def worth(it) -> float:
+            """What a unit from this seller is worth, as a share of the need's price limit: how well it fits,
+            how far the seller can be trusted, and what independent tests found. Without any test result
+            the last factor is 1."""
+            q = tested.get(it.offer_id, {}).get("q", UNTESTED_Q)
+            return fits[it.offer_id][1] * (0.5 + 0.5 * trust.get(it.producer, 0.5)) * (1.0 + 0.7 * (q - UNTESTED_Q))
+
         taken: set[str] = set()
         for need in needs:
             cands = [it for it in ok if it.offer_id not in taken and fits[it.offer_id][0] is need
                      and fits[it.offer_id][1] >= self.need_fit_min]
             if not cands:
                 continue
-            best = max(cands, key=lambda it: fits[it.offer_id][1] * (0.5 + 0.5 * trust.get(it.producer, 0.5))
-                       - 0.15 * it.offer["price"]["amount"] / max(1.0, need.max_price))
+            ranked = sorted(cands, key=lambda it: worth(it) - 0.15 * it.offer["price"]["amount"] / max(1.0, need.max_price),
+                            reverse=True)
+            best = ranked[0]
             price = best.offer["price"]["amount"]
             if price <= 0:  # free information: show it; reading it meets the need
                 if best.offer_id not in agent.memory.decided:
@@ -111,10 +139,20 @@ class ConsumerRuleBrain:
                                               reason=f"free and matches need '{need.text}' (fit {fits[best.offer_id][1]:.2f})"))
                     taken.add(best.offer_id)
                 continue
-            decisions.append(Decision("buy", best.offer_id, {"need": need.need_id, "reservation": need.max_price},
+            others, sellers = [], {best.producer}
+            for it in ranked[1:]:  # one offer per other seller, at most two: whose price is worth asking for
+                if prof.compare_quotes and it.producer not in sellers and it.offer["price"]["amount"] > 0 and len(others) < 2:
+                    sellers.add(it.producer)
+                    others.append([it.offer_id, round(worth(it), 4)])
+            t = tested.get(best.offer_id, {})
+            decisions.append(Decision("buy", best.offer_id, {"need": need.need_id, "reservation": need.max_price,
+                                                             "worth": round(worth(best), 4), "alternatives": others},
                                       reason=f"best match for need '{need.text}': fit {fits[best.offer_id][1]:.2f}, "
-                                             f"trust {trust.get(best.producer, 0.5):.2f}, list {price} vs limit {need.max_price}"))
+                                             f"trust {trust.get(best.producer, 0.5):.2f}, list {price} vs limit {need.max_price}"
+                                             + (f", tested quality {t['q']:.2f} from {t['n']} report(s)" if t.get("n") else "")
+                                             + (f"; also asking {len(others)} other seller(s) for a price" if others else "")))
             taken.add(best.offer_id)
+            taken.update(o[0] for o in others)
 
         # 4) curation within the attention budget (only for things not decided before)
         rest = [it for it in ok if it.offer_id not in taken and it.offer_id not in agent.memory.decided]
@@ -127,7 +165,7 @@ class ConsumerRuleBrain:
         exploring = prof.explore and agent.rng.random() < self.explore_rate  # epsilon-style: not every tick
         if not exploring:
             explore_pool = []
-        if exploring and not explore_pool and self.explore_slots:
+        if exploring and not explore_pool and self.explore_slots and self.pull:
             # nothing unfamiliar arrived: go and find one thing from a category the principal never mentioned
             probe = await skills.call(agent, "search_local", explore=True, k=12)
             probe = [p for p in probe if p.offer_id not in {it.offer_id for it in items}]
@@ -196,6 +234,8 @@ class ConsumerRuleBrain:
             return "unsafe"
         if it.offer["category"] in prof.dislikes:
             return "disliked-category"
+        if it.offer.get("minQuantity", 1) > prof.max_quantity:
+            return "min-quantity"
         if it.kind == PHYSICAL and prof.region not in it.offer["shipping"]["regions"]:
             return "not-shippable"
         if trust.get(it.producer, 0.5) < prof.min_trust:

@@ -1,0 +1,44 @@
+Traceback (most recent call last):
+  File "<frozen runpy>", line 203, in _run_module_as_main
+  File "<frozen runpy>", line 88, in _run_code
+  File "/home/claude/work/freeze2/agora/sim/run.py", line 288, in <module>
+    main()
+    ~~~~^^
+  File "/home/claude/work/freeze2/agora/sim/run.py", line 243, in main
+    reports.append(asyncio.run(run_world(cfg, out, verbose=args.seeds == 1)))
+                   ~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/asyncio/runners.py", line 196, in run
+    return runner.run(main)
+           ~~~~~~~~~~^^^^^^
+  File "/usr/local/lib/python3.13/asyncio/runners.py", line 119, in run
+    return self._loop.run_until_complete(task)
+           ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^
+  File "/usr/local/lib/python3.13/asyncio/base_events.py", line 726, in run_until_complete
+    return future.result()
+           ~~~~~~~~~~~~~^^
+  File "/home/claude/work/freeze2/agora/sim/run.py", line 139, in run_world
+    stats = await world.run_round(r)
+            ^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/claude/work/freeze2/agora/sim/world.py", line 782, in run_round
+    reports = await self._gather([b.step() for b in self.buy_faces])    # every buy drive
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/claude/work/freeze2/agora/sim/world.py", line 731, in _gather
+    return await asyncio.gather(*(run(c) for c in coros))
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/claude/work/freeze2/agora/sim/world.py", line 729, in run
+    return await c
+           ^^^^^^^
+  File "/home/claude/work/freeze2/agora/agents/consumer.py", line 417, in step
+    return await self.act(decisions, obs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/claude/work/freeze2/agora/agents/consumer.py", line 477, in act
+    await self.present(shown, report)
+  File "/home/claude/work/freeze2/agora/agents/consumer.py", line 599, in present
+    report["forwards"] += await self.forward(it)
+                          ^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/claude/work/freeze2/agora/agents/consumer.py", line 374, in forward
+    token = make_endorsement(self.key, offer_token=it.token, parent=parent)
+  File "/home/claude/work/freeze2/agora/protocol/schema.py", line 261, in make_endorsement
+    raise ProtocolError("endorsement chain too deep")
+agora.protocol.schema.ProtocolError: endorsement chain too deep
+<sys>:0: RuntimeWarning: coroutine 'ConsumerAgent.step' was never awaited

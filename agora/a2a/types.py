@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-import uuid
 from datetime import datetime, timezone
 from typing import Any
+
+from .. import ids as _ids
 
 A2A_VERSION = "1.0"
 JSONRPC_BINDING = "JSONRPC"
@@ -145,7 +146,7 @@ def now_iso() -> str:
 
 
 def new_id() -> str:
-    return str(uuid.uuid4())
+    return _ids.new_id()
 
 
 def text_part(text: str, media_type: str | None = None) -> dict:

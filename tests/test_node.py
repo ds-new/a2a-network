@@ -1,0 +1,467 @@
+"""agora.node: one agent as one process.
+
+  * config parsing and validation (errors name the field);
+  * build_agent assembles the right class and drives for every role;
+  * identity, object store and runtime state survive a restart;
+  * the local control API refuses requests without the bearer token and leaks no secrets;
+  * a few Nodes in one process, over real HTTP, trade;
+  * a localnet of subprocesses trades (smoke test, kept small for a 2-core machine).
+"""
+
+import asyncio
+import json
+import os
+import stat
+import time
+from pathlib import Path
+
+import httpx
+import pytest
+
+from agora import clock
+from agora.agents.base import Peer
+from agora.agents.consumer import ConsumerAgent
+from agora.agents.infra import BankAgent, EscrowAgent, LabelerAgent, LogisticsAgent
+from agora.agents.merchant import MerchantAgent
+from agora.agents.prosumer import ProsumerAgent
+from agora.crypto import KeyPair
+from agora.node import store as st
+from agora.node.config import ConfigError, load_config, parse_config
+from agora.node.localnet import LocalNet, cast_scaled, format_totals, free_ports, summarize, write_configs
+from agora.node.principal import AutoPrincipal
+from agora.node.runtime import Node, Services, build_agent, buy_face, sell_face
+from agora.protocol.store import ObjectStore
+
+EXAMPLES = Path(__file__).resolve().parents[1] / "examples" / "localnet"
+SERVICES = {"bank": "http://127.0.0.1:9001", "escrows": ["http://127.0.0.1:9003"], "logistics": "http://127.0.0.1:9002"}
+
+
+def doc(role="prosumer", **extra):
+    d = {"agent": {"name": "x", "role": role, "port": 9101, "state_dir": "st"}, "services": dict(SERVICES)}
+    if role in ("prosumer", "producer"):
+        d["sell"] = {"regions": ["SG"],
+                     "capability": [{"category": "coffee", "kind": "physical", "unit_cost": 7.0, "base_price": 30.0,
+                                     "inputs": {"raw:coffee": 1}, "input_price": {"raw:coffee": 8.0}}],
+                     "product": [{"category": "coffee", "title": "beans", "inventory": 10}]}
+    if role in ("prosumer", "consumer"):
+        d["buy"] = {"region": "SG", "likes": {"coffee": 0.8},
+                    "need": [{"text": "beans", "kind": "physical", "category": "coffee", "max_price": 35.0}]}
+    if role == "prosumer":
+        d["buy"].pop("need")
+        d["input"] = [{"category": "raw:coffee", "lot": 40, "reorder_point": 10, "opening_stock": 5}]
+    d.update(extra)
+    return d
+
+
+def fake_services():
+    def p(name, role):
+        k = KeyPair.from_seed(f"svc:{name}")
+        return Peer(k.did, f"http://127.0.0.1:1/{name}", f"http://127.0.0.1:1/{name}/a2a", [role], f"{role}:{name}")
+    return Services(bank=p("bank", "bank"), escrows=[p("escrow", "escrow")], logistics=p("carrier", "logistics"))
+
+
+IDENT = {"agent_seed": "a" * 64, "principal_seed": "b" * 64}
+
+
+# --------------------------------------------------------------------------- config
+
+
+def test_example_configs_parse():
+    roaster = load_config(EXAMPLES / "roaster.toml")
+    assert roaster.role == "prosumer" and roaster.sell and roaster.buy and roaster.inputs[0].lot == 40
+    assert roaster.state_dir == (EXAMPLES / "state" / "roaster").resolve()
+    alice = load_config(EXAMPLES / "alice.toml")
+    assert alice.role == "consumer" and alice.buy.needs[0].max_price == 35.0 and alice.sell is None
+    assert alice.buy.likes == {"coffee": 0.8, "coffee-news": 0.6}
+
+
+@pytest.mark.parametrize("mutate, field", [
+    (lambda d: d["sell"]["capability"][0].update(unit_cost="seven"), r"sell\.capability\[0\]\.unit_cost"),
+    (lambda d: d["agent"].update(role="wizard"), r"agent\.role"),
+    (lambda d: d["agent"].pop("port"), r"agent\.port: is required"),
+    (lambda d: d["agent"].update(prot=1), r"agent\.prot: unknown key"),
+    (lambda d: d["sell"]["product"][0].update(category="tea"), r"sell\.product\[0\]\.category"),
+    (lambda d: d["buy"].update(likes={"coffee": 3}), r"buy\.likes\.coffee"),
+    (lambda d: d["services"].update(bank="ftp://x"), r"services\.bank"),
+    (lambda d: d["services"].pop("escrows"), r"services\.escrows"),
+    (lambda d: d["input"][0].update(category="raw:tea"), r"input\[0\]\.category"),
+    (lambda d: d.update(bank={"account": []}), r"^bank: only a node"),
+    (lambda d: d["sell"].update(regions=[]), r"sell\.regions"),
+])
+def test_config_errors_name_the_field(mutate, field):
+    d = doc()
+    mutate(d)
+    with pytest.raises(ConfigError, match=field):
+        parse_config(d)
+
+
+def test_role_tables_must_match():
+    with pytest.raises(ConfigError, match="^sell: a consumer"):
+        parse_config({**doc("consumer"), "sell": doc()["sell"]})
+    with pytest.raises(ConfigError, match="^sell: a producer"):
+        parse_config({k: v for k, v in doc("producer").items() if k != "sell"})
+    with pytest.raises(ConfigError, match="services.bank"):
+        parse_config({"agent": {"name": "e", "role": "escrow", "port": 1, "state_dir": "s"}})
+    bank = parse_config({"agent": {"name": "b", "role": "bank", "port": 1, "state_dir": "s"},
+                         "bank": {"account": [{"did": KeyPair.from_seed("p").did, "balance": 10}]}})
+    assert bank.bank_accounts[0].balance == 10.0
+
+
+# --------------------------------------------------------------------------- assembly
+
+
+def test_build_agent_for_every_role():
+    sv = fake_services()
+    http = httpx.AsyncClient()
+    build = lambda d: build_agent(parse_config(d), identity=IDENT, services=sv, http=http)  # noqa: E731
+
+    pro = build(doc("prosumer"))
+    assert isinstance(pro, ProsumerAgent) and pro.roles() == ["producer", "consumer"]
+    assert sell_face(pro) is pro.seller and buy_face(pro) is pro.buyer and pro.seller.make_listing is not None
+    assert pro.did == KeyPair.from_seed("a" * 64).did and pro.buyer.principal_did == KeyPair.from_seed("b" * 64).did
+    assert pro.seller.payout == pro.buyer.principal_did           # sales are paid where purchases are paid from
+    assert isinstance(pro.buyer.principal, AutoPrincipal)
+    assert pro.buyer.profile.trade and pro.buyer.profile.max_quantity >= 80 and pro.buyer.profile.likes["raw:coffee"] == 0.9
+    assert pro.inputs_cfg["raw:coffee"]["lot"] == 40
+    assert pro.store.trusted_escrows == {sv.escrows[0].did}
+
+    prod = build(doc("producer"))
+    assert type(prod) is MerchantAgent and buy_face(prod) is None and prod.payout == KeyPair.from_seed("b" * 64).did
+    lst = prod.make_listing("coffee", False, 31.0)
+    assert lst.title == "beans" and lst.list_price == 31.0 and lst.inventory == 10 and lst.ship_regions == ["SG"]
+
+    con = build(doc("consumer"))
+    assert type(con) is ConsumerAgent and sell_face(con) is None and con.bank is sv.bank
+
+    infra = {"bank": BankAgent, "logistics": LogisticsAgent, "labeler": LabelerAgent, "escrow": EscrowAgent}
+    for role, cls in infra.items():
+        d = {"agent": {"name": role, "role": role, "port": 9001, "state_dir": "s"}}
+        if role == "escrow":
+            d["services"] = {"bank": SERVICES["bank"], "logistics": SERVICES["logistics"]}
+        a = build_agent(parse_config(d), identity={"agent_seed": "c" * 64}, services=sv, http=http)
+        assert type(a) is cls
+    esc = build_agent(parse_config({"agent": {"name": "e", "role": "escrow", "port": 1, "state_dir": "s"},
+                                    "services": {"bank": SERVICES["bank"], "logistics": SERVICES["logistics"]},
+                                    "escrow": {"fee_bps": 70}}), identity={"agent_seed": "c" * 64}, services=sv, http=http)
+    assert esc.fee_bps == 70 and esc.bank is sv.bank and esc.carriers == {sv.logistics.did}
+
+
+def test_auto_principal_never_buys_on_impulse():
+    from agora.mind.profile import UserProfile
+    ap = AutoPrincipal(UserProfile(likes={"coffee": 0.8, "tea": 0.2}), rating=5)
+    assert {"click", "favorite"} <= ap.react({"category": "coffee"}, "ALLOW").actions
+    assert not ap.react({"category": "tea"}, "ALLOW").actions & {"click", "favorite"}
+    assert not ap.react({"category": "coffee"}, "INTERSTITIAL").actions & {"favorite"}
+    assert not any(ap.react({"category": c}, "ALLOW").wants_buy for c in ("coffee", "tea", "x"))
+    assert ap.inspect({"category": "coffee"}) == (True, 5)
+
+
+# --------------------------------------------------------------------------- persistence
+
+
+def test_identity_is_created_once_private_and_stable(tmp_path):
+    a = st.load_or_create_identity(tmp_path / "n", with_principal=True)
+    b = st.load_or_create_identity(tmp_path / "n", with_principal=True)
+    assert a == b and len(a["agent_seed"]) == 64 and a["agent_seed"] != a["principal_seed"]
+    assert stat.S_IMODE(os.stat(tmp_path / "n" / st.IDENTITY).st_mode) == 0o600
+    assert stat.S_IMODE(os.stat(tmp_path / "n").st_mode) == 0o700
+    tok = st.load_or_create_token(tmp_path / "n")
+    assert tok == st.load_or_create_token(tmp_path / "n")
+    assert stat.S_IMODE(os.stat(tmp_path / "n" / st.TOKEN).st_mode) == 0o600
+    # same DID across restarts; a seed in the config wins
+    cfg = parse_config(doc("consumer"), base_dir=tmp_path)
+    sv = fake_services()
+    d1 = build_agent(cfg, identity=a, services=sv).did
+    d2 = build_agent(cfg, identity=st.load_or_create_identity(tmp_path / "n", with_principal=True), services=sv).did
+    assert d1 == d2
+    c = st.load_or_create_identity(tmp_path / "n", with_principal=True, seed="fixed")
+    assert c["agent_seed"] == "fixed" and c["principal_seed"] == a["principal_seed"]
+    assert "principal_seed" not in st.load_or_create_identity(tmp_path / "n", with_principal=False)
+
+
+def test_object_store_survives_restart(tmp_path):
+    async def scenario():
+        sv = fake_services()
+        agent = build_agent(parse_config(doc("prosumer"), base_dir=tmp_path), identity=IDENT, services=sv)
+        journal = st.ObjectJournal(tmp_path)
+        st.journal_ingest(agent, journal)
+        agent.seller.stock["raw:coffee"] = 30
+        for _ in range(2):
+            assert await agent.seller.produce("coffee") is not None    # publish goes through the drive's ingest
+        await agent.seller.publish_capabilities()
+        await agent.buyer.share_card()
+        await agent.ingest(["not a token", 42])
+        journal.close()
+        with (tmp_path / st.OBJECTS).open("a") as f:
+            f.write('"torn')   # a crash mid-line
+        fresh = ObjectStore({sv.escrows[0].did})
+        kept, dropped = st.ObjectJournal(tmp_path).replay(fresh)
+        assert kept == 4 and dropped == 1
+        assert set(fresh.offers) == set(agent.store.offers) and len(fresh.offers) == 2
+        assert set(fresh.capability_cards) == set(agent.store.capability_cards)
+        assert set(fresh.interest_cards) == set(agent.store.interest_cards)
+        assert len((tmp_path / st.OBJECTS).read_text().splitlines()) == 4   # compacted
+    asyncio.run(scenario())
+
+
+def test_state_snapshot_round_trip(tmp_path):
+    async def scenario():
+        cfg = parse_config(doc("prosumer"), base_dir=tmp_path)
+        sv = fake_services()
+        node = Node(cfg, http=httpx.AsyncClient())
+        node.agent = a = build_agent(cfg, identity=IDENT, services=sv)
+        node._first_start()
+        assert a.seller.stock["raw:coffee"] == 5
+        a.seller.stock["raw:coffee"] = 25
+        tok = await a.seller.produce("coffee")
+        a.seller.input_cost["raw:coffee"] = 7.5
+        a.seller.price_factor["coffee"] = 0.9
+        need = a.buyer.profile.add_need(text="a grinder", kind="physical", category="grinder", max_price=50.0)
+        need.attempts = 2
+        a.buyer.memory.decided.add("offer-1")
+        a.buyer.blocked.add("did:key:zSpam")
+        a.buyer.subscriptions["did:key:zShop"] = "http://shop/a2a"
+        a.seller.metrics.inc("orders", 3)
+        node.deals.append({"status": "completed", "producer": "did:key:zFarm"})
+        node.ticks = 7
+        assert a.fresh_nonce("seen-before-the-restart")
+        node.snapshot()
+        assert stat.S_IMODE(os.stat(tmp_path / "st" / st.STATE).st_mode) == 0o600
+
+        node2 = Node(cfg, http=httpx.AsyncClient())
+        node2.agent = b = build_agent(cfg, identity=IDENT, services=sv)
+        st.ObjectJournal(tmp_path / "st").replay(b.store)   # nothing journaled here; offers come from the snapshot
+        node2._restore(st.read_json(tmp_path / "st" / st.STATE))
+        assert b.seller.stock["raw:coffee"] == a.seller.stock["raw:coffee"] and b.seller.input_cost == {"raw:coffee": 7.5}
+        assert b.seller.price_factor["coffee"] == 0.9 and b.seller.price_for("coffee") == a.seller.price_for("coffee")
+        assert set(b.seller.listings) == set(a.seller.listings) and b.seller.offer_of_sku[next(iter(a.seller.listings))][0] == tok
+        assert [n.need_id for n in b.buyer.profile.needs] == [need.need_id]
+        assert b.buyer.profile.needs[0].attempts == 2 and b.buyer.profile.needs[0].is_open()
+        assert "offer-1" in b.buyer.memory.decided and "did:key:zSpam" in b.buyer.blocked
+        assert b.buyer.subscriptions == {"did:key:zShop": "http://shop/a2a"}
+        # a signed request seen before the restart cannot be used once more after it
+        assert not b.fresh_nonce("seen-before-the-restart") and b.fresh_nonce("never-seen")
+        assert b.seller.metrics.counters["orders"] == 3 and node2.ticks == 7 and len(node2.deals) == 1
+        # the open mandates are kept, so the budget the bank tracks per mandate does not reset on restart
+        assert (b.buyer.open_payment, b.buyer.open_checkout) == (a.buyer.open_payment, a.buyer.open_checkout)
+        cfg3 = parse_config({**doc("prosumer"), "buy": {**doc("prosumer")["buy"], "budget": 999.0}}, base_dir=tmp_path)
+        c = build_agent(cfg3, identity=IDENT, services=sv)
+        st.restore_buyer(c.buyer, st.read_json(tmp_path / "st" / st.STATE)["buy"])
+        assert c.buyer.open_payment != a.buyer.open_payment and c.buyer.open_checkout == a.buyer.open_checkout
+
+        # a bank's balances and its genesis are restored, and genesis is applied once per DID
+        bcfg = parse_config({"agent": {"name": "b", "role": "bank", "port": 1, "state_dir": "bank"},
+                             "bank": {"account": [{"did": "did:key:zA", "balance": 100.0}]}}, base_dir=tmp_path)
+        bn = Node(bcfg, http=httpx.AsyncClient())
+        bn.agent = build_agent(bcfg, identity={"agent_seed": "d" * 64}, services=Services())
+        bn._apply_genesis()
+        bn.agent._move("did:key:zA", "did:key:zB", 30.0)
+        bn.snapshot()
+        bn2 = Node(bcfg, http=httpx.AsyncClient())
+        bn2.agent = build_agent(bcfg, identity={"agent_seed": "d" * 64}, services=Services())
+        bn2._restore(st.read_json(tmp_path / "bank" / st.STATE))
+        bn2._apply_genesis()
+        assert dict(bn2.agent.balances) == {"did:key:zA": 70.0, "did:key:zB": 30.0}
+    asyncio.run(scenario())
+
+
+# --------------------------------------------------------------------------- local control API
+
+
+def test_local_api_requires_the_token_and_leaks_no_secrets(tmp_path):
+    async def scenario():
+        cfg = parse_config(doc("prosumer"), base_dir=tmp_path)
+        node = Node(cfg, http=httpx.AsyncClient())
+        ident = st.load_or_create_identity(node.state_dir, with_principal=True)
+        node.token = st.load_or_create_token(node.state_dir)
+        node.agent = build_agent(cfg, identity=ident, services=fake_services())
+        node._first_start()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=node.local_app()),
+                                     base_url="http://127.0.0.1") as c:
+            for method, path in (("GET", "/local/state"), ("POST", "/local/need"), ("POST", "/local/offer")):
+                assert (await c.request(method, path)).status_code == 401
+                assert (await c.request(method, path, headers={"Authorization": "Bearer wrong"})).status_code == 401
+                assert (await c.request(method, path, headers={"Authorization": node.token})).status_code == 401
+            ok = {"Authorization": f"Bearer {node.token}"}
+            r = await c.post("/local/need", headers=ok, json={"text": "a grinder", "kind": "physical",
+                                                               "category": "grinder", "max_price": 50})
+            assert r.status_code == 201 and r.json()["need"]["category"] == "grinder"
+            r = await c.post("/local/need", headers=ok, json={"text": "x", "kind": "physical", "category": "g"})
+            assert r.status_code == 400 and "body.max_price" in r.json()["error"]
+            r = await c.post("/local/offer", headers=ok, json={"category": "coffee"})
+            assert r.status_code == 201 and r.json()["offer"]["inventory"] == 5   # what the opening stock allows
+            r = await c.post("/local/offer", headers=ok, json={"category": "coffee"})
+            assert r.status_code == 409                                              # inputs used up
+            r = await c.get("/local/state", headers=ok)
+            assert r.status_code == 200
+            s = r.json()
+            assert s["role"] == "prosumer" and len(s["offers"]) == 1 and s["needs"][0]["text"] == "a grinder"
+            text = r.text
+            assert node.token not in text and ident["agent_seed"] not in text and ident["principal_seed"] not in text
+    asyncio.run(scenario())
+
+
+# --------------------------------------------------------------------------- nodes over real HTTP
+
+
+def _cfg(tmp, name, role, port, urls, **tables):
+    d = {"agent": {"name": name, "role": role, "port": port, "state_dir": name, "tick_seconds": 0,
+                   "bootstrap": [urls["bank"]], "service_wait_s": 10}}
+    d.update(tables)
+    return parse_config(d, base_dir=tmp)
+
+
+def test_nodes_trade_over_http_in_one_process(tmp_path):
+    async def scenario():
+        names = ["bank", "carrier", "escrow", "farm", "maker", "alice"]
+        ports = dict(zip(names, free_ports(len(names))))
+        urls = {n: f"http://127.0.0.1:{p}" for n, p in ports.items()}
+        svc = {"bank": urls["bank"], "escrows": [urls["escrow"]], "logistics": urls["carrier"]}
+        idents = {n: st.load_or_create_identity(tmp_path / n, with_principal=True) for n in ("farm", "maker", "alice")}
+        pdid = {n: KeyPair.from_seed(i["principal_seed"]).did for n, i in idents.items()}
+        farm_sell = {"referral_bps": 0, "regions": ["SG"],
+                     "capability": [{"category": "raw:coffee", "kind": "physical", "unit_cost": 4.0, "base_price": 8.0,
+                                     "min_quantity": 30, "trade": True}],
+                     "product": [{"category": "raw:coffee", "title": "green beans lot", "inventory": 300}]}
+        maker = doc("prosumer")
+        maker["buy"].update(max_item_price=20.0, max_order_amount=800.0, use_evidence=False, likes={})
+        cfgs = [
+            _cfg(tmp_path, "bank", "bank", ports["bank"], urls,
+                 bank={"account": [{"did": d, "balance": 1000.0} for d in pdid.values()]}),
+            _cfg(tmp_path, "carrier", "logistics", ports["carrier"], urls),
+            _cfg(tmp_path, "escrow", "escrow", ports["escrow"], urls,
+                 services={"bank": urls["bank"], "logistics": urls["carrier"]}),
+            _cfg(tmp_path, "farm", "producer", ports["farm"], urls, services=svc, sell=farm_sell),
+            _cfg(tmp_path, "maker", "prosumer", ports["maker"], urls, services=svc, sell=maker["sell"],
+                 buy=maker["buy"], input=maker["input"]),
+            _cfg(tmp_path, "alice", "consumer", ports["alice"], urls, services=svc,
+                 buy={**doc("consumer")["buy"], "use_evidence": False}),
+        ]
+        http = httpx.AsyncClient(timeout=30, trust_env=False)
+        nodes = [Node(c, http=http) for c in cfgs]
+        try:
+            for n in nodes:
+                await n.start()
+            for _ in range(5):
+                for n in nodes:
+                    await n.tick()
+            by = {n.cfg.name: n for n in nodes}
+            states = {k: await n.state_view() for k, n in by.items()}
+            done = lambda k: [d for d in states[k]["purchases"] if d["status"] == "completed"]  # noqa: E731
+            assert [d["producerName"].split(":")[-1] for d in done("alice")] == ["maker"]   # retail
+            assert [d["category"] for d in done("maker")] == ["raw:coffee"]                 # supply
+            assert states["maker"]["sales"]["orders"] >= 1 and states["farm"]["sales"]["orders"] >= 1
+            assert states["alice"]["balance"] < 1000.0 < states["farm"]["balance"]
+            assert states["bank"]["bank"]["total"] == pytest.approx(3000.0)                 # money is conserved
+            maker_did = by["maker"].agent.did
+        finally:
+            for n in nodes:
+                await n.close()
+        # restart the maker from its state_dir: same DID, the purchase history and stock are back
+        again = Node(cfgs[4], http=http)
+        again.services = fake_services()
+        again.agent = build_agent(cfgs[4], identity=st.load_or_create_identity(again.state_dir, with_principal=True),
+                                  services=again.services)
+        again.journal.replay(again.agent.store)
+        again._restore(st.read_json(again.state_dir / st.STATE))
+        assert again.agent.did == maker_did and again.ticks == 5
+        assert [d["category"] for d in again.deals if d["status"] == "completed"] == ["raw:coffee"]
+        assert again.agent.seller.listings and again.agent.store.settlements
+        await http.aclose()
+    clock.set_clock(clock.Clock())
+    asyncio.run(scenario())
+
+
+# --------------------------------------------------------------------------- subprocesses
+
+
+def test_localnet_subprocesses_trade(tmp_path):
+    t0 = time.monotonic()
+    nodes = write_configs(tmp_path, small=True, tick_seconds=0.3)
+    assert len(nodes) == 6
+    bank_cfg = load_config(tmp_path / "bank.toml")
+    assert len(bank_cfg.bank_accounts) == 3 and "seed" not in (tmp_path / "bank.toml").read_text()
+    net = LocalNet(tmp_path, nodes, ticks=5, timeout=50)
+    try:
+        states = net.run()
+    finally:
+        codes = net.stop()
+    s = summarize(nodes, states)
+    assert s["retail"] and s["supply"], json.dumps(s["trades"])
+    assert s["both_drives"] == ["roaster"]
+    assert all(c == 0 for c in codes.values()), codes            # SIGTERM: graceful exit, state written
+    assert json.loads((tmp_path / "state" / "roaster" / st.STATE).read_text())["ticks"] >= 5
+    assert time.monotonic() - t0 < 60
+
+
+# --------------------------------------------------------------------------- a generated network of any size
+
+
+def test_a_generated_cast_of_any_size_can_trade_with_itself():
+    hundred = cast_scaled(100)
+    roles = [x["role"] for x in hundred]
+    assert len(hundred) == 97 and (roles.count("producer"), roles.count("prosumer"), roles.count("consumer")) == (12, 18, 67)
+    assert cast_scaled(100) == hundred and cast_scaled(100, seed=2) != hundred      # same seed, same cast
+    for n in range(7, 130):
+        specs = cast_scaled(n)
+        assert len(specs) == n - 3 and len({x["name"] for x in specs}) == len(specs)
+        inputs = {i["category"] for x in specs for i in x.get("input", [])}
+        sold = {c["category"] for x in specs for c in x.get("sell", {}).get("capability", [])}
+        wanted = {nd["category"] for x in specs for nd in x.get("buy", {}).get("need", [])}
+        assert inputs <= sold and wanted <= sold                 # every input and every need has someone selling it
+    with pytest.raises(ValueError):
+        cast_scaled(6)
+
+
+def test_generated_configs_parse_and_fund_every_principal(tmp_path):
+    nodes = write_configs(tmp_path, agents=30, tick_seconds=0.5)
+    assert len(nodes) == 30 and len({n["config"] for n in nodes}) == 30
+    ports = set()
+    for n in nodes:
+        cfg = load_config(n["config"])                           # every generated file is a valid node config
+        assert cfg.name == n["name"] and cfg.role == n["role"]
+        ports.add(cfg.port)
+        ports.add(cfg.local_port)
+        assert cfg.local_port != 0                               # nothing is left to "any free port" at start
+    assert len(ports) == 60 and max(ports) < 32768               # all different, none from the range the system assigns
+    bank = load_config(tmp_path / "bank.toml")
+    assert len(bank.bank_accounts) == 27                         # one account per principal, service agents have none
+    assert sum(a.balance for a in bank.bank_accounts) == pytest.approx(sum(n["funds"] for n in nodes))
+
+
+def test_totals_for_a_large_network_add_up():
+    nodes = [{"name": "bank", "role": "bank", "funds": 0.0, "principal": None},
+             {"name": "mk", "role": "prosumer", "funds": 100.0, "principal": "did:x"},
+             {"name": "p0", "role": "consumer", "funds": 50.0, "principal": "did:y"},
+             {"name": "p1", "role": "consumer", "funds": 50.0, "principal": "did:z"}]
+    states = {"bank": {"did": "did:b", "ticks": 3, "ticksDone": True, "bank": {"accounts": 3, "total": 200.0, "payments": 1}},
+              "mk": {"did": "did:mk", "ticks": 3, "ticksDone": True, "balance": 110.0, "purchases": [],
+                     "sales": {"orders": 1, "units": 1}},
+              "p0": {"did": "did:p0", "ticks": 3, "ticksDone": True, "balance": 40.0, "tickErrors": 2,
+                     "needs": [{"status": "satisfied"}],
+                     "purchases": [{"status": "completed", "producer": "did:mk", "category": "tea", "quantity": 1,
+                                    "unitPrice": 10.0, "amount": 10.0}]},
+              "p1": {"did": "did:p1", "ticks": 2, "ticksDone": True, "balance": 50.0, "purchases": [],
+                     "needs": [{"status": "open"}, {"status": "open"}]}}
+    s = summarize(nodes, states)
+    assert s["needs"] == {"satisfied": 1, "open": 2} and s["errors"] == 2 and len(s["retail"]) == 1
+    text = format_totals(s)
+    assert "people who bought at least once:           1 of 2" in text and "tick errors:                               2" in text
+    assert "nodes behind on ticks: 1" in text and "open 2, satisfied 1 (of 3)" in text
+
+
+def test_ports_for_a_network_are_not_ones_the_system_hands_out_by_itself():
+    from agora.node.localnet import _assigned_from
+
+    ports = free_ports(120)
+    assert len(set(ports)) == 120 and all(10240 <= p < _assigned_from() for p in ports)
+    import socket
+    taken = [socket.socket() for _ in range(300)]                # what a hundred running nodes do all the time
+    try:
+        for s in taken:
+            s.bind(("127.0.0.1", 0))
+        assert not {s.getsockname()[1] for s in taken} & set(ports)
+    finally:
+        for s in taken:
+            s.close()
+

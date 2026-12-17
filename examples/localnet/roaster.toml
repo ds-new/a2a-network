@@ -1,0 +1,62 @@
+# A coffee roaster: one agent with both drives (role = "prosumer").
+#   sell drive: roasts and sells coffee to people, approaching those whose interest cards say coffee;
+#   buy drive:  restocks green beans (its production input) from wholesale suppliers, in lots.
+# Run:  python -m agora.node --config examples/localnet/roaster.toml
+# The URLs below assume a bank, carrier and escrow on ports 9001-9003 (any Agora service agents will do).
+
+[agent]
+name = "roaster"
+role = "prosumer"            # consumer | producer | prosumer | bank | escrow | logistics | labeler
+host = "127.0.0.1"           # the address other agents reach this one at (it is also put in the Agent Card)
+port = 9101                  # A2A port
+local_port = 0               # local control API, always on 127.0.0.1; 0 = any free port (see state_dir/local.json)
+state_dir = "./state/roaster"   # relative to this file; holds identity.json (0600), objects.jsonl, state.json
+bootstrap = ["http://127.0.0.1:9001"]   # agents to say hello to; gossip finds the rest
+tick_seconds = 2.0           # one tick = sell step -> gossip -> buy step
+# seed = "..."               # optional fixed agent seed; normally generated once into identity.json
+
+[services]                   # base URLs; the node fetches each Agent Card at start to learn the DID
+bank = "http://127.0.0.1:9001"
+escrows = ["http://127.0.0.1:9003"]
+logistics = "http://127.0.0.1:9002"
+labelers = []
+reviewers = []
+
+[sell]                       # present => this agent has a sell drive
+referral_bps = 300           # share of the price paid to whoever's endorsement led to a sale
+regions = ["SG"]             # where physical goods ship
+
+[[sell.capability]]          # what it can make; production of one unit consumes the listed inputs
+category = "coffee"
+kind = "physical"
+unit_cost = 7.0              # processing cost per unit, before inputs
+base_price = 30.0            # starting list price; the agent reprices from feedback
+inputs = { "raw:coffee" = 1 }
+input_price = { "raw:coffee" = 8.0 }   # expected input price until the first purchase sets it
+
+[[sell.product]]             # templates for new batches; several for one category take turns
+category = "coffee"
+title = "single-origin espresso beans"
+description = "freshly roasted single-origin espresso beans, 1 kg"
+tags = ["arabica", "espresso"]
+inventory = 20
+
+[buy]                        # present => this agent has a buy drive (here: only for its inputs)
+region = "SG"
+disclosure = "public"        # how much of its interest card it lets travel: public | subscribers | private
+budget = 5000.0              # total the principal lets the agent spend (AP2 open payment mandate)
+max_item_price = 20.0        # most per unit
+max_order_amount = 800.0     # most per order (a lot of 40 at up to 20)
+use_evidence = false         # do not wait for test reports before buying raw beans
+
+[[input]]                    # how the buy drive restocks a production input
+category = "raw:coffee"
+kind = "physical"
+lot = 40                     # units per order
+reorder_point = 10           # reorder when stock falls below this
+text = "green coffee beans wholesale"
+opening_stock = 15           # stock on hand at the very first start only
+
+[principal]                  # who answers for the principal while nobody is watching
+mode = "auto"                # AutoPrincipal: no impulse buys, accepts deliveries with rating 4
+rating = 4

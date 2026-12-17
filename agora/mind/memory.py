@@ -17,6 +17,7 @@ class Memory:
         self.producers: dict[str, defaultdict] = defaultdict(_counter)   # proposed/accepted/positive/negative/bought_ok/refunded
         self.friends: dict[str, defaultdict] = defaultdict(_counter)     # recommended/accepted/positive
         self.categories: dict[str, defaultdict] = defaultdict(_counter)  # shown/positive
+        self.labs: dict[str, defaultdict] = defaultdict(_counter)        # n/err: how far a reviewer's scores were from our own experience
         self.decided: set[str] = set()   # offers already shown or turned down (not re-shown)
         self.bought: set[str] = set()    # offers already bought (never bought twice)
         self.unsafe: set[str] = set()    # offers turned down as unsafe/blocked/untrusted (never reconsidered)
@@ -45,6 +46,22 @@ class Memory:
         if not c:
             return 0.5
         return (1 + c["positive"]) / (2 + c["recommended"])
+
+    def lab_weight(self, did: str, trusted: bool = False) -> float:
+        """How much to rely on a reviewer's test scores.
+
+        A reviewer the principal chose to rely on starts at 0.6; an unknown one at 0.1, because a test
+        report with a real purchase behind it is cheap to stage. Either way the weight then follows how
+        close the reviewer's scores were to what the agent found itself after buying: with mean absolute
+        error e over n purchases the target is 1 - 2e (never under 0.05, never over 1), and the weight is
+        the starting value and that target mixed 1 : n, so the first purchases move it only part of the way."""
+        start = 0.6 if trusted else 0.1
+        c = self.labs.get(did)
+        if not c or c["n"] <= 0:
+            return start
+        mae = c["err"] / c["n"]
+        prior = 1.0 / (1.0 + c["n"])  # the first observations move the weight only part of the way
+        return prior * start + (1 - prior) * max(0.05, min(1.0, 1.0 - 2.0 * mae))
 
     def summary(self, n: int = 8) -> list[str]:
         out = []

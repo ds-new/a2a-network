@@ -1,0 +1,13 @@
+Runs in this folder were produced on 2026-12-16 from a frozen copy of the code.
+  agora/ fingerprint (sha256 over the sorted sha256sum listing of agora/**/*.py, first 16 hex): 695b8df61e8e289b
+  full, no-*: python -m agora.sim.run --transport memory --agents 100 --seed <7..11> [switches]   (one process per seed)
+  other/more-persons: python -m agora.sim.run --transport memory --consumers 68 --seed <7..11>
+  other/http: python -m agora.sim.run --transport http --agents 100 --seed 7   (not repeatable: real sockets)
+  other/sizes/N: python -m agora.sim.run --transport memory --agents N --seed 7
+  other/whatif-attention: python runs/v0.3-100/other/whatif-attention/whatif_blocks.py <seed> <out>   (one rule changed in memory;
+                          see docs/SCALE-100.md section 3)
+  other/profile.txt: three rounds of the 100-agent economy under cProfile
+  other/processes: python -m agora.node.localnet --ticks 12 --agents 100   (100 operating-system processes)
+  other/crash-before-fix: the log of the run that failed before the fix to ConsumerAgent.forward
+  repeat check: REPEAT 100 agents seed 7: IDENTICAL
+  the default economy: DEFAULT 56 agents, no-buyer-pull seed 8 vs stored: IDENTICAL

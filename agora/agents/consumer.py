@@ -11,6 +11,13 @@ friends whose interest cards say they would want it.
 What the agent publishes: an interest card (at the disclosure level the
 principal chose), intents for unmet needs, reviews, and endorsements of things
 it forwards.
+
+v0.3: this class is the *buy drive* of an agent. It can run alone (a person's
+agent) or as one face of a ProsumerAgent, next to a sell drive: a manufacturer
+buying inputs, a reviewer buying samples. For that it buys in quantities, can
+need one producer's goods specifically, looks for independent test reports
+before it buys goods (``evidence``, ``ask_reviewers``), and asks several
+sellers for their price before committing to one (``buy_best``).
 """
 
 from __future__ import annotations
@@ -25,18 +32,21 @@ import numpy as np
 
 from .. import clock
 from ..a2a.card import skill
-from ..a2a.types import TaskState, find_data
-from ..crypto import KeyPair
+from ..a2a.types import A2AError, TaskState, find_data
+from ..crypto import KeyPair, jws_decode_unverified
 from ..mind.brain import Decision, LLMBrain
 from ..mind.consumer_brain import ConsumerRuleBrain
 from ..mind.memory import Memory
 from ..mind.profile import UserProfile
 from ..mind.skills import SkillRegistry
-from ..protocol.mandates import checkout_mandate, open_checkout_mandate, open_payment_mandate, payment_mandate
+from ..protocol.mandates import (VCT_OPEN_CHECKOUT, VCT_OPEN_PAYMENT, MandateError, checkout_mandate,
+                                 open_mandate_parties, payment_mandate, standing_mandates)
 from ..protocol.negotiation import BuyerPolicy
-from ..protocol.records import make_review, sign_instruction, verify_content, verify_delivery, verify_instruction
+from ..protocol.records import (make_review, sign_instruction, verify_checkout_signature, verify_content,
+                                verify_delivery, verify_instruction, verify_settlement)
 from ..protocol.schema import (
     INFORMATION,
+    MAX_ENDORSEMENT_DEPTH,
     PHYSICAL,
     REASONS,
     ProtocolError,
@@ -57,7 +67,7 @@ from ..ranking.pipeline import Candidate
 from ..ranking.retrieval import offer_text, text_vector
 from ..ranking.value_model import BINARY_ACTIONS, ValueModelWeights
 from ..ranking.visibility import default_rules
-from ..skills.market import consumer_base_skills
+from ..skills.market import consumer_base_skills, evidence_view
 from ..skills.x_stack import consumer_x_skills, hydrate
 from .base import AgoraAgent, Peer, reply
 
@@ -81,20 +91,40 @@ class PrincipalPolicy(Protocol):
     def inspect(self, offer: dict) -> tuple[bool, int]: ...
 
 
+BUY_CARD_SKILLS = [
+    skill("agora.proposal", "Receive proposals", "Producers propose offers; this agent decides for its "
+          "principal and answers with signed feedback", ["inbox", "admission"]),
+    skill("agora.query", "Answer friends", "Friends' agents ask what this agent knows for a need",
+          ["social", "discovery"]),
+]
+
+
 class ConsumerAgent(AgoraAgent):
     role = "consumer"
     description = "Personal agent: decides what to receive, what to look for, what to buy and what to pass on"
 
-    def __init__(self, name: str, *, principal: PrincipalPolicy, principal_key: KeyPair, profile: UserProfile,
+    def __init__(self, name: str, *, principal: PrincipalPolicy, profile: UserProfile,
                  bank: Peer, escrows: list[Peer], logistics: Peer, labelers: set[str], brain=None,
-                 use_x_skills: bool = True, budget: float = 400.0, max_item_price: float = 150.0, **kw):
+                 principal_key: KeyPair | None = None, mandates: tuple[str, str] | None = None,
+                 use_x_skills: bool = True, budget: float = 400.0, max_item_price: float = 150.0,
+                 max_order_amount: float | None = None, checkout_items: list[dict] | None = None,
+                 reviewers: set[str] | None = None, **kw):
+        """``mandates`` are the (open checkout, open payment) mandates the principal signed for this agent.
+        ``principal_key`` is a shortcut for setups where the principal sits next to the agent: the two
+        mandates are signed here, once, and the key is not kept. Either way the agent ends up holding two
+        signed documents and no key that could widen them."""
         super().__init__(name, **kw)
-        self.principal, self.principal_key, self.principal_did = principal, principal_key, principal_key.did
+        self.principal = principal
         self.profile = profile
         self.bank, self.logistics = bank, logistics
         self.escrows = {e.did: e for e in escrows}
         self.labelers = set(labelers)
+        self.reviewers = set(reviewers or ())     # reviewers the principal chose to rely on (like labelers)
         self.max_item_price, self.budget = max_item_price, budget
+        self.max_order_amount = max_order_amount or max_item_price   # most one order may cost (price x quantity)
+        self.on_purchase = None                   # hook(candidate, outcome, need): a sell drive restocks / writes a report
+        self.open_orders: dict[str, dict] = {}    # escrow id -> an order paid into escrow and not settled yet
+        self.first_seen: dict[str, str] = {}      # offer id -> how it first came to the agent's attention
         self.memory = Memory()
         self.queue: list[Candidate] = []
         self.inbox: list[Candidate] = []          # everything ever received (read by the x_for_you skill)
@@ -122,24 +152,31 @@ class ConsumerAgent(AgoraAgent):
         if use_x_skills:
             self.skills.add(*consumer_x_skills())
         self.brain = brain or ConsumerRuleBrain()
-        month = 30 * 86400
         # bounded authority from the principal (AP2 human-not-present): only escrows can be paid
-        self.open_checkout = open_checkout_mandate(principal_key, self.did, ttl_s=month, line_items=[
-            {"kind": PHYSICAL, "maxQuantity": 2}, {"kind": INFORMATION, "maxQuantity": 1}])
-        self.open_payment = open_payment_mandate(principal_key, self.did, max_amount=max_item_price, budget=budget,
-                                                 allowed_payees=list(self.escrows), ttl_s=month)
+        # what may be bought: by default any goods up to the principal's usual quantity; a business lists
+        # the input categories it buys, each with its own quantity limit (``checkout_items``)
+        if mandates is None:
+            if principal_key is None:
+                raise ValueError("a buying agent needs its principal's mandates, or the key to sign them once")
+            mandates = standing_mandates(principal_key, self.did, line_items=checkout_items or [
+                {"kind": PHYSICAL, "maxQuantity": max(1, profile.max_quantity)}, {"kind": INFORMATION, "maxQuantity": 1}],
+                max_amount=self.max_order_amount, budget=budget, allowed_payees=list(self.escrows))
+        self.grant(*mandates)
         self.handlers.update({
             "agora.proposal": self.on_proposal, "agora.recommend": self.on_recommend, "agora.query": self.on_query,
             "agora.interest.share": self.on_interest_share, "agora.friend": self.on_friend,
         })
 
+    def grant(self, open_checkout: str, open_payment: str) -> None:
+        """Take (or renew) the standing mandates. Both must be signed by one principal for this agent."""
+        who, agent = open_mandate_parties(open_checkout, VCT_OPEN_CHECKOUT)
+        payer, payer_agent = open_mandate_parties(open_payment, VCT_OPEN_PAYMENT)
+        if agent != self.did or payer_agent != self.did or who != payer:
+            raise MandateError("the two mandates must be signed by one principal, for this agent")
+        self.open_checkout, self.open_payment, self.principal_did = open_checkout, open_payment, who
+
     def card_skills(self):
-        return super().card_skills() + [
-            skill("agora.proposal", "Receive proposals", "Producers propose offers; this agent decides for its "
-                  "principal and answers with signed feedback", ["inbox", "admission"]),
-            skill("agora.query", "Answer friends", "Friends' agents ask what this agent knows for a need",
-                  ["social", "discovery"]),
-        ]
+        return super().card_skills() + BUY_CARD_SKILLS
 
     # ------------------------------------------------------------ compat for X skills
     @property
@@ -183,6 +220,8 @@ class ConsumerAgent(AgoraAgent):
     async def on_proposal(self, ctx, data, handle):
         offer = verify_offer(data["offer"])
         producer, oid = offer["producer"], offer["offerId"]
+        if producer == self.did:
+            raise ProtocolError("an agent does not take proposals for its own offers")
         sig = self._addressed(data["proposal"], "agora.proposal", signer=producer)
         if sig.get("offerId") != oid:
             raise ProtocolError("proposal signed for a different offer")
@@ -204,6 +243,7 @@ class ConsumerAgent(AgoraAgent):
         source = "intent" if for_intent else "subscribed" if producer in self.subscriptions else "cold"
         c = Candidate(oid, data["offer"], offer, source, in_network=producer in self.subscriptions,
                       meta={"from": producer, "pitch": str(sig.get("pitch", ""))[:240], "intentId": sig.get("intentId")})
+        self.first_seen.setdefault(oid, source)
         self.queue.append(c)
         self.inbox.append(c)
         return reply({"type": "agora.proposal.ack", "queued": True})
@@ -223,6 +263,7 @@ class ConsumerAgent(AgoraAgent):
         await self.ingest([data["endorsement"]])
         c = Candidate(oid, ch["offerToken"], ch["offer"], "friend", in_network=True, endorsers=ch["endorsers"],
                       endorsement_token=data["endorsement"], meta={"from": sender, "pitch": str(sig.get("note", ""))[:240]})
+        self.first_seen.setdefault(oid, "friend")
         self.queue.append(c)
         self.inbox.append(c)
         return reply({"type": "agora.ack", "accepted": True})
@@ -232,9 +273,13 @@ class ConsumerAgent(AgoraAgent):
 
         The answer reveals what our principal liked, so the asker must prove (by signature) that it is a friend."""
         q = self._addressed(data["query"], "agora.query")
+        return reply({"type": "agora.query.reply", "items": self.answer_friend_query(q)})
+
+    def answer_friend_query(self, q: dict) -> list[dict]:
+        """The answer to an already verified query (a ProsumerAgent verifies once for both of its drives)."""
         asker, need = q["by"], q.get("need") or {}
-        if asker not in self.friends:
-            return reply({"type": "agora.query.reply", "items": []})
+        if asker not in self.friends or q.get("want") == "evidence":
+            return []
         liked = [e["offerId"] for e in self.memory.events if e["kind"] == "reaction" and e.get("signal", 0) >= 0.8]
         items = []
         for oid in reversed(liked):
@@ -245,7 +290,7 @@ class ConsumerAgent(AgoraAgent):
             if len(items) >= 3:
                 break
         self.metrics.inc("queries_answered")
-        return reply({"type": "agora.query.reply", "items": items})
+        return items
 
     async def on_interest_share(self, ctx, data, handle):
         card = verify_interest_card(data["card"])
@@ -327,6 +372,12 @@ class ConsumerAgent(AgoraAgent):
         if not targets:
             return 0
         parent = it.endorsement_token if it.endorsement_token and self.did not in it.endorsers else None
+        if parent is not None and len(it.endorsers) >= MAX_ENDORSEMENT_DEPTH:
+            # the chain is as long as a chain may be: the recommendation stops here. (Signing one more link
+            # is refused, and that refusal used to end the whole tick; it took a hundred agents to get a
+            # recommendation passed on six times.)
+            self.metrics.inc("forwards_at_depth_limit")
+            return 0
         token = make_endorsement(self.key, offer_token=it.token, parent=parent)
         eid = verify_endorsement(token)["endorsementId"]
         await self.ingest([token])
@@ -340,7 +391,8 @@ class ConsumerAgent(AgoraAgent):
 
     async def publish_intent(self, need) -> str:
         token = make_intent(self.key, consumer_url=self.rpc_url, text=need.text, kind=need.kind,
-                            category=need.category, max_price=need.max_price, region=self.profile.region)
+                            category=need.category, max_price=need.max_price, quantity=need.quantity,
+                            region=self.profile.region)
         need.intent_token = token
         self.my_intents.add(verify_intent(token)["intentId"])
         await self.ingest([token])
@@ -364,6 +416,11 @@ class ConsumerAgent(AgoraAgent):
         self.queue = []
         obs = {"now": now, "items": items, "exclude": set()}
         decisions = await self.brain.decide(self, obs)
+        for c in obs["items"]:  # what the agent went and found itself this tick
+            self.first_seen.setdefault(c.offer_id, c.source)
+        if len(self.first_seen) > 6000:  # a long-running agent forgets the oldest
+            for oid in list(self.first_seen)[:2000]:
+                del self.first_seen[oid]
         return await self.act(decisions, obs)
 
     async def act(self, decisions: list[Decision], obs: dict) -> dict:
@@ -375,6 +432,12 @@ class ConsumerAgent(AgoraAgent):
                         "used_x_rank": bool(obs.get("used_x_rank"))}
         feedback: dict[str, list[str]] = defaultdict(list)
         shown: list[tuple[Candidate, Decision]] = []
+        for it, outcome in await self.follow_up_orders():   # orders paid earlier that had not come to a close
+            need = next((n for n in self.profile.needs if n.need_id == outcome.get("need")), None)
+            if need is not None:
+                await self._book_purchase(it, outcome, need, report, feedback)
+            else:
+                report["purchases"].append(outcome)
         for d in decisions:
             if d.action not in ACTIONS:
                 continue
@@ -405,7 +468,7 @@ class ConsumerAgent(AgoraAgent):
                     feedback[it.offer["producerUrl"]].append(
                         make_feedback(self.key, to=it.producer, offer_id=it.offer_id, decision="accept", reasons=["relevant"]))
             elif d.action == "buy":
-                await self._buy_for_need(it, d, report, feedback)
+                await self._buy_for_need(it, d, report, feedback, by_id)
             elif d.action == "intent":
                 need = next((n for n in self.profile.needs if n.need_id == d.target), None)
                 if need is not None and need.intent_token is None:
@@ -423,19 +486,53 @@ class ConsumerAgent(AgoraAgent):
                                for url, toks in feedback.items()))
         return report
 
-    async def _buy_for_need(self, it: Candidate, d: Decision, report: dict, feedback: dict) -> None:
+    async def _buy_for_need(self, it: Candidate, d: Decision, report: dict, feedback: dict,
+                            by_id: dict[str, Candidate]) -> None:
         need = next((n for n in self.profile.needs if n.need_id == d.args.get("need")), None)
         if need is None or not need.is_open():
             return
-        outcome = await self.buy(it, reservation=float(d.args.get("reservation") or need.max_price))
-        outcome.update(need=need.need_id, via=it.source, why="need")
+        reservation = float(d.args.get("reservation") or need.max_price)
+        options = [(it, float(d.args.get("worth", 1.0)))]
+        if self.profile.compare_quotes:  # other sellers that could meet the same need
+            for oid, worth in d.args.get("alternatives", []):
+                alt = by_id.get(oid)
+                if alt is not None and oid not in self.memory.bought and oid not in self.memory.unsafe:
+                    options.append((alt, float(worth)))
+        if len(options) > 1:
+            it, outcome = await self.buy_best(options, reservation, need.quantity)
+            self.memory.decided.add(it.offer_id)
+        else:
+            outcome = await self.buy(it, reservation, need.quantity)
+        ctx = dict(need=need.need_id, via=it.source, why="need", purpose=need.purpose,
+                   tested=it.kind == PHYSICAL and bool(evidence_view(self).get((it.producer, it.offer["category"]))))
+        outcome.update(ctx)
+        if outcome.get("escrowId") in self.open_orders:   # paid, not closed yet: remember what it was for
+            self.open_orders[outcome["escrowId"]]["ctx"] = ctx
+            need.status = "pending"   # the need waits for this order: it is not ordered a second time meanwhile
+        self.memory.producers[it.producer]["accepted"] += 1
+        await self._book_purchase(it, outcome, need, report, feedback)
+
+    def _reopen_need(self, need_id: str | None) -> None:
+        """A need that was waiting for a paid order is open again once no such order is left."""
+        need = next((n for n in self.profile.needs if n.need_id == need_id), None)
+        if need is not None and need.status == "pending" and not any(
+                (o.get("ctx") or {}).get("need") == need_id and not o.get("gaveUp")
+                for o in self.open_orders.values()):
+            need.status = "open"
+
+    async def _book_purchase(self, it: Candidate, outcome: dict, need, report: dict, feedback: dict) -> None:
+        """What a purchase for a need changes on our side, whenever it comes to a close."""
         if outcome["status"] in ("completed", "refunded"):
             self.memory.bought.add(it.offer_id)
         report["purchases"].append(outcome)
-        self.memory.producers[it.producer]["accepted"] += 1
+        if outcome.get("escrowId") not in self.open_orders or outcome["status"] == "dispute_rejected":
+            # the order is closed, one way or the other. Or the escrow turned our dispute down: what is left
+            # of that order is the seller claiming its money, and the need is as unmet as before
+            self._reopen_need(need.need_id)
         if outcome["status"] == "completed":
-            need.status, need.satisfied_by = "satisfied", it.offer_id
-            report["needs_satisfied"].append(need.need_id)
+            if need.status != "satisfied":   # also when its deadline passed while the paid order was open
+                need.status, need.satisfied_by = "satisfied", it.offer_id
+                report["needs_satisfied"].append(need.need_id)
             self.memory.producers[it.producer]["bought_ok"] += 1
             self.profile.learn(it.offer["category"], 1.0)
             reasons = ["need-match"]
@@ -443,11 +540,21 @@ class ConsumerAgent(AgoraAgent):
             self.memory.producers[it.producer]["refunded"] += 1
             reasons = None
         else:
+            if outcome["status"] == "undelivered":
+                # the seller was told the money is in escrow and neither delivered nor cancelled. The money
+                # comes back after the escrow's waiting time; meanwhile this offer is not ordered again, or
+                # a silent seller could tie up the whole budget one order at a time
+                self.memory.unsafe.add(it.offer_id)
+                self.memory.producers[it.producer]["negative"] += 1
             reasons = None
         if reasons and it.source in FEEDBACK_SOURCES:
             feedback[it.offer["producerUrl"]].append(
                 make_feedback(self.key, to=it.producer, offer_id=it.offer_id, decision="purchased", reasons=reasons))
         self.memory.record("purchase", offerId=it.offer_id, status=outcome["status"], need=need.text)
+        if self.on_purchase is not None and outcome["status"] in ("completed", "refunded"):
+            res = self.on_purchase(it, outcome, need)
+            if asyncio.iscoroutine(res):
+                await res
 
     # ------------------------------------------------------------ the principal sees what was let through
     async def present(self, shown: list[tuple[Candidate, Decision]], report: dict) -> None:
@@ -554,7 +661,7 @@ class ConsumerAgent(AgoraAgent):
             return {"error": f"unknown skill {name}"}
         by_id = {c.offer_id: c for c in obs["items"]}
         kwargs = dict(args)
-        if "items" in kwargs or name in ("match_needs", "trust", "labels_check", "x_rank", "x_safety"):
+        if "items" in kwargs or name in ("match_needs", "trust", "labels_check", "evidence", "x_rank", "x_safety"):
             ids = kwargs.get("items") or list(by_id)
             kwargs["items"] = [by_id[i] for i in ids if i in by_id]
         if "need" in kwargs:
@@ -601,12 +708,25 @@ class ConsumerAgent(AgoraAgent):
             if d.action in ("accept", "buy"):
                 it = by_id[d.target]
                 why = ConsumerRuleBrain._hard_reject(self, it, safety.get(it.offer_id, ("ALLOW", None))[0], trust)
+                if (why is None and it.offer.get("trade") and not self.profile.trade
+                        and not any(n.kind == it.kind and n.category == it.offer["category"] for n in needs.values())):
+                    why = "off-topic"   # a production input nobody here asked for
                 if why:
                     veto(d, why)
                     continue
             if d.action in ("block", "subscribe") and d.target not in self.producer_urls:
                 veto(d, "unknown-producer")
                 continue
+            if d.action in ("block", "subscribe"):
+                # a relationship is made or ended on this agent's own experience with the producer, never on
+                # what a text says: otherwise one seller's pitch could have a competitor blocked
+                c = self.memory.producers.get(d.target)
+                grounds = c is not None and (
+                    (c["negative"] + c["refunded"] > 0 or (c["proposed"] >= 2 and c["accepted"] == 0))
+                    if d.action == "block" else c["positive"] + c["bought_ok"] > 0)
+                if not grounds:
+                    veto(d, "no-grounds")
+                    continue
             if d.action == "accept":
                 accepted += 1
                 if accepted > self.profile.attention_per_tick:
@@ -614,86 +734,261 @@ class ConsumerAgent(AgoraAgent):
             if d.action == "buy":  # the model may only buy for an open need, of the right kind, near its price
                 n, it = needs.get(d.args.get("need")), by_id[d.target]
                 if (n is None or it.offer["kind"] != n.kind or it.offer["category"] != n.category
-                        or it.offer["price"]["amount"] > 1.15 * n.max_price):
+                        or it.offer["price"]["amount"] > 1.15 * n.max_price
+                        or (n.only_producer and it.producer != n.only_producer)
+                        or it.offer.get("minQuantity", 1) > n.quantity):
                     continue
                 d.args["reservation"] = n.max_price
+                d.args.pop("alternatives", None)  # which other sellers to ask is decided in code, not by the model
+                d.args.pop("worth", None)
             if d.action == "intent" and d.target not in needs:
                 continue
             out.append(d)
         return out
 
     # ------------------------------------------------------------ buying (negotiation + AP2 + escrow)
-    async def buy(self, c: Candidate, reservation: float) -> dict:
+    async def buy(self, c: Candidate, reservation: float, quantity: int = 1) -> dict:
+        """Negotiate with one seller and, if a price is agreed, pay through escrow. ``reservation`` is per unit."""
         try:
-            return await self._buy(c, reservation)
+            neg = await self._negotiate(c, reservation, quantity)
+            return await self._settle(neg) if neg["status"] == "agreed" else neg["outcome"]
         except Exception as exc:  # noqa: BLE001  a failed deal must not crash the agent
-            self.metrics.inc("deal_errors")
-            return {"status": "failed", "error": str(exc)[:200], "kind": c.kind, "offerId": c.offer_id,
-                    "producer": c.producer, "offer": c.offer}
+            return self._failed(c, exc)
 
-    async def _buy(self, c: Candidate, reservation: float) -> dict:
+    def _failed(self, c: Candidate, exc: Exception) -> dict:
+        self.metrics.inc("deal_errors")
+        return {"status": "failed", "error": str(exc)[:200], "kind": c.kind, "offerId": c.offer_id,
+                "producer": c.producer, "offer": c.offer}
+
+    async def buy_best(self, options: list[tuple[Candidate, float]], reservation: float,
+                       quantity: int = 1) -> tuple[Candidate, dict]:
+        """Ask several sellers for their price at once, then commit to the one that leaves the principal best off.
+
+        ``options`` is [(candidate, worth)], worth being what a unit from that seller is worth as a share of
+        the reservation price (fit to the need, trust in the seller, tested quality). The winner maximizes
+        worth * reservation - agreed price; the others are told the buyer walks. A seller holds no stock for
+        a quote, so walking costs it the messages and nothing else. Returns (candidate dealt with, outcome)."""
+        async def ask(c: Candidate) -> dict:
+            try:
+                return await self._negotiate(c, reservation, quantity)
+            except Exception as exc:  # noqa: BLE001
+                return {"status": "failed", "outcome": self._failed(c, exc)}
+
+        negs = await asyncio.gather(*(ask(c) for c, _ in options))
+        agreed = [(w * min(reservation, self.max_item_price) - n["unitPrice"], -i)
+                  for i, ((_, w), n) in enumerate(zip(options, negs)) if n["status"] == "agreed"]
+        self.metrics.inc("quotes_compared", len(agreed))
+        if not agreed:
+            return options[0][0], {**negs[0]["outcome"], "quotes": 0}
+        win = -max(agreed)[1]
+        for i, n in enumerate(negs):
+            if i != win and n["status"] == "agreed":
+                await self._walk(n)
+        try:
+            outcome = await self._settle(negs[win])
+        except Exception as exc:  # noqa: BLE001
+            outcome = self._failed(options[win][0], exc)
+        if win != 0:
+            self.metrics.inc("quotes_switched")  # comparing changed which seller got the order
+        return options[win][0], {**outcome, "quotes": len(agreed)}
+
+    async def _step(self, neg: dict, kind: str, signed: dict | None = None, **extra) -> dict:
+        """One step of a negotiation we opened. The seller takes steps on that task only from us: each one
+        carries our signature over its type, the task and the fields that matter (``signed``)."""
+        signed = signed or {}
+        return await self.send(neg["url"], {"type": kind, **signed, **extra,
+                                            "signed": self.sign_step(neg["seller"], kind, neg["tid"], **signed)},
+                               task_id=neg["tid"])
+
+    async def _walk(self, neg: dict) -> None:
+        try:
+            await self._step(neg, "agora.walk")
+        except Exception:  # noqa: BLE001
+            self.metrics.inc("push_fail")
+
+    async def _negotiate(self, c: Candidate, reservation: float, quantity: int = 1) -> dict:
+        """Bargain up to a seller-signed quote the buyer can accept. Nothing is committed yet.
+
+        Returns {"status": "agreed", ...} or {"status": <why not>, "outcome": {...}}."""
         offer, url = c.offer, c.offer["producerUrl"]
         list_price = offer["price"]["amount"]
         reservation = min(reservation, self.max_item_price)
         base = {"kind": c.kind, "offerId": c.offer_id, "producer": c.producer, "source": c.source,
-                "category": offer["category"], "offer": offer}
+                "category": offer["category"], "offer": offer, "quantity": quantity,
+                "firstSeen": self.first_seen.get(c.offer_id, c.source)}
+
+        def stop(status: str, **extra) -> dict:
+            return {"status": status, "outcome": {**base, "status": status, **extra}}
+
+        if c.producer == self.did:
+            return stop("skipped")
         if list_price <= 0:
-            return {**base, "status": "free"}  # free information is read, not bought
+            return stop("free")  # free information is read, not bought
         if list_price > 2.5 * reservation:
-            return {**base, "status": "skipped"}
-        rfq = {"type": "agora.rfq", "offer": c.token, "quantity": 1, "region": self.region, "buyer": self.did,
-               "escrows": list(self.escrows)}
+            return stop("skipped")
+        # the request is signed: the seller knows who is asking, and nobody can ask in our name
+        rfq = {"type": "agora.rfq", "offer": c.token,
+               "signed": self.sign_step(c.producer, "agora.rfq", offerId=c.offer_id, quantity=quantity,
+                                        region=self.region, escrows=list(self.escrows))}
         if c.endorsement_token:
             rfq["endorsement"] = c.endorsement_token
         res = await self.send(url, rfq)
         task = res.get("task")
         if not task or task["status"]["state"] != TaskState.INPUT_REQUIRED:
-            return {**base, "status": "rejected"}
-        tid = task["id"]
+            return stop("rejected")
+        neg = {"tid": task["id"], "url": url, "seller": c.producer}
+        expected_chain = c.endorsers[-offer["referral"]["maxDepth"]:] if c.endorsement_token else []
+
+        def signed_terms(quote: dict | None) -> tuple[dict, float]:
+            """The checkout the seller signed, and what one unit costs under it (everything on the bill
+            included). The figures in the message around the checkout are not signed: the agent bargains on,
+            and commits to, the signed document only. For information the checkout must also name the very
+            content the offer committed to: otherwise a seller could sign for one text and deliver another."""
+            co = verify_checkout((quote or {}).get("checkout") or "", merchant=offer["producer"])
+            items = co["lineItems"]
+            if (len(items) != 1 or items[0]["offerId"] != c.offer_id or items[0]["quantity"] != quantity
+                    or items[0]["kind"] != c.kind or co["buyer"] != self.did or co["escrow"] not in self.escrows
+                    or co["referral"]["chain"] != expected_chain or co["total"]["currency"] != offer["price"]["currency"]
+                    or (c.kind == PHYSICAL and (co.get("shipping") or {}).get("region") != self.region)
+                    or (c.kind == INFORMATION and co.get("contentHash") != offer.get("contentHash"))):
+                raise ProtocolError("checkout terms changed")
+            return co, round(co["total"]["amount"] / quantity, 4)
+
+        async def walk(reason: str, **extra) -> dict:
+            await self._walk(neg)
+            return stop("walked", reason=reason, **extra)
+
         quote = self.status_data(res, "agora.quote")
         policy = BuyerPolicy(reservation=reservation)
-        for r in range(8):
-            final = quote["final"] or quote["accepted"]
-            action, price = policy.respond(r, quote["unitPrice"], list_price, final=final)
+        co = unit = None
+        for r in range(policy.max_rounds + 2):
+            try:
+                co, unit = signed_terms(quote)
+            except Exception:  # noqa: BLE001  unsigned, expired or altered terms: nothing to bargain on
+                self.metrics.inc("bad_quotes")
+                return await walk("checkout terms changed")
+            action, price = policy.respond(r, unit, list_price, final=bool(quote.get("final") or quote.get("accepted")))
             if action == "accept":
                 break
             if action == "walk":
-                await self.send(url, {"type": "agora.walk"}, task_id=tid)
-                return {**base, "status": "walked", "lastQuote": quote["unitPrice"]}
-            res = await self.send(url, {"type": "agora.counter", "price": price}, task_id=tid)
+                return await walk("price", lastQuote=unit)
+            res = await self._step(neg, "agora.counter", {"price": price})
             if res["task"]["status"]["state"] != TaskState.INPUT_REQUIRED:
-                return {**base, "status": "rejected"}
+                return stop("rejected")
             quote = self.status_data(res, "agora.quote")
-        checkout_token = quote["checkout"]
-        co = verify_checkout(checkout_token, merchant=offer["producer"])
-        expected_chain = c.endorsers[-offer["referral"]["maxDepth"]:] if c.endorsement_token else []
-        if co["referral"]["chain"] != expected_chain or co["escrow"] not in self.escrows or co["buyer"] != self.did:
-            await self.send(url, {"type": "agora.walk"}, task_id=tid)
-            return {**base, "status": "walked", "why": "checkout terms changed"}
+        else:
+            return await walk("no agreement", lastQuote=unit)
+        if co["total"]["amount"] > self.max_order_amount + 1e-9:
+            return await walk("over the order limit the principal set")
+        return {"status": "agreed", "c": c, **neg, "unitPrice": round(unit, 2),
+                "checkout": quote["checkout"], "co": co, "base": base, "listPrice": list_price}
 
-        res = await self.send(url, {"type": "agora.accept", "checkoutMandate": checkout_mandate(self.key, checkout_token),
-                                    "openCheckoutMandate": self.open_checkout}, task_id=tid)
+    async def _settle(self, neg: dict) -> dict:
+        """Commit to an agreed quote: mandate, escrow, payment; then delivery, inspection, release or dispute."""
+        c, base = neg["c"], neg["base"]
+        checkout_token, co = neg["checkout"], neg["co"]
+        closed = checkout_mandate(self.key, checkout_token)
+        try:
+            res = await self._step(neg, "agora.accept", checkoutMandate=closed, openCheckoutMandate=self.open_checkout)
+        except A2AError:   # the seller no longer has this negotiation: nothing is paid for a quote nobody stands behind
+            return {**base, "status": "rejected"}
         if self.status_data(res, "agora.awaiting_funding") is None:
             return {**base, "status": "rejected"}
         escrow = self.escrows[co["escrow"]]
-        opened = self.status_data(await self.send(escrow.rpc_url, {"type": "agora.escrow.open",
-                                                                    "checkout": checkout_token}), "agora.escrow.opened")
-        eid, amount = opened["escrowId"], opened["amount"]
+        # the escrow checks the principal's mandate too: a seller in league with a compromised agent
+        # cannot wave through an order the principal never authorized
+        opened = self.status_data(await self.send(escrow.rpc_url, {
+            "type": "agora.escrow.open", "checkout": checkout_token, "checkoutMandate": closed,
+            "openCheckoutMandate": self.open_checkout}), "agora.escrow.opened")
+        if opened is None:
+            await self._walk(neg)
+            return {**base, "status": "escrow_refused"}
+        # what is paid is the total the seller signed, whatever figure the escrow repeats back
+        eid, amount, currency = opened["escrowId"], co["total"]["amount"], co["total"]["currency"]
+        if abs(float(opened.get("amount", -1)) - amount) > 0.005 or opened.get("currency") != currency:
+            await self._walk(neg)
+            return {**base, "status": "escrow_refused"}
         pm = payment_mandate(self.key, transaction_id=eid, payee=escrow.did, amount=amount,
-                             currency=opened["currency"], holder=self.principal_did)
+                             currency=currency, holder=self.principal_did)
         paid = self.status_data(await self.send(self.bank.rpc_url, {
             "type": "agora.pay", "openPaymentMandate": self.open_payment, "paymentMandate": pm, "reference": eid}),
             "agora.payment.receipt")
         if paid is None:
-            await self.send(url, {"type": "agora.walk"}, task_id=tid)
+            await self._walk(neg)
             return {**base, "status": "payment_refused", "amount": amount}
-        await self.send(escrow.rpc_url, {"type": "agora.escrow.fund", "escrowId": eid, "receipt": paid["receipt"]})
-        res = await self.send(url, {"type": "agora.funded", "escrowId": eid}, task_id=tid)
-        task = res["task"]
-        if task["status"]["state"] != TaskState.COMPLETED or not task["artifacts"]:
-            return {**base, "status": "undelivered", "amount": amount, "escrowId": eid}
-        fulfil = find_data(task["artifacts"][-1], "agora.fulfilment")
+        # from the moment the bank has paid, the order is on record here until it is settled one way or
+        # another: whatever fails next, follow_up_orders finishes it or gets the money back
+        self.open_orders[eid] = order = {
+            "offer": c.token, "source": c.source, "kind": c.kind, "producer": c.producer, "checkout": checkout_token,
+            "escrow": escrow.did, "receipt": paid["receipt"], "amount": amount, "at": clock.now(),
+            "reclaimableAt": None, "unitPrice": neg["unitPrice"], "listPrice": neg["listPrice"],
+            "quantity": base["quantity"], "firstSeen": base["firstSeen"], "busy": True}
+        delivered = False
+        try:
+            funded = self.status_data(await self.send(escrow.rpc_url, {
+                "type": "agora.escrow.fund", "escrowId": eid, "receipt": paid["receipt"]}), "agora.escrow.funded")
+            if funded is None:  # the escrow sends back a payment it cannot hold for this order
+                del self.open_orders[eid]
+                await self._walk(neg)
+                self.metrics.inc("deals_fund_refused")
+                return {**base, "status": "fund_refused", "amount": amount, "escrowId": eid}
+            order["reclaimableAt"] = funded.get("reclaimableAt")
+            fulfil = await self._tell_funded(neg["url"], neg["seller"], neg["tid"], eid, checkout_token)
+            if fulfil is not None:
+                delivered = True
+                return await self._conclude(eid, fulfil, c)
+            # a seller that will not deliver cancels the escrow, which refunds the payer; if it did
+            # neither, the order stays open and is followed up
+            st = self.status_data(await self.send(escrow.rpc_url, {"type": "agora.escrow.status", "escrowId": eid}),
+                                  "agora.escrow.status") or {}
+            if st.get("status") == "cancelled":
+                del self.open_orders[eid]
+                self.metrics.inc("deals_cancelled")
+                return {**base, "status": "cancelled", "amount": amount, "escrowId": eid}
+        except Exception as exc:  # noqa: BLE001
+            # the money is paid: whatever went wrong after that (an agent that could not be reached, an
+            # answer that made no sense), the order is not lost, it is followed up
+            order["error"] = str(exc)[:200]
+        finally:
+            order.pop("busy", None)
+        # "unsettled": the seller delivered and the order could not be closed with the escrow just now.
+        # "undelivered": the seller was told and did not deliver. Only the second counts against the seller.
+        status = "unsettled" if delivered else "undelivered"
+        self.metrics.inc(f"deals_{status}")
+        return {**base, "status": status, "amount": amount, "escrowId": eid}
 
+    async def _tell_funded(self, url: str, seller: str, tid: str | None, eid: str, checkout_token: str) -> dict | None:
+        """Tell the seller the money is in escrow, with the documents that make the order: its own signed
+        checkout and our principal's authorization. First on the negotiation's task; if the seller no longer
+        has that task (it expired, or was pushed out), or when following up later, as a request of its own.
+        Returns the fulfilment, or None if the seller did not deliver."""
+        docs = dict(checkout=checkout_token, checkoutMandate=checkout_mandate(self.key, checkout_token),
+                    openCheckoutMandate=self.open_checkout)
+        for task_id in ([tid, None] if tid else [None]):
+            signed = self.sign_step(seller, "agora.funded", task_id, escrowId=eid)
+            try:
+                res = await self.send(url, {"type": "agora.funded", "escrowId": eid, **docs, "signed": signed},
+                                      task_id=task_id)
+            except A2AError:
+                continue   # the task is gone or closed on the seller's side
+            task = res.get("task")
+            if task and task["status"]["state"] == TaskState.COMPLETED and task["artifacts"]:
+                return find_data(task["artifacts"][-1], "agora.fulfilment")
+            return None
+        return None
+
+    async def _conclude(self, eid: str, fulfil: dict, c: Candidate | None = None) -> dict:
+        """The goods or the content are here: inspect, release the money or dispute, review."""
+        order = self.open_orders[eid]
+        if c is None:   # followed up later: rebuild the candidate from what was kept
+            offer = jws_decode_unverified(order["offer"])[1]   # verified when it was first seen
+            c = Candidate(offer["offerId"], order["offer"], offer, order["source"])
+        offer, checkout_token = c.offer, order["checkout"]
+        co = verify_checkout_signature(checkout_token)
+        escrow, amount = self.escrows[order["escrow"]], order["amount"]
+        base = {"kind": c.kind, "offerId": c.offer_id, "producer": c.producer, "source": c.source,
+                "category": offer["category"], "offer": offer, "quantity": order["quantity"],
+                "firstSeen": order["firstSeen"]}
         if c.kind == PHYSICAL:
             d = verify_delivery(fulfil["delivery"])
             ok = d["checkoutHash"] == checkout_hash(checkout_token) and d["status"] == "delivered"
@@ -701,13 +996,14 @@ class ConsumerAgent(AgoraAgent):
             ok = ok and good
             evidence = None
             if not ok:  # send it back through the carrier: the signed return receipt is the evidence
-                order = sign_instruction(self.key, {"type": "agora.return-order", "checkout": checkout_token})
-                ret = self.status_data(await self.send(self.logistics.rpc_url, {"type": "agora.return", "order": order}),
+                ret_order = sign_instruction(self.key, {"type": "agora.return-order", "checkout": checkout_token})
+                ret = self.status_data(await self.send(self.logistics.rpc_url, {"type": "agora.return", "order": ret_order}),
                                        "agora.delivery")
-                evidence = ret["delivery"]
+                evidence = ret["delivery"] if ret else None
         else:
             content = verify_content(fulfil["content"])
-            ok = content["contentHash"] == co["contentHash"] and content["offerId"] == c.offer_id
+            # what was promised is the hash in the offer; the checkout was checked to name the same one
+            ok = content["contentHash"] == offer.get("contentHash") and content["offerId"] == c.offer_id
             good, rating = self.principal.inspect(offer) if ok else (False, 1)
             evidence = None if ok else fulfil["content"]  # producer-signed proof of bait-and-switch
 
@@ -715,7 +1011,7 @@ class ConsumerAgent(AgoraAgent):
             instr = sign_instruction(self.key, {"type": "agora.release", "escrowId": eid})
             st = self.status_data(await self.send(escrow.rpc_url, {"type": "agora.escrow.release",
                                                                     "instruction": instr}), "agora.settlement")
-            status = "completed"
+            status = "completed" if st else "unsettled"   # not released just now: followed up, tried again
         else:
             instr = sign_instruction(self.key, {"type": "agora.dispute", "escrowId": eid})
             res = await self.send(escrow.rpc_url, {"type": "agora.escrow.dispute", "instruction": instr,
@@ -729,9 +1025,121 @@ class ConsumerAgent(AgoraAgent):
         if settlement:
             review = make_review(self.key, settlement_token=settlement, rating=rating)
             await self.ingest([settlement, review])
+            self.open_orders.pop(eid, None)
+        elif status == "dispute_rejected":
+            order["gaveUp"] = True   # the escrow would not settle it our way: not tried again every tick
+        if c.kind == PHYSICAL and status in ("completed", "refunded"):
+            self._calibrate_reviewers(c, rating)
         self.metrics.inc(f"deals_{status}")
-        return {**base, "status": status, "amount": amount, "listPrice": list_price, "rating": rating,
-                "referrers": len(co["referral"]["chain"]), "settlement": settlement}
+        return {**base, "status": status, "amount": amount, "unitPrice": order["unitPrice"],
+                "listPrice": order["listPrice"], "rating": rating, "referrers": len(co["referral"]["chain"]),
+                "settlement": settlement, "escrowId": eid}
+
+    async def follow_up_orders(self) -> list[tuple[Candidate, dict]]:
+        """Orders paid into escrow that did not come to a close in the buying flow itself: the seller's
+        answer was lost, the seller forgot the order, or the seller went away.
+
+        The escrow knows how each stands. If it holds proof of delivery (the carrier's receipt, or the
+        content itself), the purchase is finished here: inspect, release or dispute. If nothing was delivered
+        and the escrow's waiting time is over, the money is taken back. Returns the purchases that closed."""
+        closed, now = [], clock.now()
+        for eid, o in list(self.open_orders.items()):
+            escrow = self.escrows.get(o["escrow"])
+            if o.get("busy") or escrow is None:
+                continue
+            try:
+                if o["reclaimableAt"] is None:   # paid, but the escrow never confirmed the funding: show the receipt again
+                    res = await self.send(escrow.rpc_url, {"type": "agora.escrow.fund", "escrowId": eid,
+                                                           "receipt": o["receipt"]})
+                    funded = self.status_data(res, "agora.escrow.funded")
+                    if funded:
+                        o["reclaimableAt"] = funded.get("reclaimableAt")
+                ask = sign_instruction(self.key, {"type": "agora.collect", "target": escrow.did, "escrowId": eid})
+                got = self.status_data(await self.send(escrow.rpc_url, {"type": "agora.escrow.collect", "instruction": ask}),
+                                       "agora.escrow.proof")
+                if got is None:
+                    continue
+                offer = jws_decode_unverified(o["offer"])[1]
+                cand = Candidate(offer["offerId"], o["offer"], offer, o["source"])
+                ctx = o.get("ctx") or {}
+                if got["status"] != "funded":   # settled, cancelled or bounced meanwhile: nothing is held for us
+                    del self.open_orders[eid]
+                    late = None if o.get("gaveUp") else await self._closed_without_us(eid, o, cand, got)
+                    if late is not None:
+                        closed.append((cand, {**late, **ctx, "followedUp": True}))
+                    else:
+                        self._reopen_need(ctx.get("need"))
+                    continue
+                if o.get("gaveUp"):
+                    continue
+                o["reclaimableAt"] = got.get("reclaimableAt", o["reclaimableAt"])
+                fulfil = None
+                if got.get("proof"):
+                    key = "delivery" if o["kind"] == PHYSICAL else "content"
+                    fulfil = {"type": "agora.fulfilment", "kind": o["kind"], key: got["proof"]}
+                elif o["reclaimableAt"] is None or now < o["reclaimableAt"]:
+                    # nothing delivered yet and too early to take the money back: the seller may never have
+                    # heard of the payment (it could not be reached, or it lost the negotiation). Tell it again.
+                    fulfil = await self._tell_funded(offer["producerUrl"], o["producer"], None, eid, o["checkout"])
+                if fulfil is not None:
+                    outcome = await self._conclude(eid, fulfil)
+                    closed.append((cand, {**outcome, **ctx, "followedUp": True}))
+                elif eid in self.open_orders and o["reclaimableAt"] is not None and now >= o["reclaimableAt"]:
+                    instr = sign_instruction(self.key, {"type": "agora.reclaim", "escrowId": eid})
+                    st = self.status_data(await self.send(escrow.rpc_url, {"type": "agora.escrow.reclaim",
+                                                                           "instruction": instr}), "agora.settlement")
+                    if st:
+                        await self.ingest([st["settlement"]])
+                        del self.open_orders[eid]
+                        self.memory.producers[o["producer"]]["refunded"] += 1   # paid and never served
+                        self.metrics.inc("deals_reclaimed")
+                        closed.append((cand, {"kind": o["kind"], "offerId": offer["offerId"], "producer": o["producer"],
+                                              "source": o["source"], "category": offer["category"], "offer": offer,
+                                              "quantity": o["quantity"], "firstSeen": o["firstSeen"],
+                                              "status": "reclaimed", "amount": o["amount"], "escrowId": eid,
+                                              "settlement": st["settlement"], **ctx, "followedUp": True}))
+            except Exception:  # noqa: BLE001  the escrow could not be reached: next tick
+                self.metrics.inc("follow_up_errors")
+        return closed
+
+    async def _closed_without_us(self, eid: str, o: dict, c: Candidate, got: dict) -> dict | None:
+        """The escrow paid the seller for an order we still had open: our own release went through and its
+        answer never reached us, or the seller claimed the money after the waiting time that follows a
+        delivery. Either way the goods are here and the order is closed. It is booked as a purchase, so the
+        need it was for is not ordered a second time, and the review it earns is still written.
+
+        Returns the purchase, or None when the order ended any other way (refunded, cancelled, unknown)."""
+        if got["status"] != "released" or not got.get("settlement"):
+            return None
+        try:
+            st = verify_settlement(got["settlement"])
+        except Exception:  # noqa: BLE001
+            return None
+        if st["status"] != "released" or st["escrowId"] != eid or st["checkoutHash"] != checkout_hash(o["checkout"]):
+            return None
+        co = verify_checkout_signature(o["checkout"])
+        good, rating = self.principal.inspect(c.offer)
+        rating = rating if good else 1
+        await self.ingest([got["settlement"], make_review(self.key, settlement_token=got["settlement"], rating=rating)])
+        # goods that turn out bad after the money is gone are not a purchase that met the need
+        status = "completed" if good else "dispute_rejected"
+        if c.kind == PHYSICAL and good:
+            self._calibrate_reviewers(c, rating)
+        self.metrics.inc(f"deals_{status}")
+        self.metrics.inc("deals_closed_without_us")
+        return {"kind": c.kind, "offerId": c.offer_id, "producer": c.producer, "source": c.source,
+                "category": c.offer["category"], "offer": c.offer, "quantity": o["quantity"],
+                "firstSeen": o["firstSeen"], "status": status, "amount": o["amount"], "unitPrice": o["unitPrice"],
+                "listPrice": o["listPrice"], "rating": rating, "referrers": len(co["referral"]["chain"]),
+                "settlement": got["settlement"], "escrowId": eid}
+
+    def _calibrate_reviewers(self, c: Candidate, rating: int) -> None:
+        """After holding the goods: how far was each reviewer's score from what the principal found?"""
+        own = (max(1, min(5, int(rating))) - 1) / 4.0
+        for lab, score in evidence_view(self).get((c.producer, c.offer["category"]), []):
+            m = self.memory.labs[lab]
+            m["n"] += 1
+            m["err"] += abs(score - own)
 
 
 def make_consumer_brain(llm: bool | None = None, **kw):

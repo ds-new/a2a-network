@@ -70,7 +70,11 @@ class AgentExecutor(Protocol):
         """Either return a Message (no task) or drive ``handle`` through task states."""
 
     async def cancel(self, task: dict) -> None:  # pragma: no cover - optional
-        ...
+        """May raise TaskNotCancelableError for tasks that only their owner's own protocol can end."""
+
+    def authorize(self, task: dict, message: dict) -> bool:  # pragma: no cover - optional
+        """May this message continue this task? Asked before the message touches the task. This server does
+        not authenticate callers, so an executor whose tasks belong to someone checks that here."""
 
 
 class TaskHandle:
@@ -89,6 +93,7 @@ class TaskHandle:
         if self.task is None:
             task = make_task(self.context_id, TaskState.SUBMITTED)
             task["history"].append({**self._inbound, "taskId": task["id"]})
+            self._server._forget_old_tasks()
             self._server.tasks[task["id"]] = task
             self.task = task
             self.created.set()
@@ -144,12 +149,20 @@ class A2AServer:
         supported_extensions: set[str] | None = None,
         required_extensions: set[str] | None = None,
         rpc_path: str = "/a2a",
+        list_requires_context: bool = False,
+        max_tasks: int = 20_000,
     ):
+        """``list_requires_context``: ListTasks answers only for a contextId the caller names. Callers are not
+        authenticated here, so on a server that holds tasks of many clients a plain ListTasks would hand
+        every client's tasks, with their histories, to anyone who asks. ``max_tasks``: finished tasks beyond
+        this many are forgotten, oldest first."""
         self._card_provider = card_provider  # callable -> signed card dict
         self.executor = executor
         self.supported_extensions = set(supported_extensions or ())
         self.required_extensions = set(required_extensions or ())
         self.rpc_path = rpc_path
+        self.list_requires_context = list_requires_context
+        self.max_tasks = max_tasks
         self.tasks: dict[str, dict] = {}
         self._subscribers: dict[str, list[asyncio.Queue]] = {}
         self.app = Starlette(
@@ -165,6 +178,28 @@ class A2AServer:
         if history_length is not None:
             out["history"] = out["history"][-history_length:] if history_length > 0 else []
         return out
+
+    async def close_task(self, task_id: str, state: str = TaskState.REJECTED, message: dict | None = None) -> bool:
+        """End a task from the executor's side (it gave up on the conversation). False if there is no such
+        open task. A task left open is kept for ever; a closed one is forgotten when the table is full."""
+        task = self.tasks.get(task_id)
+        if task is None or task["status"]["state"] in TaskState.TERMINAL:
+            return False
+        status: dict = {"state": state, "timestamp": now_iso()}
+        if message is not None:
+            status["message"] = {**message, "role": Role.AGENT, "taskId": task_id, "contextId": task["contextId"]}
+            task["history"].append(status["message"])
+        task["status"] = status
+        await self._publish(task_id, {"statusUpdate": {"taskId": task_id, "contextId": task["contextId"],
+                                                       "status": status}})
+        return True
+
+    def _forget_old_tasks(self) -> None:
+        if len(self.tasks) < self.max_tasks:
+            return
+        done = [tid for tid, t in self.tasks.items() if t["status"]["state"] in TaskState.TERMINAL]
+        for tid in done[: max(1, len(self.tasks) - int(0.9 * self.max_tasks))]:
+            del self.tasks[tid]
 
     async def _publish(self, task_id: str, event: dict) -> None:
         for q in list(self._subscribers.get(task_id, [])):
@@ -263,6 +298,11 @@ class A2AServer:
         if msg.get("taskId"):
             task = self.tasks.get(msg["taskId"])
             if task is None:
+                raise TaskNotFoundError(data={"id": msg["taskId"]})
+            authorize = getattr(self.executor, "authorize", None)
+            if authorize is not None and not authorize(task, msg):
+                # not from the task's owner: for this sender the task does not exist. Nothing about it is
+                # revealed and nothing in it changes.
                 raise TaskNotFoundError(data={"id": msg["taskId"]})
             if task["status"]["state"] in TaskState.TERMINAL:
                 raise UnsupportedOperationError("task is in a terminal state")
@@ -375,6 +415,8 @@ class A2AServer:
 
     def _list_tasks(self, params: dict) -> dict:
         tasks = list(self.tasks.values())
+        if self.list_requires_context and not params.get("contextId"):
+            tasks = []
         if params.get("contextId"):
             tasks = [t for t in tasks if t["contextId"] == params["contextId"]]
         if params.get("status"):
