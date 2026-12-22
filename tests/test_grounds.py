@@ -152,7 +152,7 @@ def test_losing_out_on_attention_is_not_a_fault_and_makes_the_seller_step_back()
     async def scenario(w):
         shops = [shop_of(w, f"shop{i}") for i in range(3)]
         alice = w.person("alice", ["coffee"])
-        alice.profile.attention_per_tick = 1
+        alice.profile.attention_per_tick, alice.brain.hold_ticks = 1, 0
         await w.up()
         card = await alice.share_card()
         for _ in range(9):          # three relevant offers a tick, attention for one of them
@@ -188,7 +188,7 @@ def test_the_seller_reads_no_attention_left_as_come_back_later():
     async def scenario(w):
         shop, rival = shop_of(w), shop_of(w, "rival")
         alice = w.person("alice", ["coffee"])
-        alice.profile.attention_per_tick = 1
+        alice.profile.attention_per_tick, alice.brain.hold_ticks = 1, 0     # nothing waits for a better moment
         await w.up()
         for s in (shop, rival):
             await s.ingest([await alice.share_card()])

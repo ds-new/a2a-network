@@ -778,8 +778,6 @@ class World:
         self._service_urls = service_urls
         await self._gather([a.bootstrap(service_urls, pinned=True) for a in self.agents])
         await self._gather([a.bootstrap([x.base_url for x in rng.sample(self.agents, 3)]) for a in self.agents])
-        for m in [m for m in self.sellers if self.meta[m.did]["name"] == SCAM_SELLER[0]]:
-            await self._stage_customers(m)
         # friendships (mutual) between persons who know each other
         for c in self.consumers if self.platform is None else []:
             for o in rng.sample([x for x in self.consumers if x is not c], cfg.friends):
@@ -796,6 +794,8 @@ class World:
             if role != "reviewer" and (cfg.opening_stock or role != "maker" or not honest):
                 for cat in self.meta[m.did]["cats"]:
                     await m.produce(cat)
+            if self.meta[m.did]["name"] == SCAM_SELLER[0]:
+                await self._stage_customers(m)
         await self._gather([a.gossip_round(fanout=2) for a in self.agents])
 
     # ------------------------------------------------------------------ the counterfeit seller
