@@ -47,14 +47,27 @@ class ConsumerRuleBrain:
 
     # ------------------------------------------------------------------ main
     async def decide(self, agent, obs: dict) -> list[Decision]:
-        prof, skills = agent.profile, agent.skills
         exclude = obs.get("exclude", set())
+        decisions = await self.gather(agent, obs)
         items = self._dedupe([it for it in obs["items"] if it.offer_id not in exclude])
-        needs = [n for n in prof.open_needs(obs["now"]) if n.need_id not in exclude and not agent.awaits_look(n.need_id)]
-        decisions: list[Decision] = []
+        needs = [n for n in self._open(agent, obs) if n.need_id not in exclude]
+        if items:
+            decisions += await self._decide_items(agent, items, needs, obs)
+        return decisions + self._relationships(agent)
 
-        # 1) go and get what open needs require
-        for need in needs if self.pull else []:
+    @staticmethod
+    def _open(agent, obs: dict) -> list:
+        return [n for n in agent.profile.open_needs(obs["now"]) if not agent.awaits_look(n.need_id)]
+
+    async def gather(self, agent, obs: dict) -> list[Decision]:
+        """Go and get what open needs require: search, ask producers, ask friends. What is found is added to
+        obs["items"]. Once per tick, whoever decides about it afterwards. Returns the requests to broadcast."""
+        if obs.get("gathered"):
+            return []
+        obs["gathered"] = True
+        prof, skills, decisions = agent.profile, agent.skills, []
+        items = self._dedupe(obs["items"])
+        for need in self._open(agent, obs) if self.pull else []:
             # information before the purchase: once per need for goods, ask those who test this category
             if (prof.use_evidence and need.kind == PHYSICAL and need.purpose == "use" and not need.asked_reviewers
                     and skills.has("ask_reviewers")):
@@ -86,10 +99,7 @@ class ConsumerRuleBrain:
                 decisions.append(Decision("intent", need.need_id, reason="search, producers and friends had nothing "
                                           "suitable; broadcasting a signed intent so producers can come to us"))
             need.attempts += 1
-
-        if items:
-            decisions += await self._decide_items(agent, items, needs, obs)
-        return decisions + self._relationships(agent)
+        return decisions
 
     async def _decide_items(self, agent, items, needs, obs) -> list[Decision]:
         prof, skills = agent.profile, agent.skills
@@ -173,7 +183,7 @@ class ConsumerRuleBrain:
         explore_pool = [it for it in rest if util[it.offer_id] < self.accept_threshold
                         and agent.memory.categories[it.offer["category"]]["shown"] < self.explore_max_shows
                         and it.offer["price"]["amount"] <= prof.price_ceiling(it.kind, it.offer["category"])]
-        slots = prof.attention_per_tick
+        slots = max(0, prof.attention_per_tick - obs.get("attention_used", 0))
         exploring = prof.explore and agent.rng.random() < self.explore_rate  # epsilon-style: not every tick
         if not exploring:
             explore_pool = []

@@ -33,12 +33,21 @@ class ProducerRuleBrain:
         self.rng = random.Random(seed)
 
     async def decide(self, agent, obs: dict) -> list[Decision]:
+        exclude = obs.get("exclude", set())
         if obs.get("phase") == "target":
-            return await self._target(agent, obs.get("offers", []))
-        return await self._produce(agent)
+            return [d for d in await self._target(agent, obs.get("offers", [])) if d.target not in exclude]
+        await self.gather(agent, obs)
+        return [d for d in await self._produce(agent) if d.target not in exclude]
+
+    async def gather(self, agent, obs: dict) -> list[Decision]:
+        """Look at what the network wants (once per tick)."""
+        if obs.get("phase") != "target" and not obs.get("gathered"):
+            obs["gathered"] = True
+            await agent.skills.call(agent, "demand_scan")
+        return []
 
     async def _produce(self, agent) -> list[Decision]:
-        demand = await agent.skills.call(agent, "demand_scan")
+        demand = agent.last_demand or {}
         out: list[Decision] = []
         if not self.make:
             return out

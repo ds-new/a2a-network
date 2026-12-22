@@ -7,15 +7,21 @@ step the model either calls one of the agent's skills,
 Decisions are validated against what the agent actually observed and is allowed
 to do. Anything the model leaves undecided, or any failure, goes to the rule
 brain, so an LLM outage degrades quality, never safety.
+
+What the model is given has a size (``max_items``: the rest goes to the rules), and what it may use has one too
+(``max_steps`` calls for one decision, ``calls_per_day`` in all). With ``log`` set, every such conversation is
+kept together with what came of it (agora/mind/trajectory.py): that is data to train the next model with.
 """
 
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from ..llm import chat, extract_json, llm_config
+from .. import clock
+from ..llm import LLMClient, extract_json, llm_config, shared_client
 
 
 @dataclass
@@ -43,57 +49,172 @@ DECISION_SCHEMA = (
 )
 
 
+REPLY_SCHEMA = {   # the same, for servers that can hold a model to it (AGORA_LLM_JSON=schema)
+    "type": "object",
+    "properties": {
+        "call": {"type": "object", "properties": {"skill": {"type": "string"}, "args": {"type": "object"}}, "required": ["skill"]},
+        "decisions": {"type": "array", "maxItems": 60, "items": {
+            "type": "object", "properties": {"action": {"type": "string"}, "target": {"type": "string"}, "args": {"type": "object"},
+                                             "reasons": {"type": "array", "items": {"type": "string"}}, "reason": {"type": "string"}},
+            "required": ["action", "target"]}}},
+}
+
+
+class ShortNames:
+    """Offers, agents and needs have ids of 15 to 71 characters, which a model has to read many times and copy out
+    without a mistake. It gets i1, a7 and n2 instead. Both ways are exact; what is not an id stays as it is."""
+
+    LONG = re.compile(r"(did:key:z[1-9A-HJ-NP-Za-km-z]{40,60})|(sha256:[0-9a-f]{64}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})"
+                      r"|(need-[0-9a-f]{6,40})")
+
+    def __init__(self) -> None:
+        self.short: dict[str, str] = {}
+        self.long: dict[str, str] = {}
+        self._n = [0, 0, 0]
+
+    def shorten(self, x: Any) -> Any:
+        if isinstance(x, str):
+            return self._name(x)
+        if isinstance(x, dict):
+            return {self._name(k) if isinstance(k, str) else k: self.shorten(v) for k, v in x.items()}
+        return [self.shorten(v) for v in x] if isinstance(x, (list, tuple, set)) else x
+
+    def restore(self, x: Any) -> Any:
+        if isinstance(x, str):
+            return self.long.get(x, x)
+        if isinstance(x, dict):
+            return {self.restore(k): self.restore(v) for k, v in x.items()}
+        return [self.restore(v) for v in x] if isinstance(x, list) else x
+
+    def _name(self, s: str) -> str:
+        if s in self.short:
+            return self.short[s]
+        m = self.LONG.fullmatch(s)
+        if m is None:
+            return s
+        kind = m.lastindex - 1
+        self._n[kind] += 1
+        self.short[s] = name = f"{'ain'[kind]}{self._n[kind]}"
+        self.long[name] = s
+        return name
+
+
+AGAIN = "That was not one JSON object of the form described. Reply with that JSON object and nothing else."
+MAX_DECISIONS = 100
+
+
 class LLMBrain:
     def __init__(self, fallback: Brain, *, cfg: dict | None = None, max_steps: int = 4, timeout: float = 60.0,
-                 http=None):
+                 http=None, client: LLMClient | None = None, max_items: int = 24, calls_per_day: int | None = None,
+                 log=None):
         self.fallback = fallback
-        self.cfg = cfg or llm_config()
+        self.cfg = cfg or llm_config() or (client.cfg if client is not None else None)
         self.max_steps, self.timeout, self.http = max_steps, timeout, http
-        self.transcripts: list[list[dict]] = []
+        self.max_items, self.calls_per_day, self.log = max_items, calls_per_day, log
+        self._client = client
+        self._calls = (0, 0)     # (day, calls made)
 
     @property
     def enabled(self) -> bool:
         return self.cfg is not None
 
+    @property
+    def client(self) -> LLMClient:
+        if self._client is None:
+            self._client = LLMClient(self.cfg, http=self.http) if self.http is not None else shared_client(self.cfg)
+        return self._client
+
+    def _may_call(self) -> bool:
+        day = int(clock.now() // 86400)
+        n = self._calls[1] if self._calls[0] == day else 0
+        self._calls = (day, n)
+        return self.calls_per_day is None or n < self.calls_per_day
+
+    async def _ask(self, agent, messages: list[dict]) -> str:
+        if not self._may_call():
+            raise ValueError("today's calls to the model are used up")
+        self._calls = (self._calls[0], self._calls[1] + 1)
+        agent.metrics.inc("llm_calls")
+        content = await self.client.chat(messages, schema=REPLY_SCHEMA, timeout=self.timeout)
+        messages.append({"role": "assistant", "content": content})
+        return content
+
     async def decide(self, agent, obs: dict) -> list[Decision]:
-        if not self.enabled:
+        if not self.enabled or not self._may_call():
             return await self.fallback.decide(agent, obs)
-        messages = [
-            {"role": "system", "content": agent.llm_system_prompt() + "\n\n" + DECISION_SCHEMA},
-            {"role": "user", "content": json.dumps(agent.llm_observation(obs), ensure_ascii=False)},
-        ]
+        # the legwork is done by the rules in any case (search for what is needed, count what is in demand): what
+        # the model is for is the decision
+        early = await self.fallback.gather(agent, obs) if hasattr(self.fallback, "gather") else []
+        if not agent.llm_worth_asking(obs):
+            return early + await self.fallback.decide(agent, obs)
+        names = ShortNames()
+        messages = [{"role": "system", "content": agent.llm_system_prompt() + "\n\n" + DECISION_SCHEMA},
+                    {"role": "user", "content": json.dumps(names.shorten(agent.llm_observation(obs, self.max_items)),
+                                                           ensure_ascii=False)}]
+        parsed: list[Decision] = []
+        decisions: list[Decision] | None = None
+        misread = 0
         try:
-            for _ in range(self.max_steps):
-                content = await chat(messages, cfg=self.cfg, http=self.http, timeout=self.timeout)
-                data = extract_json(content)
-                messages.append({"role": "assistant", "content": content})
-                if isinstance(data.get("call"), dict):
-                    call = data["call"]
-                    result = await agent.llm_skill_call(str(call.get("skill", "")), call.get("args") or {}, obs)
-                    messages.append({"role": "user", "content": "SKILL_RESULT " +
-                                     json.dumps(result, ensure_ascii=False, default=str)[:6000]})
+            for step in range(self.max_steps):
+                try:
+                    data = extract_json(await self._ask(agent, messages))
+                    if not isinstance(data.get("call"), dict) and not isinstance(data.get("decisions"), list):
+                        raise ValueError("model returned neither a call nor decisions")
+                except ValueError:
+                    misread += 1
+                    if misread > 1 or step == self.max_steps - 1:
+                        raise
+                    messages.append({"role": "user", "content": AGAIN})
                     continue
-                raw = data.get("decisions")
-                if not isinstance(raw, list):
-                    raise ValueError("model returned neither a call nor decisions")
-                decisions = await agent.validate_decisions([self._parse(d) for d in raw if isinstance(d, dict)], obs)
-                for d in decisions:
-                    d.by = "llm"
-                covered = {d.target for d in decisions if d.target}
-                rest = await self.fallback.decide(agent, {**obs, "exclude": covered})
-                self.transcripts.append(messages)
-                agent.metrics.inc("llm_decisions", len(decisions))
-                return decisions + [d for d in rest if d.target not in covered]
-            raise ValueError("no decisions within the step budget")
-        except Exception as exc:  # noqa: BLE001
+                if isinstance(data.get("call"), dict):
+                    result = await self._skill(agent, names.restore(data["call"]), obs)
+                    messages.append({"role": "user", "content": "SKILL_RESULT " + json.dumps(
+                        names.shorten(result), ensure_ascii=False, default=str)[:6000]})
+                    continue
+                parsed = [self._parse(names.restore(d)) for d in data["decisions"][:MAX_DECISIONS] if isinstance(d, dict)]
+                decisions = await agent.validate_decisions(parsed, obs)
+                break
+            else:
+                raise ValueError("no decisions within the step budget")
+        except Exception as exc:  # noqa: BLE001  whatever went wrong with the model, the agent goes on by its rules
             agent.metrics.inc("llm_fallbacks")
             agent.memory.record("llm_fallback", error=str(exc)[:120])
-            return await self.fallback.decide(agent, obs)
+        self._keep(agent, obs, messages, parsed, decisions)
+        if decisions is None:
+            return early + await self.fallback.decide(agent, obs)
+        for d in decisions:
+            d.by = "llm"
+        agent.metrics.inc("llm_decisions", len(decisions))
+        covered = {d.target for d in decisions if d.target} | {d.args["need"] for d in decisions if d.args.get("need")}
+        used = sum(d.action == "accept" for d in decisions)
+        rest = await self.fallback.decide(agent, {**obs, "exclude": covered, "attention_used": used})
+        return early + decisions + [d for d in rest if d.target not in covered]
+
+    @staticmethod
+    async def _skill(agent, call: dict, obs: dict) -> Any:
+        """What a skill said. A call that makes no sense gets an answer too: that it made none."""
+        args = call.get("args")
+        try:
+            return await agent.llm_skill_call(str(call.get("skill", "")), dict(args) if isinstance(args, dict) else {}, obs)
+        except Exception as exc:  # noqa: BLE001
+            return {"error": f"{type(exc).__name__}: {exc}"[:200]}
+
+    def _keep(self, agent, obs: dict, messages: list[dict], parsed: list[Decision], decisions: list[Decision] | None) -> None:
+        if self.log is not None:
+            self.log.add(agent=agent.did, drive=agent.llm_drive, phase=obs.get("phase"), messages=messages, decisions=parsed,
+                         kept={id(d) for d in decisions or ()}, calls=sum(m["role"] == "assistant" for m in messages),
+                         fallback=decisions is None)
+
+    def outcome(self, agent, action: str, target: str, what: str, value: float, to: str | None = None) -> None:
+        """What came of a decision, for the record."""
+        if self.log is not None:
+            self.log.outcome(agent.did, action, target, what, value, to)
 
     @staticmethod
     def _parse(d: dict[str, Any]) -> Decision:
-        args = dict(d.get("args") or {})
-        if d.get("reasons"):
-            args["reasons"] = [str(r) for r in d["reasons"]]
-        return Decision(action=str(d.get("action", "")), target=d.get("target"), args=args,
+        args = dict(d["args"]) if isinstance(d.get("args"), dict) else {}
+        if isinstance(d.get("reasons"), (list, tuple)):
+            args["reasons"] = [str(r) for r in d["reasons"]][:8]
+        target = d.get("target")
+        return Decision(action=str(d.get("action", "")), target=target if isinstance(target, str) else None, args=args,
                         reason=str(d.get("reason", ""))[:300])

@@ -4,7 +4,7 @@
     python -m agora.sim.run --agents 100                 # every role scaled in proportion to 100 agents in all
     python -m agora.sim.run --transport memory           # same protocol bytes, no sockets (faster)
     python -m agora.sim.run --seeds 5 --transport memory # repeat with 5 seeds, report mean and sd
-    AGORA_LLM_BASE_URL=... python -m agora.sim.run --llm # LLM brains (rules as fallback)
+    AGORA_LLM_BASE_URL=... python -m agora.sim.run --llm 0.5   # half of the persons and makers decide with a model
 
 Comparisons (each turns one part of the first principle off):
 
@@ -27,6 +27,7 @@ import statistics
 import time
 from pathlib import Path
 
+from ..llm import llm_config
 from .world import SimConfig, World
 
 GROUP_NAMES = {"x": "with X skills", "no_x": "base skills only"}
@@ -236,7 +237,10 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--seeds", type=int, default=1, help="repeat with seeds seed, seed+1, ...")
     ap.add_argument("--no-scammers", action="store_true")
-    ap.add_argument("--llm", action="store_true", help="use LLM brains (needs AGORA_LLM_BASE_URL)")
+    ap.add_argument("--llm", type=float, nargs="?", const=1.0, default=0.0, metavar="SHARE",
+                    help="share of persons and makers whose agent decides with a model (needs AGORA_LLM_BASE_URL)")
+    ap.add_argument("--trajectories", default="", metavar="FILE",
+                    help="with --llm: write what the models saw, decided and got for it, one JSON line per decision")
     ap.add_argument("--no-producer-learning", action="store_true", help="comparison: producers ignore feedback")
     ap.add_argument("--no-seller-push", action="store_true", help="comparison: nobody approaches anybody")
     ap.add_argument("--no-buyer-pull", action="store_true", help="comparison: nobody goes looking")
@@ -250,10 +254,14 @@ def main() -> None:
                     help="the v0.2 population: no suppliers, data vendors, reviewers or creators")
     ap.add_argument("--out", default="runs/latest")
     args = ap.parse_args()
+    if args.llm and llm_config() is None:
+        ap.error("--llm needs a model: set AGORA_LLM_BASE_URL (and AGORA_LLM_MODEL), or start python -m agora.sim.mock_llm")
+    if args.trajectories and not args.llm:
+        ap.error("--trajectories records what models do: it needs --llm")
     reports = []
     for i in range(args.seeds):
         kw = dict(transport=args.transport, seed=args.seed + i, platform=args.platform, wash=args.wash,
-                  scammers=not args.no_scammers, llm=args.llm,
+                  scammers=not args.no_scammers, llm=args.llm, trajectories=args.trajectories,
                   producer_learning=not args.no_producer_learning, seller_push=not args.no_seller_push,
                   buyer_pull=not args.no_buyer_pull, evidence=not args.no_evidence,
                   compare_quotes=not args.no_compare)
@@ -309,6 +317,11 @@ def main() -> None:
         print(f"{GROUP_NAMES[g]:>28}: relevance {d['mean_relevance']}, liked {d['positive_rate']}, needs met "
               f"{d['need_fulfilment']}, purchases/person {d['purchases_per_consumer']}, surplus/person {d['surplus_per_consumer']}")
     print(f"{'preference learning':>28}: {rep['preference_learning']}")
+    if "models" in rep:
+        print("\n== models and rules, side by side ==")
+        for k, v in rep["models"].items():
+            for name, row in (v.items() if k in ("persons", "makers") else [("", v)]):
+                print(f"{(k + ' ' + name).strip():>28}: {row}")
     print(f"report written to {args.out}/report.md ({rep['wall_seconds']}s)")
 
 

@@ -545,6 +545,8 @@ def test_a_pitch_cannot_talk_a_model_into_blocking_a_competitor_or_subscribing_t
         # with experience of its own behind it, the same decisions stand
         alice.memory.producers[honest.did]["negative"] += 1
         alice.memory.producers[pushy.did]["positive"] += 1
+        more = await honest.produce("coffee")            # (a model is asked when there is something to decide)
+        assert await honest.propose(alice.did, alice.rpc_url, more, verify_offer(more))
         await alice.step()
         assert alice.blocked == {honest.did} and set(alice.subscriptions) == {pushy.did}
     run(scenario)

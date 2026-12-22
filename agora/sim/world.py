@@ -37,6 +37,7 @@ import random
 import statistics
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, replace
+from pathlib import Path
 
 from .. import clock, crypto, ids
 from ..agents.base import AgoraAgent, Peer
@@ -46,8 +47,10 @@ from ..agents.merchant import Listing, MerchantAgent, make_producer_brain
 from ..agents.prosumer import ProsumerAgent
 from ..agents.social import SocialPrefs
 from ..crypto import KeyPair
+from ..mind.brain import LLMBrain
 from ..mind.producer_brain import ProducerRuleBrain, SpamBrain
 from ..mind.profile import PRIOR, UserProfile
+from ..mind.trajectory import Trajectories
 from ..net import HttpServerGroup, MemoryNetwork, free_port
 from ..protocol import store as object_store
 from ..protocol.schema import INFORMATION, PHYSICAL
@@ -169,7 +172,9 @@ class SimConfig:
     friends: int = 3
     concurrency: int = 8
     starting_balance: float = 500.0   # what a person starts with when ``budgets`` is off
-    llm: bool = False             # wrap rule brains in LLMBrain (needs AGORA_LLM_BASE_URL)
+    llm: float = 0.0              # share of persons and of makers whose agent decides with a model (needs AGORA_LLM_BASE_URL)
+    llm_client: object = None     # ... asked through this client (default: the one for that address)
+    trajectories: str = ""        # file for what the models saw, decided and got for it (agora/mind/trajectory.py)
     producer_learning: bool = True  # False: producers target from interest cards only, ignoring feedback
     seller_push: bool = True      # False: nobody approaches anybody; sellers publish and answer only
     buyer_pull: bool = True       # False: nobody goes looking; buyers only react to what reaches them
@@ -482,6 +487,8 @@ class World:
         self.need_log: dict[str, dict] = {}
         self.meta: dict[str, dict] = {}
         self.initial_money = 0.0
+        self.by_person: dict[str, Counter] = defaultdict(Counter)   # what each person's agent got them
+        self.llm_log: Trajectories | None = None
         self._sku = 0
         self._a2a_prev = 0.0
         self._seq = 0
@@ -510,8 +517,17 @@ class World:
         self.bank.open_account(did, amount)
         self.initial_money += amount
 
-    def _producer_brain(self, **kw):
-        brain = make_producer_brain(llm=self.cfg.llm, learn=self.cfg.producer_learning, **kw)
+    def _thinks(self, name: str) -> dict:
+        """Does this agent decide with a model? (Its own draw: the rest of the world stays as it is without.)"""
+        cfg = self.cfg
+        if random.Random(f"{cfg.seed}/llm/{name}").random() >= cfg.llm:
+            return {"llm": False}
+        if self.llm_log is None:
+            self.llm_log = Trajectories(path=Path(cfg.trajectories) if cfg.trajectories else None)
+        return {"llm": True, "llm_kw": {"client": cfg.llm_client, "log": self.llm_log}}
+
+    def _producer_brain(self, name: str = "", **kw):
+        brain = make_producer_brain(**(self._thinks(name) if name else {"llm": False}), learn=self.cfg.producer_learning, **kw)
         getattr(brain, "fallback", brain).push = self.cfg.seller_push
         return brain
 
@@ -613,7 +629,7 @@ class World:
                            "unit_cost": round(ref * (PROCESS_SHARE if with_inputs else PROCESS_SHARE + RAW_SHARE), 2)}
                 if with_inputs:
                     caps[c].update(inputs={raw(c): 1}, input_price={raw(c): round(ref * RAW_SHARE, 2)})
-            sell = dict(capabilities=caps, brain=self._producer_brain(seed=i), regions=regions,
+            sell = dict(capabilities=caps, brain=self._producer_brain(name, seed=i), regions=regions,
                         referral_bps=rng.choice([200, 300, 500]), **sell_kw)
             meta = {"name": name, "role": "maker", "kind": PHYSICAL, "cats": cats, "honest": True,
                     "quality": quality, "regions": regions}
@@ -742,7 +758,7 @@ class World:
             prof.use_evidence, prof.compare_quotes = cfg.evidence, cfg.compare_quotes
             buy = dict(principal=p, principal_key=p.key, profile=prof, bank=self._bank_peer, escrows=escrow_peers,
                        logistics=self._carrier_peer, labelers=labelers, reviewers=relies_on,
-                       brain=make_consumer_brain(llm=cfg.llm, pull=cfg.buyer_pull), use_x_skills=use_x,
+                       brain=make_consumer_brain(**self._thinks(name), pull=cfg.buyer_pull), use_x_skills=use_x,
                        budget=p.week if cfg.budgets else cfg.starting_balance * 0.8, max_item_price=150.0)
             if prof.disclosure != "private" and p.open_to_people < cfg.social:
                 buy["social"] = SocialPrefs(adult=True, languages=p.languages, contact={"name": name, "contact": f"{name}@example.org"})
@@ -1050,10 +1066,11 @@ class World:
         reasons: dict[str, Counter] = defaultdict(Counter)
         for c, rep in zip(self.consumers, reports):
             g = "x" if c.skills.has("x_rank") else "no_x"
-            p = self.principals[c.did]
+            p, own = self.principals[c.did], self.by_person[c.did]
             for s in rep["shown"]:
                 offer = s["offer"]
                 lst = self.truth.get(s["offerId"])
+                own.update(shown=1, liked=s["signal"] >= 0.8, relevance=p.relevance(offer))
                 grp[g]["rel"].append(p.relevance(offer))
                 grp[g]["pos"].append(1.0 if s["signal"] >= 0.8 else 0.0)
                 grp[g]["scam"].append(0.0 if (lst is None or lst.honest) else 1.0)
@@ -1062,6 +1079,7 @@ class World:
                 if o["status"] == "completed":
                     offer = o["offer"]
                     gain = o["worth"] - o["amount"]
+                    own.update(purchases=1, surplus=gain, spent=o["amount"])
                     grp[g]["surplus"].append(gain)
                     grp[g]["surplus_need" if o.get("why") == "need" else "surplus_browsing"].append(gain)
                     grp[g]["spend"].append(o["amount"])
@@ -1191,7 +1209,7 @@ class World:
         for node in [n for n in self.both if self.buyer_role.get(n.did) in ("maker", "reviewer")][:3]:
             examples += [e for e in node.decision_log if e["action"] in ("buy", "produce", "propose")][-2:]
         return {
-            "config": asdict(self.cfg), "agents": len(self.agents),
+            "config": asdict(replace(self.cfg, llm_client=None)), "agents": len(self.agents),
             "totals": {
                 "gmv": round(gmv, 2), "deals_completed": len(released), "deals_refunded": len(refunded),
                 "escrow_fees": round(sum(s["escrowFee"] for s in released), 2),
@@ -1227,6 +1245,7 @@ class World:
             "welfare": self._welfare(settlements),
             "prices": self._prices(),
             "people": self._people(),
+            **({"models": self._models()} if self.cfg.llm else {}),
             "first_principle": self._first_principle(),
             "quadrants": self._quadrants(),
             "both_drives": self._both_drives(settlements),
@@ -1302,6 +1321,35 @@ class World:
                 "with_several_quotes": mean([d["unit_price"] / d["list_price"] for d in several]),
                 "with_one_quote": mean([d["unit_price"] / d["list_price"] for d in needs if d["quotes"] <= 1]),
                 "share_with_several_quotes": mean([1.0 if d["quotes"] > 1 else 0.0 for d in needs])}
+
+    def _models(self) -> dict:
+        """Agents that decide with a model next to agents that decide by rules, in the same market in the same week.
+        Who has a model was drawn at random; still, two groups of thirty people differ by chance, so one run says little."""
+        def persons(which: list) -> dict:
+            n, total = max(1, len(which)), sum((self.by_person[c.did] for c in which), Counter())
+            needs = [x for x in self.need_log.values() if x["consumer"] in {c.did for c in which} and x["round"] <= len(self.rounds) - 3]
+            return {"persons": len(which), "surplus_per_person": round(total["surplus"] / n, 2), "spent_per_person": round(total["spent"] / n, 2),
+                    "purchases_per_person": round(total["purchases"] / n, 2), "shown_per_person": round(total["shown"] / n, 1),
+                    "liked_of_shown": round(total["liked"] / max(1, total["shown"]), 4),
+                    "mean_relevance": round(total["relevance"] / max(1, total["shown"]), 4),
+                    "needs_met": round(sum("satisfied" in x for x in needs) / len(needs), 3) if needs else None}
+
+        def makers(which: list) -> dict:
+            acc, rej = (sum(m.metrics.counters.get(k, 0) for m in which) for k in ("feedback_accept", "feedback_reject"))
+            shelf = [self._shelf(m) for m in which]
+            return {"makers": len(which), "acceptance": round(acc / (acc + rej), 4) if acc + rej else None,
+                    "units_sold": sum(s["units_sold"] for s in shelf), "units_unsold": sum(s["units_unsold"] for s in shelf)}
+        thinking = [f for f in [*self.consumers, *(n.seller for n in self.both if n.seller)] if isinstance(f.brain, LLMBrain)]
+        with_model = lambda x: isinstance(x.brain, LLMBrain)   # noqa: E731
+        makes = [n.seller for n in self.both if self.meta[n.did]["role"] == "maker"]
+        clients = {id(f.brain.client): f.brain.client for f in thinking}
+        return {"share_asked_for": self.cfg.llm,
+                "persons": {"model": persons([c for c in self.consumers if with_model(c)]),
+                            "rules": persons([c for c in self.consumers if not with_model(c)])},
+                "makers": {"model": makers([m for m in makes if with_model(m)]), "rules": makers([m for m in makes if not with_model(m)])},
+                **{k: int(sum(f.metrics.counters.get(f"llm_{k}", 0) for f in thinking)) for k in ("calls", "decisions", "vetoed", "fallbacks")},
+                "endpoint": [c.summary() for c in clients.values()],
+                "records": self.llm_log.written + len(self.llm_log.records) if self.llm_log else 0}
 
     def _people(self) -> dict:
         """Who met whom through their agents, and whether the agents were right about them."""
@@ -1513,6 +1561,8 @@ class World:
         }
 
     async def close(self) -> None:
+        if self.llm_log is not None and self.llm_log.path is not None:
+            self.llm_log.flush()
         if self.cfg.transport == "http":
             await self.servers.stop()
         await self.http.aclose()

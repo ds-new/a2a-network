@@ -3,18 +3,29 @@
     export AGORA_LLM_BASE_URL=http://<host>:8000/v1
     export AGORA_LLM_MODEL=Qwen3-8B
     export AGORA_LLM_API_KEY=...        # if the server needs one
+    export AGORA_LLM_CONCURRENCY=16     # requests at one time from this process (default 8)
+    export AGORA_LLM_JSON=schema        # have the server enforce the reply format: schema, object, or off (default)
 
 Used by LLMBrain (an agent's decision policy), by profile_from_text (turning a
 principal's own words into a profile) and by parse_intent. Without these
 variables every caller falls back to deterministic rules, so nothing depends on
 an LLM being available.
+
+``LLMClient`` is what a hundred agents share: it limits how many ask at once, tries again when the server is
+busy, and stops asking for a while when the server is down, so that an outage costs the agents their model
+and not their time.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
+import random
 import re
+import time
+import weakref
+from collections import Counter
 from typing import Any
 
 try:
@@ -42,7 +53,8 @@ def llm_config() -> dict | None:
     if not base:
         return None
     return {"base_url": base.rstrip("/"), "model": os.environ.get("AGORA_LLM_MODEL", "default"),
-            "api_key": os.environ.get("AGORA_LLM_API_KEY", "")}
+            "api_key": os.environ.get("AGORA_LLM_API_KEY", ""), "json": os.environ.get("AGORA_LLM_JSON", "off"),
+            "concurrency": int(os.environ.get("AGORA_LLM_CONCURRENCY", "8"))}
 
 
 def extract_json(text: str) -> Any:
@@ -74,20 +86,130 @@ def extract_json(text: str) -> Any:
     raise ValueError("no JSON object in model output")
 
 
+class LLMUnavailable(RuntimeError):
+    """The model did not answer (or is not asked for now, because it has not been answering)."""
+
+
+class LLMClient:
+    """One endpoint, shared by all agents of a process."""
+
+    def __init__(self, cfg: dict, *, http=None, timeout: float = 60.0, retries: int = 2, max_tokens: int = 1500,
+                 trip_after: int = 5, rest_s: float = 60.0, backoff_s: float = 0.5):
+        """``trip_after`` failed requests in a row, and nobody asks for ``rest_s`` seconds; then one request finds
+        out whether it is back."""
+        self.cfg, self.http, self.timeout, self.retries, self.max_tokens = cfg, http, timeout, retries, max_tokens
+        self.trip_after, self.rest_s, self.backoff_s = trip_after, rest_s, backoff_s
+        self.json_mode = cfg.get("json") or "off"
+        self._slots = asyncio.Semaphore(max(1, int(cfg.get("concurrency") or 8)))
+        self._own = None
+        self.failures, self.resting_until = 0, 0.0
+        self.stats: Counter = Counter()      # requests, retries, failed, refused_while_down, prompt_tokens, completion_tokens
+        self.seconds: list[float] = []       # how long the last answers took
+
+    @property
+    def down(self) -> bool:
+        return time.monotonic() < self.resting_until
+
+    async def chat(self, messages: list[dict], *, temperature: float = 0.2, schema: dict | None = None,
+                   timeout: float | None = None) -> str:
+        """The text of the model's answer. Raises LLMUnavailable when there is none to be had."""
+        if self.down:
+            self.stats["refused_while_down"] += 1
+            raise LLMUnavailable("the model has not been answering; not asked for now")
+        async with self._slots:
+            if self.down:   # the others in the queue found out
+                self.stats["refused_while_down"] += 1
+                raise LLMUnavailable("the model has not been answering; not asked for now")
+            why = ""
+            for attempt in range(self.retries + 1):
+                if attempt:
+                    self.stats["retries"] += 1
+                wait = self.backoff_s * 2 ** attempt * (0.5 + random.random())
+                t0 = time.monotonic()
+                try:
+                    resp = await self._post(messages, temperature, schema, timeout or self.timeout)
+                except (httpx.HTTPError, OSError) as exc:
+                    why = f"{type(exc).__name__}: {exc}"
+                else:
+                    if resp.status_code < 300:
+                        text = self._read(resp)
+                        if text is not None:
+                            self.failures = 0
+                            self.seconds = [*self.seconds[-999:], time.monotonic() - t0]
+                            return text
+                        why = "the answer has no message in it"
+                    elif resp.status_code == 400 and schema is not None and self.json_mode != "off":
+                        self.json_mode, why = "off", "the server does not take a response format"
+                        self.stats["json_mode_switched_off"] += 1
+                        wait = 0.0
+                    elif resp.status_code in (408, 409, 425, 429) or resp.status_code >= 500:
+                        why = f"HTTP {resp.status_code}"
+                        after = resp.headers.get("retry-after", "")
+                        wait = min(15.0, float(after)) if after.replace(".", "", 1).isdigit() else wait
+                    else:   # wrong key, wrong model, a prompt that is too long: asking again does not help
+                        why = f"HTTP {resp.status_code}: {resp.text[:200]}"
+                        break
+                if attempt < self.retries and wait:
+                    await asyncio.sleep(wait)
+            self.failures += 1
+            self.stats["failed"] += 1
+            if self.failures >= self.trip_after:
+                self.resting_until = time.monotonic() + self.rest_s
+                self.failures = self.trip_after - 1     # after the rest, one more failure is enough
+                self.stats["outages"] += 1
+            raise LLMUnavailable(why)
+
+    async def _post(self, messages: list[dict], temperature: float, schema: dict | None, timeout: float):
+        cfg = self.cfg
+        body: dict[str, Any] = {"model": cfg["model"], "temperature": temperature, "messages": messages,
+                                "max_tokens": self.max_tokens}
+        if schema is not None and self.json_mode == "schema":
+            body["response_format"] = {"type": "json_schema", "json_schema": {"name": "reply", "schema": schema}}
+        elif schema is not None and self.json_mode == "object":
+            body["response_format"] = {"type": "json_object"}
+        headers = {"Authorization": f"Bearer {cfg['api_key']}"} if cfg.get("api_key") else {}
+        self.stats["requests"] += 1
+        if self.http is None and self._own is None:
+            self._own = httpx.AsyncClient(trust_env=False, limits=httpx.Limits(max_connections=int(cfg.get("concurrency") or 8) + 4))
+        return await (self.http or self._own).post(f"{cfg['base_url']}/chat/completions", json=body, headers=headers,
+                                                   timeout=timeout)
+
+    def _read(self, resp) -> str | None:
+        try:
+            d = resp.json()
+            text = d["choices"][0]["message"]["content"]
+        except (ValueError, KeyError, IndexError, TypeError):
+            return None
+        usage = d.get("usage") if isinstance(d.get("usage"), dict) else {}
+        for k in ("prompt_tokens", "completion_tokens"):
+            self.stats[k] += int(usage.get(k) or 0)
+        return text or ""
+
+    def summary(self) -> dict:
+        s = sorted(self.seconds)
+        return {**{k: int(v) for k, v in self.stats.items()}, "seconds_median": round(s[len(s) // 2], 3) if s else None,
+                "seconds_p95": round(s[int(0.95 * (len(s) - 1))], 3) if s else None}
+
+
+_CLIENTS: "weakref.WeakKeyDictionary[Any, dict]" = weakref.WeakKeyDictionary()   # event loop -> endpoint -> client
+
+
+def shared_client(cfg: dict) -> LLMClient:
+    """The one client this process has for an endpoint (per event loop: that is where its queue lives)."""
+    mine = _CLIENTS.setdefault(asyncio.get_running_loop(), {})
+    key = (cfg["base_url"], cfg["model"])
+    if key not in mine:
+        mine[key] = LLMClient(cfg)
+    return mine[key]
+
+
 async def chat(messages: list[dict], *, cfg: dict | None = None, http=None, timeout: float = 60.0,
                temperature: float = 0.2) -> str:
     cfg = cfg or llm_config()
     if cfg is None:
         raise RuntimeError("no LLM configured")
-    headers = {"Authorization": f"Bearer {cfg['api_key']}"} if cfg.get("api_key") else {}
-    body = {"model": cfg["model"], "temperature": temperature, "messages": messages}
-    if http is not None:
-        resp = await http.post(f"{cfg['base_url']}/chat/completions", json=body, headers=headers, timeout=timeout)
-    else:
-        async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
-            resp = await client.post(f"{cfg['base_url']}/chat/completions", json=body, headers=headers)
-    resp.raise_for_status()
-    return resp.json()["choices"][0]["message"]["content"] or ""
+    client = shared_client(cfg) if http is None else LLMClient(cfg, http=http)
+    return await client.chat(messages, temperature=temperature, timeout=timeout)
 
 
 # ------------------------------------------------------------------ intents
