@@ -416,11 +416,12 @@ def make_checkout(key: KeyPair, *, buyer: str, offer: dict, quantity: int, unit_
     return make_signed("checkout", payload, key)
 
 
-def verify_checkout(token: str, merchant: str | None = None) -> dict:
+def verify_checkout(token: str, merchant: str | None = None, *, any_age: bool = False) -> dict:
+    """``any_age``: also when the quote has expired, for an order that was paid while it was valid."""
     p = check_checkout(verify_signed("checkout", token, "merchant"))
     if merchant is not None and p["merchant"] != merchant:
         raise ProtocolError("checkout signed by a different merchant")
-    if p["exp"] < clock.now():
+    if p["exp"] < clock.now() and not any_age:
         raise ProtocolError("checkout expired")
     if p["iat"] > clock.now() + MAX_CLOCK_SKEW_S:
         raise ProtocolError("checkout dated in the future")

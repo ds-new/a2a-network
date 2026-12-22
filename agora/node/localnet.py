@@ -2,11 +2,14 @@
 
     python -m agora.node.localnet --dir /tmp/agora-localnet --ticks 12
     python -m agora.node.localnet --dir /tmp/agora-100 --ticks 12 --agents 100    # a generated network
+    python -m agora.node.localnet --dir /tmp/agora-kill --ticks 20 --kill 15      # kill -9 at random, 15 times
 
 Writes one config per agent into ``--dir``, starts each agent as its own ``python -m agora.node``
 subprocess on free ports, waits until every node has run ``--ticks`` ticks, then reads every node's
 local control API and prints who sold and bought what. All children are stopped with SIGTERM and
-killed if they do not exit in time.
+killed if they do not exit in time. At the end the books of the bank and the escrow are compared order by
+order (agora/node/audit.py). With ``--kill N``, N times during the run a process is picked at random, bank and
+escrow included, killed with SIGKILL and started again a moment later.
 
 The cast: bank, carrier (logistics), escrow; one wholesale supplier of green coffee and tea leaves
 (sells lots of 30+ to businesses only); two makers (prosumers: sell coffee / tea to people, buy
@@ -23,6 +26,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import random
 import signal
 import socket
 import subprocess
@@ -35,6 +39,7 @@ from typing import Any
 
 from ..crypto import KeyPair
 from . import store as st
+from .audit import audit, report
 
 ROOT = Path(__file__).resolve().parents[2]   # directory that contains the agora package
 
@@ -386,10 +391,16 @@ def write_configs(base: Path, *, small: bool = False, tick_seconds: float = 1.0,
 
 
 class LocalNet:
-    def __init__(self, base: Path, nodes: list[dict], *, ticks: int, timeout: float = 240.0):
+    def __init__(self, base: Path, nodes: list[dict], *, ticks: int, timeout: float = 240.0, kills: int = 0,
+                 kill_every: tuple[float, float] = (0.2, 1.2), seed: int = 0):
+        """``kills``: how many times a random process is killed with SIGKILL while the network runs."""
         self.base, self.nodes, self.ticks, self.timeout = base, nodes, ticks, timeout
         self.procs: dict[str, subprocess.Popen] = {}
         self.logs: dict[str, Any] = {}
+        self.kills_left, self.kill_every, self.rng = kills, kill_every, random.Random(seed)
+        self.killed: list[str] = []
+        self.away: dict[str, float] = {}      # killed just now -> when it is started again
+        self._next_kill = 0.0
 
     def _env(self) -> dict:
         env = dict(os.environ)
@@ -399,16 +410,36 @@ class LocalNet:
 
     def spawn(self, n: dict) -> None:
         (self.base / "logs").mkdir(exist_ok=True)
-        f = open(self.base / "logs" / f"{n['name']}.log", "w", encoding="utf-8")  # noqa: SIM115
+        if n["name"] in self.logs:
+            self.logs[n["name"]].close()
+        f = open(self.base / "logs" / f"{n['name']}.log", "a", encoding="utf-8")  # noqa: SIM115
         self.logs[n["name"]] = f
-        cmd = [sys.executable, "-m", "agora.node", "--config", str(n["config"]), "--ticks", str(self.ticks), "--hold",
+        left = max(1, self.ticks - self._ticks_on_disk(n))
+        cmd = [sys.executable, "-m", "agora.node", "--config", str(n["config"]), "--ticks", str(left), "--hold",
                "--log-level", "info"]
         self.procs[n["name"]] = subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT, env=self._env(),
                                                  cwd=str(self.base), start_new_session=True)
 
+    def _stir(self) -> None:
+        """Trouble, if it was asked for: kill -9 a random process, and bring back those that were away long enough."""
+        now = time.monotonic()
+        for n in self.nodes:
+            if self.away.get(n["name"], now + 1) <= now:
+                del self.away[n["name"]]
+                self.spawn(n)
+        if self.kills_left and now >= self._next_kill:
+            name = self.rng.choice(sorted(set(self.procs) - set(self.away)))
+            self.away[name] = now + self.rng.uniform(0.0, 1.5)
+            self.procs[name].kill()          # SIGKILL: no handler runs, nothing is flushed
+            self.procs[name].wait()
+            self.killed.append(name)
+            self.kills_left -= 1
+            self._next_kill = now + self.rng.uniform(*self.kill_every)
+
     def _check_alive(self) -> None:
+        self._stir()
         for name, p in self.procs.items():
-            if p.poll() is not None:
+            if name not in self.away and p.poll() is not None:
                 raise RuntimeError(f"node {name} exited early with code {p.returncode}; see {self.base}/logs/{name}.log")
 
     def wait_ready(self, names: list[str], deadline: float) -> None:
@@ -449,22 +480,33 @@ class LocalNet:
             # answer includes a balance query to the bank). Each node writes its tick count to disk anyway.
             self._check_alive()
             ticks = {n["name"]: self._ticks_on_disk(n) for n in self.nodes}
-            if all(t >= self.ticks for t in ticks.values()):
+            if all(t >= self.ticks for t in ticks.values()) and not self.kills_left:
                 break
             if time.monotonic() > deadline:
                 raise TimeoutError("nodes did not finish their ticks in time: "
                                    + ", ".join(f"{k}={t}" for k, t in ticks.items() if t < self.ticks))
-            time.sleep(2.0)
+            time.sleep(0.2 if self.kills_left or self.away else 2.0)
         while True:
             self._check_alive()
-            states = {n["name"]: self.get_state(n) for n in self.nodes}
-            if all(s["ticksDone"] for s in states.values()):
+            try:
+                states = {n["name"]: self.get_state(n) for n in self.nodes}
+            except (OSError, urllib.error.URLError):   # one of them was killed and is not back yet
+                if not self.killed or time.monotonic() > deadline:
+                    raise
+                time.sleep(0.1)
+                continue
+            if all(s["ticksDone"] for s in states.values()) and not self.away and not self.kills_left:
                 break
             if time.monotonic() > deadline:
                 raise TimeoutError("nodes did not finish their ticks in time: "
                                    + ", ".join(f"{k}={v['ticks']}" for k, v in states.items() if not v["ticksDone"]))
-            time.sleep(0.5)
+            time.sleep(0.1 if self.kills_left or self.away else 0.5)
         return states
+
+    def audit(self) -> dict:
+        """Compare the books of the bank and the escrow (after ``stop``: everything is on disk)."""
+        dirs = {n["name"]: n["state_dir"] for n in self.nodes}
+        return audit(dirs["bank"], [dirs["escrow"]], opening=sum(n["funds"] for n in self.nodes))
 
     @staticmethod
     def _ticks_on_disk(n: dict) -> int:
@@ -607,6 +649,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--small", action="store_true", help="one maker and one person (quick smoke test)")
     ap.add_argument("--agents", type=int, default=0,
                     help="a generated network of this many processes in all (suppliers, makers, media, people)")
+    ap.add_argument("--kill", type=int, default=0, metavar="N",
+                    help="N times during the run, kill -9 a random process (bank and escrow included) and start it again")
+    ap.add_argument("--seed", type=int, default=0, help="which processes --kill picks, and when")
     ap.add_argument("--timeout", type=float, default=None, help="give up (and kill everything) after this many seconds")
     ap.add_argument("--json", action="store_true", help="also print the summary as JSON")
     args = ap.parse_args(argv)
@@ -626,7 +671,7 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         print(f"localnet: {exc}", file=sys.stderr)
         return 2
-    net = LocalNet(base, nodes, ticks=args.ticks, timeout=args.timeout)
+    net = LocalNet(base, nodes, ticks=args.ticks, timeout=args.timeout, kills=args.kill, seed=args.seed)
     try:
         states = net.run()
     except (RuntimeError, TimeoutError, OSError, urllib.error.URLError) as exc:
@@ -640,10 +685,14 @@ def main(argv: list[str] | None = None) -> int:
     print(format_totals(summary) if len(nodes) > MANY else format_summary(summary))
     print(f"\n{len(nodes)} processes, {args.ticks} ticks each, {time.monotonic() - t0:.1f}s wall; exit codes: "
           + ", ".join(f"{k}={v}" for k, v in codes.items()))
+    if net.killed:
+        print(f"killed with SIGKILL while trading, {len(net.killed)} times: " + ", ".join(net.killed))
+    books = net.audit()
+    print(report(books))
     print(f"configs, state and logs: {base}")
     if args.json:
-        print(json.dumps(summary, indent=1))
-    return 0
+        print(json.dumps({**summary, "books": books, "killed": net.killed}, indent=1))
+    return 1 if books["problems"] else 0
 
 
 if __name__ == "__main__":

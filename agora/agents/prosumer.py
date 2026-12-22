@@ -102,6 +102,7 @@ class ProsumerAgent(AgoraAgent):
         face.known_topics = self.known_topics
         face.client = self.client
         face.fresh_nonce = self.fresh_nonce      # one replay guard: a signed request is accepted once per identity
+        face.note = lambda op, data: self.note(op, data)   # one log (looked up when used: a node replaces it later)
         face.server = self.server                # one endpoint: the tasks a drive opens and closes are the agent's
         face.task_owner = self.task_owner        # one table of who opened which task (the endpoint checks steps against it)
         face._checked_steps = self._checked_steps
@@ -225,6 +226,7 @@ class ProsumerAgent(AgoraAgent):
             paid, old = float(outcome["unitPrice"]), self.seller.input_cost.get(need.category)
             # a moving average, so one cheap or dear lot does not make the price of the goods jump
             self.seller.input_cost[need.category] = paid if old is None else round(0.5 * old + 0.5 * paid, 2)
+            self.note("inputs", {"stock": dict(self.seller.stock), "cost": dict(self.seller.input_cost)})
             self.metrics.inc("inputs_bought", units)
         if self.purchase_hook is not None:
             res = self.purchase_hook(self, candidate, outcome, need)

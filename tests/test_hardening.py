@@ -275,7 +275,7 @@ def test_the_escrow_sends_back_money_it_cannot_hold_and_uses_a_receipt_once(monk
         tok = await shop.produce("coffee")
         # a seller in league with a compromised agent waves through a mandate the agent signed for itself ...
         monkeypatch.setattr(merchant_module, "verify_checkout_chain",
-                            lambda o, c, *, merchant: (jws_decode_unverified(o)[1]["iss"],
+                            lambda o, c, *, merchant, any_age=False: (jws_decode_unverified(o)[1]["iss"],
                                                        verify_checkout(jws_decode_unverified(c)[1]["checkout_jwt"])))
         real_mandate = alice.open_checkout
         alice.open_checkout = open_checkout_mandate(alice.key, alice.did, line_items=[{"maxQuantity": 10_000}])

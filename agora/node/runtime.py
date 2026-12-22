@@ -283,6 +283,7 @@ class Node:
         self.principal_key: KeyPair | None = None
         self.services = Services()
         self.journal = st.ObjectJournal(self.state_dir)
+        self.ahead = st.WriteAhead(self.state_dir)
         self.token = ""
         self.ticks = 0
         self.ticks_done = False
@@ -290,6 +291,7 @@ class Node:
         self.local_url = ""
         self.deals: deque = deque(maxlen=500)   # purchases this node made: who from, what, how it ended
         self.tick_errors = 0
+        self.saved_at = 0.0
         self.last_tick: dict = {}
         self.genesis: set[str] = set()
         self.announced_at = 0.0
@@ -302,25 +304,9 @@ class Node:
         identity = st.load_or_create_identity(self.state_dir, with_principal=cfg.has_principal, seed=cfg.seed,
                                               principal_seed=cfg.principal_seed)
         self.token = st.load_or_create_token(self.state_dir)
-        self.services = await resolve_services(cfg, self.http)
-        agent = self.agent = build_agent(cfg, identity=identity, services=self.services, http=self.http)
-        # The kernel agent gets the principal's two signed mandates and never the key. This node does keep
-        # the key, in its own object, to read the balance and to sign fresh mandates at the next start
-        # (docs/NODE.md, limits): whoever runs the node is the principal.
-        self.principal_key = KeyPair.from_seed(identity["principal_seed"]) if identity.get("principal_seed") else None
+        fresh, kept, dropped = self.open(identity, await resolve_services(cfg, self.http))
         del identity
-        for p in self.services.all():
-            p.pinned = True
-            agent.peers.setdefault(p.did, p)
-        kept, dropped = self.journal.replay(agent.store)
-        state_path = self.state_dir / st.STATE
-        fresh = not state_path.exists()
-        if fresh:
-            self._first_start()
-        else:
-            self._restore(st.read_json(state_path))
-        self._apply_genesis()
-        agent.on_stored = self.journal.append   # every object that enters the store is written to disk
+        agent = self.agent
         server, task, _ = await serve_app(agent.app, cfg.host, cfg.port)
         self._servers.append((server, task))
         lserver, ltask, lport = await serve_app(self.local_app(), "127.0.0.1", cfg.local_port)
@@ -333,9 +319,47 @@ class Node:
         log.info("%s (%s) %s serving A2A at %s, local API at %s; %d objects reloaded (%d dropped), %s start",
                  cfg.name, cfg.role, agent.did, agent.base_url, self.local_url, kept, dropped,
                  "first" if fresh else "re")
-        await agent.bootstrap(cfg.bootstrap, pinned=True)
+        await self.join()
+
+    async def join(self) -> None:
+        """Serving now: get to know the others, say what we have and look for, and write down where we are."""
+        await self.agent.bootstrap(self.cfg.bootstrap, pinned=True)
         await self.announce(opening=True)
         self.snapshot()
+
+    def open(self, identity: dict, services: Services) -> tuple[bool, int, int]:
+        """Build the agent and bring it to where it was when it last stopped, however it stopped: the last
+        snapshot, then what the log says happened after it. From here on what it does is written down.
+        Returns (first start?, objects reloaded, objects dropped)."""
+        cfg = self.cfg
+        self.services = services
+        agent = self.agent = build_agent(cfg, identity=identity, services=services, http=self.http)
+        # The kernel agent gets the principal's two signed mandates and never the key. This node does keep
+        # the key, in its own object, to read the balance and to sign fresh mandates at the next start
+        # (docs/NODE.md, limits): whoever runs the node is the principal.
+        self.principal_key = KeyPair.from_seed(identity["principal_seed"]) if identity.get("principal_seed") else None
+        for p in self.services.all():
+            p.pinned = True
+            agent.peers.setdefault(p.did, p)
+        kept, dropped = self.journal.replay(agent.store)
+        state_path = self.state_dir / st.STATE
+        fresh = not state_path.exists()
+        # who keeps other people's money waits for the disk before it says that money has moved
+        self.ahead.durable = isinstance(agent, (BankAgent, EscrowAgent))
+        saved = {} if fresh else st.read_json(state_path)
+        if fresh:
+            self._first_start()
+        else:
+            self._restore(saved)
+        self._apply_genesis()
+        since = self.ahead.entries(int(saved.get("ahead", 0)))
+        st.catch_up(agent, since)
+        if since:
+            log.warning("%s was not shut down properly: %d steps since the last snapshot were read back from the log",
+                        cfg.name, len(since))
+        agent.on_stored = self.journal.append   # every object that enters the store is written to disk
+        agent.note = self.ahead.append          # and so is every step that must not be lost, before it takes effect
+        return fresh, kept, dropped
 
     def _first_start(self) -> None:
         """What only happens once in a node's life: config needs and opening stock."""
@@ -377,7 +401,7 @@ class Node:
             return
         data: dict[str, Any] = {"version": 1, "ticks": self.ticks, "saved_at": time.time(),
                                 "ledgers": st.snapshot_ledgers(a), "nonces": st.snapshot_replay_guard(a),
-                                "deals": list(self.deals),
+                                "deals": list(self.deals), "ahead": self.ahead.seq,
                                 "genesis": sorted(self.genesis), "tick_errors": self.tick_errors}
         if (b := buy_face(a)) is not None:
             data["buy"] = st.snapshot_buyer(b)
@@ -389,7 +413,19 @@ class Node:
             data["escrow"] = st.snapshot_escrow(a)
         if isinstance(a, LogisticsAgent):
             data["carrier"] = st.snapshot_carrier(a)
+        if isinstance(a, LabelerAgent):
+            data["labeler"] = st.snapshot_labeler(a)
         st.write_json(self.state_dir / st.STATE, data)
+        self.ahead.empty()   # (nothing can have been added in between: this function does not wait for anything)
+        self.saved_at = time.monotonic()
+
+    def snapshot_if_due(self) -> None:
+        """After a tick. What a drive has learned is only in memory, so it is written every time. The log of a
+        service holds everything that counts, so its snapshot (which can be large) waits until there is
+        something to shorten."""
+        service = isinstance(self.agent, (BankAgent, EscrowAgent, LogisticsAgent))
+        if not service or self.ahead.pending >= 500 or time.monotonic() - self.saved_at > 60:
+            self.snapshot()
 
     def _restore(self, data: dict) -> None:
         a = self.agent
@@ -409,6 +445,8 @@ class Node:
             st.restore_escrow(a, data["escrow"])
         if isinstance(a, LogisticsAgent) and "carrier" in data:
             st.restore_carrier(a, data["carrier"])
+        if isinstance(a, LabelerAgent) and "labeler" in data:
+            st.restore_labeler(a, data["labeler"])
 
     # ------------------------------------------------------------ one tick
     async def tick(self) -> dict:
@@ -435,6 +473,9 @@ class Node:
                              "decisions": dict(bought.get("decisions", {}))}
         if isinstance(a, LabelerAgent):
             report["labels"] = len(await a.analyze())
+        if buy_face(a) is None and sell_face(a) is None:   # the drives look after themselves in their own step
+            await a.upkeep()
+        self.journal.compact_if_large(a.store)
         self.ticks += 1
         self.last_tick = report
         return report
@@ -478,7 +519,7 @@ class Node:
                 self.tick_errors += 1
                 self.ticks += 1
                 log.exception("%s: tick failed", self.cfg.name)
-            self.snapshot()
+            self.snapshot_if_due()
             wait = self.tick_seconds - (time.monotonic() - t0)
             if wait > 0:
                 with contextlib.suppress(asyncio.TimeoutError):
@@ -491,6 +532,7 @@ class Node:
         except Exception:  # noqa: BLE001
             log.exception("final snapshot failed")
         self.journal.close()
+        self.ahead.close()
         for server, _ in self._servers:
             server.should_exit = True
         await asyncio.gather(*(t for _, t in self._servers), return_exceptions=True)
@@ -599,7 +641,7 @@ class Node:
             out["decisions"] = [_decision_brief(d) for d in list(log_)[-20:]]
         if isinstance(a, BankAgent):
             out["bank"] = {"accounts": len(a.balances), "total": round(sum(a.balances.values()), 2),
-                           "payments": int(a.metrics.counters.get("payments", 0))}
+                           "payments": len(a.done)}
         if isinstance(a, EscrowAgent):
             out["escrow"] = dict(Counter(c["status"] for c in a.contracts.values()))
         return out

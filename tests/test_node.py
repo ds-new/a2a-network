@@ -255,7 +255,7 @@ def test_state_snapshot_round_trip(tmp_path):
         bn = Node(bcfg, http=httpx.AsyncClient())
         bn.agent = build_agent(bcfg, identity={"agent_seed": "d" * 64}, services=Services())
         bn._apply_genesis()
-        bn.agent._move("did:key:zA", "did:key:zB", 30.0)
+        bn.agent.execute_payments([{"payer": "did:key:zA", "payee": "did:key:zB", "amount": 30.0, "reference": "r1"}])
         bn.snapshot()
         bn2 = Node(bcfg, http=httpx.AsyncClient())
         bn2.agent = build_agent(bcfg, identity={"agent_seed": "d" * 64}, services=Services())

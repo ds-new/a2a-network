@@ -24,8 +24,7 @@ from ..a2a.types import (A2AError, Role, TaskNotCancelableError, TaskState, data
                          text_part)
 from ..crypto import KeyPair, SignatureError
 from ..protocol.records import sign_instruction, verify_instruction
-from ..protocol.schema import (AGORA_EXTENSIONS, EXT_AGENTNET, EXT_GOSSIP, EXT_MANDATES, EXT_MARKET,
-                               ProtocolError)
+from ..protocol.schema import AGORA_EXTENSIONS, EXT_AGENTNET, EXT_GOSSIP, EXT_MANDATES, EXT_MARKET, ProtocolError
 from ..protocol.store import CORE_KINDS, GOSSIP_KINDS, ObjectStore
 
 log = logging.getLogger("agora.agent")
@@ -89,6 +88,11 @@ class Metrics:
 
 def _host(url: str) -> str:
     return url.split("//", 1)[-1].split("/", 1)[0].rsplit(":", 1)[0]
+
+
+class Refused(ProtocolError):
+    """The other side answered, and the answer is no: nothing has happened there. (No answer, or one that
+    makes no sense, is something else: then it may have happened.)"""
 
 
 def reply(data: dict, text: str | None = None) -> dict:
@@ -325,6 +329,15 @@ class AgoraAgent:
                     topics=said, pinned=pinned)
         self._add_peer(peer)
         return peer
+
+    def note(self, op: str, data: dict) -> None:
+        """Hook: something happened that must survive a crash of this process (money moved, goods promised). It
+        is called after the change in memory and before anyone outside hears of it; a node appends it to its
+        write-ahead log (node/store.py). A simulation has nothing to write."""
+
+    async def upkeep(self) -> None:
+        """What a service agent does between requests, once per tick (the drives do it in their own step)."""
+        self.housekeeping()
 
     def knows(self, did: str) -> bool:
         """Is this an agent we have a reason to keep the objects of when the store is full?"""

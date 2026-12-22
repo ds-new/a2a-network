@@ -33,7 +33,7 @@ from __future__ import annotations
 import asyncio
 import math
 from collections import Counter, defaultdict, deque
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Callable
 
 from .. import clock
@@ -66,7 +66,7 @@ from ..protocol.schema import (
 from ..protocol.store import CORE_KINDS, DEMAND_SIDE, EVIDENCE_KINDS, topic
 from ..skills.market import producer_base_skills
 from ..skills.x_stack import producer_x_skills
-from .base import AgoraAgent, Peer, reply
+from .base import AgoraAgent, Peer, Refused, reply
 
 
 @dataclass
@@ -199,7 +199,7 @@ class MerchantAgent(AgoraAgent):
         owed or followed is not."""
         super().housekeeping()
         now = clock.now()
-        owed = {o.get("sku") for eid, o in self._orders.items() if eid in self.unsettled}
+        owed = {o.get("sku") for eid, o in self._orders.items() if eid in self.unsettled or o["fulfil"] is None}
         for sku in [s for s, (_, p) in self.offer_of_sku.items() if p["expiresAt"] < now - keep_listings_s and s not in owed
                     and (self.listings[s].kind == INFORMATION or self.listings[s].inventory <= 0)]:
             del self.offer_of_sku[sku], self.listings[sku]
@@ -249,6 +249,7 @@ class MerchantAgent(AgoraAgent):
             trade=bool(self.capabilities.get(listing.category, {}).get("trade")))
         self.offer_of_sku[listing.sku] = (token, offer)
         self.sku_of_offer[offer["offerId"]] = listing.sku
+        self.note("published", {"listing": asdict(listing), "offer": token, "stock": dict(self.stock)})
         await self.ingest([token])
         if self.on_publish:
             self.on_publish(offer["offerId"], offer, listing)
@@ -567,10 +568,11 @@ class MerchantAgent(AgoraAgent):
         self.metrics.inc("walkaways")
         return None
 
-    def _mandate_covers(self, checkout_token: str, co: dict, open_token, closed_token) -> bool:
-        """Did the buyer's principal authorize this very checkout? (AP2 chain, signed by the buyer's own key.)"""
+    def _mandate_covers(self, checkout_token: str, co: dict, open_token, closed_token, *, paid: bool = False) -> bool:
+        """Did the buyer's principal authorize this very checkout? (AP2 chain, signed by the buyer's own key.)
+        ``paid``: the escrow holds the money for it, so whether the quote is still open no longer matters."""
         try:
-            verify_checkout_chain(open_token, closed_token, merchant=self.did)
+            verify_checkout_chain(open_token, closed_token, merchant=self.did, any_age=paid)
             agent = (jws_decode_unverified(open_token)[1].get("cnf") or {}).get("kid")
             return jws_decode_unverified(closed_token)[1]["checkout_jwt"] == checkout_token and agent == co["buyer"]
         except Exception:  # noqa: BLE001
@@ -613,7 +615,7 @@ class MerchantAgent(AgoraAgent):
         """Why an order whose money is in escrow cannot be filled, or None. No awaits: what this finds true
         is still true when the caller takes the stock."""
         if not (neg is not None and neg.get("accepted") == co_token) and not self._mandate_covers(
-                co_token, co, data.get("openCheckoutMandate"), data.get("checkoutMandate")):
+                co_token, co, data.get("openCheckoutMandate"), data.get("checkoutMandate"), paid=True):
             return "not accepted under the buyer's mandate"
         if self._filled_quotes.get(checkout_hash(co_token), escrow_id) != escrow_id:
             return "this quote was already filled"
@@ -632,11 +634,18 @@ class MerchantAgent(AgoraAgent):
         the mandate chain that authorizes it), not what this agent happens to remember of the negotiation.
         A negotiation that expired, was pushed out of a full table or was lost in a restart must not leave a
         buyer's money stranded, so this also works as a fresh request outside any task. An order is filled
-        once per escrow contract and once per signed quote; asked again, the same fulfilment is returned."""
+        once per escrow contract and once per signed quote; asked again, the same fulfilment is returned.
+
+        An order goes through two recorded steps. *Taken*: the money is held for us, the goods are off the
+        shelf, nothing is shipped yet. *Filled*: we hold the proof of delivery. In between the carrier is
+        asked, whose answer can get lost, and this process can die; an order that is taken and not filled is
+        finished later (``_finish_order``), by the buyer asking again or at our next tick."""
         step = self.signed_step(data, "agora.funded")
         eid = str(step.get("escrowId"))
         neg = self.negotiations.pop(ctx.task["id"], None) if ctx.task is not None else None
         if eid in self._orders:
+            if self._orders[eid]["buyer"] == step["by"]:
+                await self._finish_order(eid)
             return await self._hand_over(eid, step["by"], handle)
         co_token = data.get("checkout") or (neg or {}).get("checkout") or ""
         co = verify_checkout_signature(co_token)   # ours whatever its age: the escrow took it while it was valid
@@ -670,49 +679,123 @@ class MerchantAgent(AgoraAgent):
             await handle.reject(reply({"type": "agora.error",
                                        "error": f"{why}: the escrow was cancelled and refunds the payer"}))
             return None
-        item = co["lineItems"][0]
-        listing: Listing = self.listings[self.sku_of_offer[item["offerId"]]]
-        qty, quote = item["quantity"], checkout_hash(co_token)
-        if listing.kind == PHYSICAL:
-            listing.inventory -= qty  # stock leaves the shelf only against money in escrow
-        # goods are on their way once the carrier has them; so is a scammer's bait. Honest content is handed
-        # over only when the escrow has it on record.
-        self._orders[eid] = order = {"buyer": co["buyer"], "fulfil": None, "noted": False,
-                                     "free": listing.kind == PHYSICAL or not listing.honest,
-                                     "sku": listing.sku, "qty": qty}
-        self._filled_quotes[quote] = eid
+        self._take_order(eid, co_token, co)
         await handle.working()
         self.own_task(handle.task["id"], co["buyer"])
-        try:
-            fulfil = await self.fulfil(listing, co_token, co)
-        except Exception:
-            if listing.kind == PHYSICAL:
-                listing.inventory += qty
-            self._orders.pop(eid, None)
-            self._filled_quotes.pop(quote, None)
-            await self._cancel_escrow(escrow, eid, "could not ship")
-            raise
+        await self._fill_order(eid)
+        if eid not in self._orders:
+            raise ProtocolError("could not ship: the escrow was cancelled and refunds the payer")
+        return await self._hand_over(eid, co["buyer"], handle)
+
+    # ---- an order, step by step
+    def _take_order(self, eid: str, co_token: str, co: dict) -> None:
+        """Stock leaves the shelf only against money in escrow, and the order goes on record with it."""
+        item = co["lineItems"][0]
+        listing: Listing = self.listings[self.sku_of_offer[item["offerId"]]]
+        # goods are on their way once the carrier has them; so is a scammer's bait. Honest content is handed
+        # over only when the escrow has it on record.
+        order = {"buyer": co["buyer"], "checkout": co_token, "escrow": co["escrow"], "sku": listing.sku, "qty": item["quantity"],
+                 "fulfil": None, "noted": False, "free": listing.kind == PHYSICAL or not listing.honest}
+        self.note("order_taken", {"id": eid, "order": order})
+        self.order_taken(eid, order)
+
+    def order_taken(self, eid: str, order: dict) -> None:
+        listing = self.listings.get(order["sku"])
+        if listing is not None and listing.kind == PHYSICAL:
+            listing.inventory -= order["qty"]
+        self._orders[eid] = order
+        self._filled_quotes[checkout_hash(order["checkout"])] = eid
+
+    def order_undone(self, eid: str) -> None:
+        """Nothing was shipped and nothing will be: the goods are on the shelf again."""
+        order = self._orders.pop(eid)
+        self._filled_quotes.pop(checkout_hash(order["checkout"]), None)
+        listing = self.listings.get(order["sku"])
+        if listing is not None and listing.kind == PHYSICAL:
+            listing.inventory += order["qty"]
+
+    def order_filled(self, eid: str, fulfil: dict) -> None:
+        order = self._orders[eid]
         order["fulfil"] = fulfil
+        self.unsettled[eid] = {"escrow": order["escrow"], "proof": fulfil.get("delivery") or fulfil.get("content"),
+                               "claimableAt": None}
+        co = jws_decode_unverified(order["checkout"])[1]
+        self.sold_units[co["lineItems"][0]["category"]] += order["qty"]
+        self.metrics.inc("orders")
+        self.metrics.inc("units_sold", order["qty"])
+        self.metrics.inc("revenue_gross", co["total"]["amount"])
+
+    async def _fill_order(self, eid: str, *, only_if_shipped: bool = False) -> bool:
+        """Have the goods of a taken order shipped, or make its content. Afterwards the order is filled, or it
+        is undone and the buyer has its money back (the carrier said no), or it stays as it is (the carrier did
+        not answer: the parcel may be on its way, and asking again never sends a second one).
+
+        ``only_if_shipped``: only find out whether it went out. Returns whether that is known now."""
+        order = self._orders[eid]
+        if order["fulfil"] is not None or order.get("busy"):
+            return False
+        order["busy"] = True
+        try:
+            listing = self.listings.get(order["sku"])
+            if listing is None:
+                raise Refused("this seller no longer has the item")
+            fulfil = await self.fulfil(listing, order["checkout"], eid, only_if_shipped=only_if_shipped)
+        except Refused:
+            self.note("order_undone", {"id": eid})
+            self.order_undone(eid)
+            if order["escrow"] in self.escrows:
+                await self._cancel_escrow(self.escrows[order["escrow"]], eid, "could not ship")
+            return True
+        except Exception:  # noqa: BLE001
+            self.metrics.inc("shipping_unanswered")
+            return False
+        finally:
+            order.pop("busy", None)
+        if fulfil is None:
+            return True
+        self.note("order_filled", {"id": eid, "fulfil": fulfil})
+        self.order_filled(eid, fulfil)
         if len(self._orders) > 5000:   # remember recent orders only, and every order that is not paid out yet
             for old in list(self._orders)[:1000]:
                 if self._orders[old]["fulfil"] is not None and old not in self.unsettled:
                     del self._orders[old]
             self._filled_quotes = {q: e for q, e in self._filled_quotes.items() if e in self._orders}
-        self.metrics.inc("orders")
-        self.metrics.inc("units_sold", qty)
-        self.sold_units[listing.category] += qty
-        self.metrics.inc("revenue_gross", st["amount"])
-        self.unsettled[eid] = {"escrow": escrow.did, "proof": fulfil.get("delivery") or fulfil.get("content"),
-                               "claimableAt": None}
-        return await self._hand_over(eid, co["buyer"], handle)
+        return True
+
+    async def _finish_order(self, eid: str) -> None:
+        """An order was taken and something came between: see it through. If it was shipped, its receipt is all
+        that is missing. If not, it is shipped now, provided the escrow holds the money and will go on holding
+        it long enough; otherwise it is called off."""
+        order = self._orders.get(eid)
+        escrow = self.escrows.get(order["escrow"]) if order else None
+        if order is None or order["fulfil"] is not None or order.get("busy") or escrow is None:
+            return
+        listing = self.listings.get(order["sku"])
+        if listing is not None and listing.kind == PHYSICAL:
+            if not await self._fill_order(eid, only_if_shipped=True) or eid not in self._orders or order["fulfil"] is not None:
+                return
+        try:
+            st = self.status_data(await self.send(escrow.rpc_url, {"type": "agora.escrow.status", "escrowId": eid}),
+                                  "agora.escrow.status")
+        except Exception:  # noqa: BLE001
+            return
+        if st is None or st["status"] == "settling" or eid not in self._orders:
+            return
+        if st["status"] == "released" or (st["status"] == "funded" and clock.now() < st.get("reclaimableAt", 0.0) - 1800):
+            await self._fill_order(eid)
+            return
+        self.note("order_undone", {"id": eid})
+        self.order_undone(eid)
+        if st["status"] == "funded":
+            await self._cancel_escrow(escrow, eid, "too late to deliver")
 
     async def _hand_over(self, eid: str, asker: str, handle) -> dict | None:
         """Give the buyer of a filled order what it bought. First the escrow gets the proof of delivery:
         from then on the buyer cannot take the money back for non-delivery, and if it never confirms, we can
         claim the money after the escrow's waiting time."""
-        order = self._orders[eid]
-        if order["buyer"] != asker:
-            raise ProtocolError("not the buyer of this order")
+        order = self._orders.get(eid)
+        if order is None or order["buyer"] != asker:
+            raise ProtocolError("not an order of this buyer")
         if order["fulfil"] is None:
             return reply({"type": "agora.error", "error": "this order is being filled"})
         if not order["noted"]:
@@ -725,12 +808,24 @@ class MerchantAgent(AgoraAgent):
                               artifacts=[make_artifact([data_part(order["fulfil"])], name="fulfilment")])
         return None
 
-    async def fulfil(self, listing: Listing, checkout_token: str, co: dict) -> dict:
+    async def fulfil(self, listing: Listing, checkout_token: str, eid: str, *, only_if_shipped: bool = False) -> dict | None:
+        """Hand the goods to the carrier (or make the content) and return the proof. Raises Refused if the
+        carrier will not take them; any other exception means we do not know. ``only_if_shipped``: None if
+        they were not shipped before."""
+        co = jws_decode_unverified(checkout_token)[1]   # our own, checked when the order was taken
         if listing.kind == PHYSICAL:
-            order = sign_instruction(self.key, {"type": "agora.ship-order", "checkout": checkout_token})
-            res = await self.send(self.logistics.rpc_url, {"type": "agora.ship", "order": order})
-            d = self.status_data(res, "agora.delivery")
-            return {"type": "agora.fulfilment", "kind": PHYSICAL, "delivery": d["delivery"]}
+            order = {"type": "agora.ship-order", "checkout": checkout_token, "escrowId": eid}
+            if only_if_shipped:
+                order["onlyIfShipped"] = True
+            res = await self.send(self.logistics.rpc_url, {"type": "agora.ship", "order": sign_instruction(self.key, order)})
+            d = self.status_data(res) or {}
+            if d.get("type") == "agora.delivery":
+                return {"type": "agora.fulfilment", "kind": PHYSICAL, "delivery": d["delivery"]}
+            if d.get("type") == "agora.delivery.none" and only_if_shipped:
+                return None
+            if d.get("type") == "agora.error":
+                raise Refused(str(d.get("error")))
+            raise ProtocolError("the carrier's answer makes no sense")
         delivered = listing.content if listing.honest else (listing.bait_content or "")
         token = make_content(self.key, offer_id=co["lineItems"][0]["offerId"], content=delivered or "",
                              buyer=co["buyer"])
@@ -769,6 +864,8 @@ class MerchantAgent(AgoraAgent):
         A settled order is closed here; if the goods came back they go back on the shelf. For the others the
         delivery is registered if that failed before, and the money is claimed once the escrow's waiting
         time is over and the buyer has neither confirmed nor disputed. Returns how many were claimed."""
+        for eid in [e for e, o in self._orders.items() if o["fulfil"] is None]:
+            await self._finish_order(eid)
         claimed, ask = 0, defaultdict(list)
         for eid, u in list(self.unsettled.items()):
             known = next((e[0] for st in ("released", "refunded", "cancelled")

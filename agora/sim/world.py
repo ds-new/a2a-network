@@ -1007,7 +1007,7 @@ class World:
         prod = await self._gather([step() for step in self.sell_steps])     # every sell drive
         await self._gather([a.gossip_round(fanout=2) for a in self.agents])
         for a in (self.bank, self.logistics, *self.escrows):   # the others do this in their own step
-            a.housekeeping()
+            await a.upkeep()
         reports = await self._gather([b.step() for b in self.buy_faces])    # every buy drive
         self._log_deals(r, reports)
         new_labels = [lab for lb in self.labelers for lab in await lb.analyze()]

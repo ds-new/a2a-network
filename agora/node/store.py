@@ -6,15 +6,22 @@
     objects.jsonl   every signed object the agent accepted, one JSON string per line, appended as it
                     arrives; replayed through ObjectStore.add (which verifies again) at start.
     state.json      snapshot of what is not a signed object: needs, decisions, stock, prices, balances.
+                    Written once per tick and at exit.
+    ahead.jsonl     what has happened since that snapshot and must not be lost with the process: money that
+                    moved, orders paid for, goods that left the shelf. Appended the moment it happens, before
+                    anyone outside hears of it; emptied by the next snapshot.
     local.json      where the node listens (A2A and local API URLs, DID, pid); no secrets.
 
 Every whole-file write is atomic (temporary file in the same directory, fsync, rename) so a crash
-leaves the previous version, never half of one.
+leaves the previous version, never half of one. A node that is killed at any moment comes back with the last
+snapshot plus the log; what it was in the middle of is finished by the protocol, whose steps can be repeated
+(docs/NODE.md, "being killed").
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import os
 import secrets
 import tempfile
@@ -26,10 +33,13 @@ from typing import Any
 from .. import clock
 from ..mind.profile import Need
 
+log = logging.getLogger("agora.node")
+
 IDENTITY = "identity.json"
 TOKEN = "local_token"
 OBJECTS = "objects.jsonl"
 STATE = "state.json"
+AHEAD = "ahead.jsonl"
 LOCAL = "local.json"
 
 
@@ -52,6 +62,13 @@ def atomic_write(path: Path, text: str, mode: int = 0o600) -> None:
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, path)
+        d = os.open(path.parent, os.O_RDONLY)   # and the new name itself: after this, the old version is history
+        try:
+            os.fsync(d)
+        except OSError:  # pragma: no cover  (some file systems do not do this for a directory)
+            pass
+        finally:
+            os.close(d)
     except BaseException:
         try:
             os.unlink(tmp)
@@ -191,6 +208,74 @@ class ObjectJournal:
             self._f = None
 
 
+# --------------------------------------------------------------------------- what cannot wait for the next snapshot
+
+
+class WriteAhead:
+    """An append-only log of what changed since the last snapshot. Each entry is numbered; the snapshot says up to
+    which number it includes, so it does not matter whether a crash comes before or after the log is emptied."""
+
+    def __init__(self, state_dir: Path, *, durable: bool = False):
+        """``durable``: wait for the disk after every entry. Without it an entry survives the death of the
+        process and not a power cut; a node that keeps other people's money should have it on."""
+        self.path = ensure_dir(state_dir) / AHEAD
+        self.durable = durable
+        self.seq = 0            # number of the last entry
+        self.pending = 0        # entries since the last snapshot
+        self._fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
+        self._size = os.fstat(self._fd).st_size
+
+    def append(self, op: str, data: dict) -> None:
+        """Write one entry, or raise and leave the log as it was: the caller then does not do what it was about to."""
+        line = (json.dumps({"n": self.seq + 1, "op": op, "t": clock.now(), **data}, default=_jsonable) + "\n").encode()
+        try:
+            if os.write(self._fd, line) != len(line):
+                raise OSError("the log could not be written in full")
+            if self.durable:
+                os.fsync(self._fd)
+        except OSError:
+            os.ftruncate(self._fd, self._size)
+            raise
+        self._size += len(line)
+        self.seq += 1
+        self.pending += 1
+
+    def entries(self, after: int) -> list[dict]:
+        """What is in the log beyond entry ``after``. A last line that was not finished (the process died while
+        writing it) is cut off: nobody outside had been told of that one."""
+        out, good = [], 0
+        with open(self.path, "rb") as f:
+            for line in f:
+                try:
+                    e = json.loads(line)
+                    n = int(e["n"])
+                    if not line.endswith(b"\n"):
+                        break
+                except (ValueError, KeyError, TypeError):
+                    break
+                good += len(line)
+                self.seq = max(self.seq, n)
+                if n > after:
+                    out.append(e)
+        if good < self._size:
+            log.warning("%s: %d bytes at the end could not be read and were cut off", self.path, self._size - good)
+            os.ftruncate(self._fd, good)
+            self._size = good
+        self.seq = max(self.seq, after)
+        self.pending = len(out)
+        return out
+
+    def empty(self) -> None:
+        """Everything in it is in a snapshot now."""
+        os.ftruncate(self._fd, 0)
+        self._size = self.pending = 0
+
+    def close(self) -> None:
+        if self._fd >= 0:
+            os.close(self._fd)
+            self._fd = -1
+
+
 # --------------------------------------------------------------------------- runtime snapshot
 
 
@@ -211,6 +296,8 @@ def snapshot_buyer(b) -> dict:
         "mandates": {"checkout": b.open_checkout, "payment": b.open_payment},
         # orders paid into escrow and not settled yet: without these a restart would forget money that is owed back
         "open_orders": {eid: {k: v for k, v in o.items() if k != "busy"} for eid, o in b.open_orders.items()},
+        "invites": dict(b.invites), "decoys": list(b.decoys),
+        "social": b.social.state() if b.social is not None else None,
     }
 
 
@@ -241,6 +328,10 @@ def restore_buyer(b, s: dict) -> None:
     for did, c in s.get("producers", {}).items():
         b.memory.producers[did].update(c)
     b.open_orders.update(s.get("open_orders", {}))
+    b.invites.update(s.get("invites") or {})
+    b.decoys = list(s.get("decoys") or [])
+    if b.social is not None and s.get("social"):
+        b.social.restore(s["social"])
     # The bank counts spending per open payment mandate. Signing a new one at every start would give the
     # agent a fresh budget each restart, so the saved mandates are kept while they still say the same thing.
     m, now = s.get("mandates") or {}, clock.now()
@@ -250,11 +341,64 @@ def restore_buyer(b, s: dict) -> None:
         b.open_payment = m["payment"]
 
 
+def buyer_catches_up(b, e: dict) -> None:
+    """One entry of the log, applied to a buy drive that was restored from the snapshot before it."""
+    if e["op"] == "order":
+        b.open_orders.setdefault(e["id"], {}).update(e["set"])
+        n = e.get("need")
+        if n is not None and all(x.need_id != n["need_id"] for x in b.profile.needs):
+            b.profile.needs.append(Need(**n))
+    elif e["op"] == "order_over":
+        b.open_orders.pop(e["id"], None)
+        if e["status"] in ("completed", "refunded"):
+            b.memory.bought.add(e["offerId"])
+        need = next((n for n in b.profile.needs if n.need_id == e.get("need")), None)
+        if need is not None and need.status != "satisfied":
+            need.status = "satisfied" if e["status"] == "completed" else "open"
+            need.satisfied_by = e["offerId"] if e["status"] == "completed" else None
+
+
+def catch_up(agent, entries: list[dict]) -> None:
+    """Bring an agent that was restored from its snapshot to where its process was when it died."""
+    from ..agents.infra import BankAgent, EscrowAgent, LogisticsAgent  # noqa: PLC0415
+
+    buyer, seller = (getattr(agent, "buyer", None), getattr(agent, "seller", None))
+    if buyer is None and seller is None:   # an agent with one drive is that drive
+        buyer = agent if hasattr(agent, "open_orders") else None
+        seller = agent if hasattr(agent, "listings") else None
+    for e in entries:
+        if isinstance(agent, BankAgent):
+            bank_catches_up(agent, e)
+        elif isinstance(agent, EscrowAgent):
+            escrow_catches_up(agent, e)
+        elif isinstance(agent, LogisticsAgent):
+            carrier_catches_up(agent, e)
+        else:
+            if buyer is not None:
+                buyer_catches_up(buyer, e)
+            if seller is not None:
+                seller_catches_up(seller, e)
+    if buyer is not None:
+        needs_wait_for_their_orders(buyer)
+
+
+def needs_wait_for_their_orders(b) -> None:
+    """After a restart: a need whose order is paid and not closed is not ordered a second time."""
+    waiting = {(o.get("ctx") or {}).get("need") for o in b.open_orders.values() if not o.get("gaveUp")}
+    for n in b.profile.needs:
+        if n.status in ("open", "pending"):
+            n.status = "pending" if n.need_id in waiting else "open"
+
+
 def snapshot_seller(m) -> dict:
     return {
         "stock": _counter_dict(m.stock), "input_cost": dict(m.input_cost), "price_factor": dict(m.price_factor),
         "batches": _counter_dict(m.batches), "sold_units": _counter_dict(m.sold_units),
-        "listings": {sku: asdict(lst) for sku, lst in m.listings.items()},
+        "listings": {sku: asdict(lst) for sku, lst in m.listings.items()}, "consumer_stats": [[*k, _counter_dict(v)] for k, v in m.consumer_stats.items()],
+        "crowded": {d: list(x) for d, x in m.crowded.items()}, "tick_no": m.tick_no,
+        "feedback_from": sorted([list(x) for x in m._feedback_from]), "last_markdown": dict(m.last_markdown),
+        "subscriber_cards": dict(m.subscriber_cards),
+        "advice": [[*k, v] for k, v in m.advice.items()],
         "offers": {sku: tok for sku, (tok, _) in m.offer_of_sku.items()},
         "proposed": sorted([list(x) for x in m.proposed]), "blocked_by": sorted(m.blocked_by),
         "subscribers": dict(m.subscribers), "answered_intents": sorted(m.answered_intents),
@@ -262,7 +406,7 @@ def snapshot_seller(m) -> dict:
         # delivered, not yet paid out: kept so the money can be claimed if the buyer never confirms; and the
         # orders already filled, so that one paid order is never filled twice after a restart
         "unsettled": dict(m.unsettled),
-        "orders": {eid: o for eid, o in m._orders.items() if o["fulfil"] is not None},
+        "orders": {eid: {k: v for k, v in o.items() if k != "busy"} for eid, o in m._orders.items()},
         "filled_quotes": dict(m._filled_quotes),
     }
 
@@ -293,36 +437,109 @@ def restore_seller(m, s: dict) -> None:
     m.unsettled.update(s.get("unsettled", {}))
     m._orders.update(s.get("orders", {}))
     m._filled_quotes.update(s.get("filled_quotes", {}))
+    for did, cat, v in s.get("consumer_stats", []):
+        m.consumer_stats[(did, cat)].update(v)
+    m.crowded.update({d: (int(x[0]), int(x[1])) for d, x in s.get("crowded", {}).items()})
+    m.tick_no = int(s.get("tick_no", 0))
+    m._feedback_from |= {tuple(x) for x in s.get("feedback_from", [])}
+    m.last_markdown.update(s.get("last_markdown", {}))
+    m.subscriber_cards.update(s.get("subscriber_cards", {}))
+    m.advice.update({(p, c): v for p, c, v in s.get("advice", [])})
+
+
+def seller_catches_up(m, e: dict) -> None:
+    from ..agents.merchant import Listing  # noqa: PLC0415
+    from ..crypto import jws_decode_unverified  # noqa: PLC0415
+
+    if e["op"] == "published":
+        sku, payload = e["listing"]["sku"], jws_decode_unverified(e["offer"])[1]
+        m.listings[sku] = Listing(**e["listing"])
+        m.offer_of_sku[sku] = (e["offer"], payload)
+        m.sku_of_offer[payload["offerId"]] = sku
+        m.stock.clear()
+        m.stock.update(e["stock"])
+    elif e["op"] == "order_taken":
+        m.order_taken(e["id"], e["order"])
+    elif e["op"] == "order_undone":
+        m.order_undone(e["id"])
+    elif e["op"] == "order_filled":
+        m.order_filled(e["id"], e["fulfil"])
+    elif e["op"] == "order_over" and e.get("purpose") == "input" and e["status"] == "completed":
+        m.stock[e["category"]] += int(e["units"])   # an input that was bought; the next entry has the exact figures
+        m.input_cost.setdefault(e["category"], float(e["unitPrice"]))
+    elif e["op"] == "inputs":
+        m.stock.clear()
+        m.stock.update(e["stock"])
+        m.input_cost.update(e["cost"])
 
 
 def snapshot_bank(bank) -> dict:
     return {"balances": {k: round(v, 6) for k, v in bank.balances.items()},
-            "spent": {k: round(v, 6) for k, v in bank.spent.items() if v}, "nonces": sorted(bank._nonces)}
+            "spent": {k: round(v, 6) for k, v in bank.spent.items() if v}, "done": dict(bank.done)}
 
 
 def restore_bank(bank, s: dict) -> None:
     bank.balances = defaultdict(float, {k: float(v) for k, v in s.get("balances", {}).items()})
     bank.spent = defaultdict(float, {k: float(v) for k, v in s.get("spent", {}).items()})
-    bank._nonces = set(s.get("nonces", []))
+    bank.done.update(s.get("done", {}))
+
+
+def bank_catches_up(bank, e: dict) -> None:
+    if e["op"] == "paid":
+        bank.apply(e["moves"])
 
 
 def snapshot_escrow(esc) -> dict:
     # the receipts already acted on are part of the escrow's books: forgetting them would let an old
     # receipt be "returned" a second time out of other customers' money
-    return {"contracts": esc.contracts, "receipts": sorted(esc._receipts)}
+    return {"contracts": esc.contracts, "receipts": dict(esc._receipts), "books": esc.books, "seq": esc._seq}
 
 
 def restore_escrow(esc, s: dict) -> None:
     from ..protocol.schema import checkout_hash  # noqa: PLC0415
 
     esc.contracts.update(s.get("contracts", {}))
-    esc._receipts |= set(s.get("receipts", []))
+    old = s.get("receipts", {})
+    esc._receipts.update(old if isinstance(old, dict) else dict.fromkeys(old, clock.now()))   # (v0.3 kept no dates)
+    esc.books.update(s.get("books", {}))
+    esc._seq = int(s.get("seq", 0))
+    if "books" not in s:             # written by v0.3: count the contracts that are still there
+        for eid in sorted((e for e, c in esc.contracts.items() if c["status"] in CLOSED),
+                          key=lambda e: esc.contracts[e].get("settled_at") or 0.0):
+            esc.contracts[eid]["seq"] = esc._seq + 1
+            esc.enter_in_books(eid)
     for eid, c in esc.contracts.items():
         for field in ("funded_at", "locked_at", "delivered_at", "proof"):
             c.setdefault(field, None)
         esc._by_checkout[checkout_hash(c["checkout"])] = eid
         if c["status"] == "open":
             esc._unpaid[eid] = None
+    esc._closed = sorted((c["seq"], eid) for eid, c in esc.contracts.items() if c.get("seq"))
+
+
+CLOSED = ("released", "refunded", "cancelled")
+
+
+def escrow_catches_up(esc, e: dict) -> None:
+    from ..protocol.schema import checkout_hash  # noqa: PLC0415
+
+    if e["op"] == "receipt":
+        esc._receipts[e["id"]] = e["t"]
+    elif e["op"] == "contract":
+        eid, new = e["id"], e["set"]
+        c = esc.contracts.setdefault(eid, {})
+        c.update(new)
+        esc._by_checkout[checkout_hash(c["checkout"])] = eid
+        if e.get("receipt"):
+            esc._receipts[e["receipt"]] = e["t"]
+        if c["status"] == "open":
+            esc._unpaid[eid] = None
+        else:
+            esc._unpaid.pop(eid, None)
+        if new.get("status") in CLOSED:
+            esc.enter_in_books(eid)
+        if new.get("complaint") is not None:
+            esc.enter_complaint(eid)
 
 
 def snapshot_carrier(carrier) -> dict:
@@ -330,7 +547,25 @@ def snapshot_carrier(carrier) -> dict:
 
 
 def restore_carrier(carrier, s: dict) -> None:
-    carrier.shipped.update(s.get("shipped", {}))
+    carrier.shipped.update({h: x for h, x in s.get("shipped", {}).items() if isinstance(x, dict)})
+    carrier._to_tell.update({h: None for h, x in carrier.shipped.items() if not x.get("told", True)})
+
+
+def carrier_catches_up(carrier, e: dict) -> None:
+    if e["op"] == "parcel":
+        p = carrier.shipped.setdefault(e["hash"], {})
+        p.update(e["set"])
+        if not p.get("told", True):   # (if the escrow knows already, telling it again does no harm)
+            carrier._to_tell[e["hash"]] = None
+
+
+def snapshot_labeler(lab) -> dict:
+    return {"read_upto": dict(lab._read_upto), "issued": [[*k, t] for k, t in lab._issued.items()]}
+
+
+def restore_labeler(lab, s: dict) -> None:
+    lab._read_upto.update({d: int(n) for d, n in s.get("read_upto", {}).items()})
+    lab._issued.update({(m, label): float(t) for m, label, t in s.get("issued", [])})
 
 
 def snapshot_replay_guard(agent) -> dict:
@@ -354,5 +589,6 @@ def restore_ledgers(agent, saved: list[dict]) -> None:
 
 __all__ = ["atomic_write", "write_json", "read_json", "ensure_dir", "load_or_create_identity", "load_or_create_token",
            "ObjectJournal", "snapshot_buyer", "restore_buyer", "snapshot_seller", "restore_seller",
-           "snapshot_bank", "restore_bank", "snapshot_escrow", "restore_escrow", "IDENTITY", "TOKEN", "OBJECTS",
-           "STATE", "LOCAL"]
+           "snapshot_bank", "restore_bank", "snapshot_escrow", "restore_escrow", "WriteAhead", "bank_catches_up",
+           "escrow_catches_up", "carrier_catches_up", "buyer_catches_up", "seller_catches_up",
+           "needs_wait_for_their_orders", "IDENTITY", "TOKEN", "OBJECTS", "STATE", "AHEAD", "LOCAL"]

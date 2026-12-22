@@ -281,11 +281,12 @@ def test_the_carrier_signs_a_return_only_for_a_parcel_it_delivered_that_came_bac
                                                                                    "checkout": other["checkout"]})}
         came_back["answer"] = True
         assert alice.status_data(await alice.send(w.carrier.rpc_url, unshipped))["type"] == "agora.error"
-        # the parcel does come back: one receipt, once
+        # the parcel does come back: one return, and one receipt for it however often it is asked for (the answer
+        # may have got lost on the way)
         first = alice.status_data(await alice.send(w.carrier.rpc_url, order))
         again = sign_instruction(alice.key, {"type": "agora.return-order", "checkout": neg["checkout"]})
         second = alice.status_data(await alice.send(w.carrier.rpc_url, {"type": "agora.return", "order": again}))
-        assert first["type"] == "agora.delivery" and second["type"] == "agora.error"
+        assert first["type"] == second["type"] == "agora.delivery" and first["delivery"] == second["delivery"]
         assert w.carrier.metrics.counters["returns"] == 1
     run(scenario)
 

@@ -539,7 +539,7 @@ def test_the_escrow_refuses_an_order_outside_the_principals_mandate(monkeypatch)
         assert honest["status"] == "rejected"                 # an honest seller checks the mandate itself
 
         # a seller in league with a compromised buying agent skips its own check ...
-        def wave_through(open_token, closed_token, *, merchant):
+        def wave_through(open_token, closed_token, *, merchant, any_age=False):
             from agora.crypto import jws_decode_unverified
             from agora.protocol.schema import verify_checkout
             op, cp = jws_decode_unverified(open_token)[1], jws_decode_unverified(closed_token)[1]

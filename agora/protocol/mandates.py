@@ -117,14 +117,15 @@ def _constraint(p: dict, ctype: str) -> dict | None:
     return next((c for c in p.get("constraints", []) if c.get("type") == ctype), None)
 
 
-def verify_checkout_chain(open_token: str, closed_token: str, *, merchant: str) -> tuple[str, dict]:
-    """Merchant-side check. Returns (principal DID, checkout payload)."""
+def verify_checkout_chain(open_token: str, closed_token: str, *, merchant: str, any_age: bool = False) -> tuple[str, dict]:
+    """Merchant-side check. Returns (principal DID, checkout payload). ``any_age``: the quote may have expired
+    meanwhile (the escrow took the order, and the money, while it was valid)."""
     op = _verify(open_token, VCT_OPEN_CHECKOUT)
     agent_did = (op.get("cnf") or {}).get("kid")
     cp = _verify(closed_token, VCT_CHECKOUT, expected_kid=agent_did)
     if text_hash(cp["checkout_jwt"]) != cp["checkout_hash"]:
         raise MandateError("checkout_hash mismatch")
-    checkout = verify_checkout(cp["checkout_jwt"], merchant=merchant)
+    checkout = verify_checkout(cp["checkout_jwt"], merchant=merchant, any_age=any_age)
     allowed = _constraint(op, "checkout.allowed_merchants")
     if allowed and merchant not in allowed["allowed"]:
         raise MandateError("merchant not allowed by the open checkout mandate")
