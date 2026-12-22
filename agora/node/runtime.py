@@ -362,6 +362,7 @@ class Node:
         self.last_tick: dict = {}
         self.genesis: set[str] = set()
         self.announced_at = 0.0
+        self.compared_at = float("-inf")        # when this node last went round comparing notes with others
         self._servers: list[tuple[uvicorn.Server, asyncio.Task]] = []
         self.gate: Limits | None = None
         self.model = Model.of(cfg)
@@ -553,7 +554,9 @@ class Node:
         missing = [u for u in cfg.bootstrap if u != a.base_url and all(p.base_url != u for p in a.peers.values())]
         if missing:
             await part("bootstrapping", a.bootstrap(missing, pinned=True))   # bootstrap peers that were down at start
-        await part("gossip", a.gossip_round(fanout=cfg.gossip_fanout))
+        if time.monotonic() - self.compared_at >= cfg.gossip_seconds:
+            self.compared_at = time.monotonic()
+            await part("gossip", a.gossip_round(fanout=cfg.gossip_fanout))
         if b is not None:
             bought = await part("buying", a.buy_step() if isinstance(a, ProsumerAgent) else a.step())
             if bought is not None:

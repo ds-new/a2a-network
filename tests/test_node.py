@@ -236,6 +236,29 @@ def test_object_store_survives_restart(tmp_path):
     asyncio.run(scenario())
 
 
+def test_a_node_compares_notes_in_every_tick_or_as_often_as_it_is_told(tmp_path):
+    async def rounds(**agent) -> int:
+        d = doc("consumer")
+        d["agent"] |= agent
+        cfg = parse_config(d, base_dir=tmp_path)
+        node, n = Node(cfg, http=httpx.AsyncClient()), 0
+        node.agent = build_agent(cfg, identity=IDENT, services=fake_services())
+        node.announced_at = time.time()
+
+        async def gossip_round(fanout=2):
+            nonlocal n
+            n += 1
+        node.agent.gossip_round = gossip_round
+        for _ in range(4):
+            await node.tick()
+        assert node.tick_errors == 0
+        return n
+    assert asyncio.run(rounds(state_dir="a")) == 4
+    assert asyncio.run(rounds(state_dir="b", gossip_seconds=600)) == 1
+    with pytest.raises(ConfigError, match="gossip_seconds"):
+        parse_config({"agent": {**doc()["agent"], "gossip_seconds": -1}})
+
+
 def test_state_snapshot_round_trip(tmp_path):
     async def scenario():
         cfg = parse_config(doc("prosumer"), base_dir=tmp_path)

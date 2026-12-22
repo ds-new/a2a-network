@@ -213,6 +213,7 @@ class NodeConfig:
     bootstrap: list[str] = field(default_factory=list)
     tick_seconds: float = 2.0
     gossip_fanout: int = 3
+    gossip_seconds: float = 0.0      # ... no more often than this; 0: in every tick
     rng_seed: int = 0
     seed: str | None = None
     principal_seed: str | None = None
@@ -518,6 +519,7 @@ def parse_config(data: dict, *, base_dir: Path | None = None, source: Path | Non
         host=a.str("host", "127.0.0.1"), local_port=a.num("local_port", 0, lo=0, hi=65535, integer=True),
         bootstrap=[_url(f"agent.bootstrap[{i}]", u) for i, u in enumerate(a.strlist("bootstrap"))],
         tick_seconds=a.num("tick_seconds", 2.0, lo=0.0), gossip_fanout=a.num("gossip_fanout", 3, lo=1, integer=True),
+        gossip_seconds=a.num("gossip_seconds", 0.0, lo=0.0, hi=86400.0),
         rng_seed=a.num("rng_seed", 0, integer=True), seed=a.str("seed", None), principal_seed=a.str("principal_seed", None),
         service_wait_s=a.num("service_wait_s", 60.0, lo=0.0), announce_hours=a.num("announce_hours", 12.0, lo=0.01),
         public_url=_url("agent.public_url", u) if (u := a.str("public_url", None)) else None,
