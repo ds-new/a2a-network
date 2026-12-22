@@ -172,7 +172,7 @@
 | `agora.intent+jws` | `consumer` | `intentId`, `consumerUrl`, `text`, `kind`, `category`, `maxPrice`, `quantity`, `region`, `trade`, `expiresAt` |
 | `agora.endorsement+jws` | `endorser` | `endorsementId`, `offerId`, 根节点带 `offer`(令牌)，非根节点带 `parent`(上级背书令牌), `comment?` |
 | `agora.feedback+jws` | `from` | `to`, `offerId`, `decision`(accept/reject/purchased), `reasons[]`（第 5 节）, `at`；卖方只计入自己推过或答复过这张 Offer 的智能体发来的，同一智能体对同一张 Offer 的同一种 `decision` 只计一次 |
-| `agora.checkout+jws` | `merchant` | `checkoutId`, `buyer`, `lineItems[]`, `shipping{region, days, fee, carrier}`（信息为空）, `total`, `escrow`, `referral{bps,chain[]}`, `contentHash`, `payTo?`, `round`, `iat`, `exp` |
+| `agora.checkout+jws` | `merchant` | `checkoutId`, `buyer`, `lineItems[]`（`offerId`, `sku?`, `title`, `category`, `kind`, `quantity`, `unitPrice`）, `shipping{region, days, fee, carrier}`（信息为空）, `total`, `escrow`, `referral{bps,chain[]}`, `contentHash`, `payTo?`, `round`, `iat`, `exp` |
 | `agora.payment-receipt+jws` | `bank` | `transactionId`, `payer`, `payee`, `amount`, `currency`, `reference`, `at` |
 | `agora.delivery+jws` | `carrier` | `shipmentId`, `checkoutHash`, `merchant`, `buyer`, `status`(delivered/returned) |
 | `agora.content+jws` | `producer` | `offerId`, `buyer`, `content`, `contentHash` |
@@ -266,7 +266,9 @@
 
 经 gossip 交换的有 Offer、标签、求购、供给卡、`public` 的兴趣卡；背书、结算、评价只在声明需要它们的智能体之间交换（用图计算信誉的 X 技能要用）。收到的逐个验签；不在自己话题上的不收；一次给出 3 个以上无效对象的对端被移出名单。
 
-对象会离开：过期、被作者的新卡替换，或到了上限（每个作者、每个话题、每个类型各有上限，见 `agora/protocol/store.py`）。一个话题满了就只留最新的，并把「从哪个时间点起才收」告诉对方，免得对方反复送旧的。
+对象会离开：过期、被作者的新卡替换、被同一件货（`producer` + `sku`）的新 Offer 替换，或到了上限（每个作者、每个话题、每个类型各有上限，见 `agora/protocol/store.py`）。一个话题满了就只留最新的，并把「从哪个时间点起才收」告诉对方，免得对方反复送旧的。
+
+**一件货只有一个价。** 卖方改价就是给同一个 `sku` 发一张新 Offer，`createdAt` 晚的那张算数，旧的从对象库里走掉，再来也不收。背书和排队等着的提议说的是这件货，不是那个价：智能体给委托人看的是现价，下单用新 Offer，附上原来的背书，卖方照样付分成。没听说改价的买方拿着旧 Offer 来询价，卖方按现价报。没有 `sku` 的 Offer 各算各的。
 
 临时需要自己没有携带的东西，用 `agora.find` 去问。给卖方打分需要的成交记录，下单前向自己信任的托管方要（`agora.record`）。
 

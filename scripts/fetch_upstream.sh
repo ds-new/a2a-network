@@ -13,7 +13,7 @@ DEST="${1:-upstream}"
 mkdir -p "$DEST"
 
 REPOS=(
-  "x-algorithm      https://github.com/xai-org/x-algorithm          716b683178296a7b109de7c3b16273d7d2ebb040"
+  "x-algorithm      https://github.com/xai-org/x-algorithm          706805eb64838b32149655d53aad106794f71122"
   "the-algorithm    https://github.com/twitter/the-algorithm        c54bec0d4e029fe34926ef3258a86ccacc0d0182"
   "the-algorithm-ml https://github.com/twitter/the-algorithm-ml     b85210863f7a94efded0ef5c5ccf4ff42767876c"
   "a2a-spec         https://github.com/a2aproject/A2A               bdd9c9edfaeb11c33714fee059bd73c65ddda4d9"
@@ -60,7 +60,7 @@ Files the Python port follows most closely:
   a2a-spec/specification/a2a.proto, docs/specification.md -> agora/a2a/
   ap2/docs/ap2/specification.md, code/sdk/schemas/ap2/   -> agora/protocol/mandates.py
 
-What changed upstream between x-algorithm 9081b33 and 716b683 and what was ported: docs/UPSTREAM.md.
+What changed upstream since x-algorithm 9081b33 and what was ported: docs/UPSTREAM.md.
 
 Agents reach the ported X stack only as optional skills (x_rank, x_retrieve, x_safety,
 x_reputation, x_audience, x_for_you), wrapped in agora/skills/x_stack.py.

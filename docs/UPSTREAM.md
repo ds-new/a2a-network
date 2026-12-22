@@ -1,4 +1,6 @@
-# 上游同步记录：xai-org/x-algorithm 9081b33 → 716b683
+# 上游同步记录：xai-org/x-algorithm 9081b33 → 716b683 → 706805e
+
+第 1～7 节是 v0.3 时同步到 `716b683` 的记录，v0.4 又核对到 `706805e`，见第 8 节。
 
 - 旧固定版本：`9081b332f25634db1c3249ebd3d56fba332fd2e6`（2026-11-18）
 - 新固定版本：`716b683178296a7b109de7c3b16273d7d2ebb040`（2026-12-16）
@@ -138,3 +140,18 @@
 - **`oon_rescore_in_network_reposts`**：不改，沿用 home-mixer 本地回退打分的 false。这个网络里没有「网络内转发的网络外内容重新打分」对应的场景。
 - **互动资格标签不看严重度**：不改，与上游一致。
 - **两个新机制在仿真里不触发**：没有为此改仿真。这意味着本版的实验结果里，内容去重和互动资格过滤的效果是零，X 技能那一栏的数字只反映 `not_interested` 权重和原有流水线。
+
+## 8. v0.4：716b683 → 706805e（2026-12-18）
+
+上游几乎每天发一次快照，这之间有两次：173 个文件，+13098 −16517 行。逐项对过我们移植了的部分，**没有需要改的代码**，只把固定版本往前移：
+
+| 上游变化 | 和我们的关系 |
+|---|---|
+| `candidate-pipeline`、`xai-value-model`、`user-cred-v2`、`simclusters`、`visibility-filtering/rules/levels.rs`（首页规则列表） | 一行没变 |
+| `vm-ranker/params.rs`、`home-mixer/params/param.rs`：`PostUnexploredWeight` 0.015 → 0.02；`FutureTime5mWeight` 0 → 0.000225（只在 vm-ranker） | 对应的两个预测头我们没有移植（见第 3 节）。后一项的默认权重不再是 0，如果以后移植会话时长预测头，要一起带上 |
+| `previously_seen_posts_filter`：跨账号看过的，可以对关注的人豁免（默认不豁免） | 我们没有跨账号去重 |
+| `vm_ranker.rs`：转贴了别人视频的帖子，沿用原帖的视频质量标签 | 没有视频 |
+| `phoenix`：给回复排序的新结构（`recsys_reply_arch.py`）、几个可选的历史特征 | 默认不启用 |
+| `visibility-filtering` 的取数层重构、规则结构改名；`safety-label-source` 整个移走；`abuse-enforcement-service` 的执法流程 | 基础设施，和我们无关 |
+
+A2A 规范（`bdd9c9e`）和 AP2（`e1ea56d`）的主分支没有新提交。
