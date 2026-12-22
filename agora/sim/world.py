@@ -1230,7 +1230,7 @@ class World:
         for node in [n for n in self.both if self.buyer_role.get(n.did) in ("maker", "reviewer")][:3]:
             examples += [e for e in node.decision_log if e["action"] in ("buy", "produce", "propose")][-2:]
         return {
-            "config": asdict(replace(self.cfg, llm_client=None)), "agents": len(self.agents),
+            "config": asdict(replace(self.cfg, llm_client=None)), "agents": self.cfg.agents,
             "totals": {
                 "gmv": round(gmv, 2), "deals_completed": len(released), "deals_refunded": len(refunded),
                 "escrow_fees": round(sum(s["escrowFee"] for s in released), 2),
@@ -1405,10 +1405,11 @@ class World:
                     "max": round(v[-1], 1)} if v else {}
 
         per_role: dict[str, list[AgoraAgent]] = defaultdict(list)
-        for a in self.agents:
+        here = [a for a in self.agents if not self.meta.get(a.did, {}).get("gone")]   # (names that were given up are not agents)
+        for a in here:
             role = self.buyer_role.get(a.did) or self.meta.get(a.did, {}).get("role") or a.role
             per_role[role].append(a)
-        n = max(1, len(self.agents) * len(self.rounds))
+        n = max(1, self.cfg.agents * len(self.rounds))
         sent = sum(a.count("a2a_sent") for a in self.agents)
         size = sum(a.client.bytes_sent + a.client.bytes_received for a in self.agents)
         return {
@@ -1416,12 +1417,11 @@ class World:
             "kilobytes_per_agent_round": round(size / n / 1000, 1), "megabytes": round(size / 1e6, 1),
             "signatures_checked_per_agent_round": round(crypto.STATS["checked"] / n, 1),
             "distinct_objects": len(object_store.SHARED._items),
-            "objects_held": spread([sum(a.store._count.values()) for a in self.agents]),
+            "objects_held": spread([sum(a.store._count.values()) for a in here]),
             "objects_held_by_role": {r: round(statistics.fmean(sum(a.store._count.values()) for a in xs), 1)
                                      for r, xs in sorted(per_role.items())},
-            "peers": spread([len(a.peers) for a in self.agents]),
-            "gossip_objects_received_per_agent": round(sum(a.count("gossip_objects_received") for a in self.agents)
-                                                       / max(1, len(self.agents)), 1),
+            "peers": spread([len(a.peers) for a in here]),
+            "gossip_objects_received_per_agent": round(sum(a.count("gossip_objects_received") for a in self.agents) / self.cfg.agents, 1),
         }
 
     # ---- sections added in v0.3 ------------------------------------------------

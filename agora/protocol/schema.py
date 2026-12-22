@@ -153,7 +153,7 @@ def check_offer(p: dict) -> dict:
                or not _validity_ok(p, "createdAt", "expiresAt", "offer")
                or not is_text(p.get("producerUrl"), 500) or not is_text(p.get("category"), 80)
                or not is_text(p.get("title"), 300) or not is_text(p.get("description"), 20_000, empty=True)
-               or not is_texts(p.get("tags"), 30, 80)
+               or not is_texts(p.get("tags"), 30, 80) or ("sku" in p and not is_text(p["sku"], 200))
                or (p["kind"] == PHYSICAL and not is_texts(p["shipping"]["regions"], 300, 80))
                or (p["kind"] == INFORMATION and price["amount"] > 0 and not is_text(p.get("contentHash"), 100))
                or ("about" in p and not (is_text(p["about"].get("producer")) and is_text(p["about"].get("category"), 80)
@@ -413,7 +413,8 @@ def make_checkout(key: KeyPair, *, buyer: str, offer: dict, quantity: int, unit_
     payload = {
         "type": "agora.checkout", "checkoutId": ids.new_id(), "merchant": key.did, "buyer": buyer,
         "lineItems": [{"offerId": offer["offerId"], "title": offer["title"], "category": offer["category"],
-                       "kind": offer["kind"], "quantity": quantity, "unitPrice": unit_price}],
+                       "kind": offer["kind"], "quantity": quantity, "unitPrice": unit_price,
+                       **({"sku": offer["sku"]} if offer.get("sku") else {})}],
         "shipping": ({"region": region, "days": offer["shipping"]["days"], "fee": ship_fee, "carrier": carrier}
                      if offer["kind"] == PHYSICAL else None),
         "total": {"amount": round(subtotal + ship_fee, 2), "currency": offer["price"]["currency"]},

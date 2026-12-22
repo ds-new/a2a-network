@@ -119,6 +119,7 @@ class ConsumerRuleBrain:
                     it.source, it.meta["browsed"] = "search", True
                     obs["items"].append(it)
                     agent.browsed_at = obs["now"]
+        obs["items"][:] = self._dedupe([agent.as_on_sale_now(it) for it in obs["items"]])
         return decisions
 
     async def _decide_items(self, agent, items, needs, obs) -> list[Decision]:

@@ -20,8 +20,8 @@ from agora.agents.base import AgoraAgent, read_floors, read_want
 from agora.agents.infra import EscrowAgent, LabelerAgent
 from agora.crypto import KeyPair
 from agora.protocol.records import make_label, make_record, verify_record
-from agora.protocol.schema import (INFORMATION, PHYSICAL, ProtocolError, make_capability_card, make_feedback, make_intent,
-                                   make_interest_card, make_offer, make_signed, verify_capability_card, verify_feedback,
+from agora.protocol.schema import (INFORMATION, PHYSICAL, ProtocolError, endorsement_chain, make_capability_card, make_feedback,
+                                   make_intent, make_interest_card, make_offer, make_signed, verify_capability_card, verify_feedback,
                                    verify_intent, verify_interest_card, verify_offer)
 from agora.protocol.store import ObjectStore, label_topic, topic
 
@@ -35,9 +35,9 @@ def virtual_time():
     clock.set_clock(clock.Clock())
 
 
-def offer(who, category="coffee", title="beans", ttl=48.0, **kw):
+def offer(who, category="coffee", title="beans", ttl=48.0, price=10.0, **kw):
     return make_offer(KeyPair.from_seed(who), producer_url="http://x/a2a", kind=PHYSICAL, title=title, description="d",
-                      category=category, price=10.0, inventory=3, ship_regions=["SG"], ttl_hours=ttl, **kw)[0]
+                      category=category, price=price, inventory=3, ship_regions=["SG"], ttl_hours=ttl, **kw)[0]
 
 
 def card(who, cats=("coffee",), disclosure="public", ttl=72.0):
@@ -66,6 +66,94 @@ def test_a_newer_card_replaces_the_older_one_everywhere():
     clock.get_clock().advance(60)
     assert s.add(card("a", ("coffee",)))
     assert s.count("interest") == 1 and s.topics() == ["coffee"] and s.add(old) is None
+
+
+def test_an_article_is_on_sale_at_one_price():
+    """A seller that cuts a price publishes a new offer of the same article. The old one used to stay in every store
+    until it expired: a third of what people were shown had a price that was no longer true."""
+    dear = offer("shop", title="tea", sku="t1", price=30.0)
+    clock.get_clock().advance(60)
+    cheap = offer("shop", title="tea", sku="t1", price=25.0)
+    a, b = ObjectStore(), ObjectStore()
+    assert a.add(dear) and a.add(cheap) and b.add(cheap) and b.add(dear) is None     # whichever comes first
+    for s in (a, b):
+        assert [p["price"]["amount"] for _, p in s.offers.values()] == [25.0] and s.count("offer") == 1
+        assert s.current(verify_offer(dear)) == (cheap, verify_offer(cheap)) and s.current(verify_offer(cheap)) is None
+        assert s.on_sale(verify_offer(dear)["offerId"]) == s.on_sale(verify_offer(cheap)["offerId"]) == (cheap, verify_offer(cheap))
+        assert s.missing_from(s.holdings(None, ["offer"]), None, ["offer"]) == []
+    # another seller's article of that number is another article, and one without a number stands for itself
+    assert a.add(offer("other", title="tea", sku="t1")) and a.add(offer("shop", title="tea")) and a.add(offer("shop", title="tea 2"))
+    assert a.count("offer") == 4
+    clock.get_clock().advance(5 * DAY)
+    a.gc()
+    assert a.count("offer") == 0 and not a._article
+    for odd in (7, "", ["t1"], "x" * 201):
+        with pytest.raises(ProtocolError):
+            verify_offer(make_signed("offer", {**{k: v for k, v in verify_offer(cheap).items() if k != "offerId"}, "sku": odd},
+                                     KeyPair.from_seed("shop"), "offerId"))
+
+
+def test_a_price_that_was_cut_while_the_first_offer_waited():
+    """Both offers were sent; the person sees the one that holds, and the other does not count against the seller."""
+    async def scenario(w):
+        shop, alice = shop_of(w), w.person("alice", ["coffee"], funds=300.0)
+        await w.up()
+        await alice.share_card()
+        await w.gossip()
+        await shop.produce("coffee")
+        await shop.step()
+        clock.get_clock().advance(60)
+        assert len(alice.queue) == 1 and await shop.markdown("coffee") == 1
+        await shop.step()
+        waiting = [c.offer["price"]["amount"] for c in alice.queue]
+        assert len(waiting) == 2 and waiting[1] < waiting[0]
+        rep = await alice.step()
+        assert [s["offer"]["price"]["amount"] for s in rep["shown"]] == waiting[1:]
+        assert alice.memory.producers[shop.did]["proposed"] == 1 == alice.memory.producers[shop.did]["accepted"]
+    run(scenario)
+
+
+def test_a_recommendation_is_of_an_article_and_not_of_its_price():
+    """Ann recommends it at 30, it is cut twice on the way through Bob to Cat. She sees and pays today's price, and
+    the seller thanks both who passed it on. After a restart the seller still knows what its earlier offers were for."""
+    async def scenario(w):
+        shop, (ann, bob, cat) = shop_of(w), [w.person(n, ["coffee"], funds=300.0) for n in ("ann", "bob", "cat")]
+        await w.up()
+        for a, b in ((ann, bob), (bob, cat)):
+            assert await b.accept_invite(a.invite())
+            await b.share_card()
+        old = await shop.produce("coffee")
+        first = verify_offer(old)
+        assert await ann.forward(cand(shop.offer_of_sku[first["sku"]][0], "friend")) == 1
+
+        async def cut():
+            clock.get_clock().advance(9 * 3600)
+            assert await shop.markdown("coffee") == 1
+            tok, o = shop.offer_of_sku[first["sku"]]
+            for p in (ann, bob, cat):
+                p.store.add(tok)
+            return o
+        second = await cut()
+        (got,) = [bob.as_on_sale_now(c) for c in bob.queue]
+        assert got.offer == second and got.endorsers == [ann.did] and got.source == "friend"
+        assert bob.as_on_sale_now(got) is got and await bob.forward(got) == 1
+        third = await cut()
+        assert verify_offer(cat.queue[0].token) == first and third["price"]["amount"] < second["price"]["amount"] < first["price"]["amount"]
+        cat.profile.add_need(text="coffee", kind=PHYSICAL, category="coffee", max_price=40.0)
+        shop.sku_of_offer.clear()                                           # (as after a restart from an older snapshot)
+        shop.sku_of_offer[third["offerId"]] = first["sku"]
+        rep = await cat.step()
+        (deal,) = rep["purchases"]
+        assert deal["status"] == "completed" and deal["offerId"] == third["offerId"] and deal["amount"] <= third["price"]["amount"]
+        assert deal["referrers"] == 2 and w.bank.balances[ann.did] > 0 and w.bank.balances[bob.did] > 0
+        # somebody who has not heard of the cuts asks for the first offer, and gets it at today's price
+        rep = await bob.buy(cand(old), reservation=40.0)
+        assert rep["status"] == "completed" and rep["amount"] <= third["price"]["amount"]
+        # and what ann liked is recommended to a friend who asks as what it is now
+        ann.memory.record("reaction", offerId=first["offerId"], signal=0.9)
+        (item,) = ann.answer_friend_query({"by": bob.did, "need": {"category": "coffee", "kind": PHYSICAL}})
+        assert endorsement_chain(item["endorsement"])["offer"] == third
+    run(scenario)
 
 
 def test_one_author_cannot_fill_the_store_and_a_flood_pushes_out_the_flood():

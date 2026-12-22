@@ -523,14 +523,21 @@ class MerchantAgent(AgoraAgent):
                       "final": final, "accepted": accepted, "listPrice": offer["price"]["amount"]},
                      f"Quote: {offer['title']} x{neg['qty']} at {price:.2f}")
 
+    def article_of(self, x: dict) -> str | None:
+        """Which article is meant by an offer of ours, or by a line of a quote we signed? An article has had other offers
+        before the current one, and what was agreed on one of these counts, also if we do not remember it any more."""
+        sku = self.sku_of_offer.get(x["offerId"], x.get("sku"))
+        return sku if sku in self.listings else None
+
     async def on_rfq(self, ctx, data, handle):
         """A buyer asks for a price. The request is signed, so the buyer is who it says it is."""
         rfq = self.signed_step(data, "agora.rfq")
         buyer = rfq["by"]
         offer = verify_offer(data["offer"])
-        if offer["producer"] != self.did or offer["offerId"] not in self.sku_of_offer or rfq.get("offerId") != offer["offerId"]:
+        sku = self.article_of(offer) if offer["producer"] == self.did else None
+        if sku is None or rfq.get("offerId") != offer["offerId"]:
             raise ProtocolError("not my offer")
-        listing = self.listings[self.sku_of_offer[offer["offerId"]]]
+        listing = self.listings[sku]
         if listing.kind == INFORMATION and listing.list_price <= 0:
             await handle.reject(reply({"type": "agora.error", "error": "free: the content is in the offer"}))
             return None
@@ -571,7 +578,8 @@ class MerchantAgent(AgoraAgent):
         chain: list[str] = []
         if data.get("endorsement"):
             ch = endorsement_chain(data["endorsement"])
-            if ch["offer"]["offerId"] == offer["offerId"]:
+            if (ch["offer"]["offerId"] == offer["offerId"]      # or an offer of the same article, from before its price changed
+                    or ch["offer"]["producer"] == self.did and offer.get("sku") and ch["offer"].get("sku") == offer["sku"]):
                 chain = ch["endorsers"][-offer["referral"]["maxDepth"]:]
         escrow = next((self.escrows[d] for d in rfq.get("escrows", []) if d in self.escrows), None)
         if escrow is None:
@@ -676,7 +684,7 @@ class MerchantAgent(AgoraAgent):
         if self._filled_quotes.get(checkout_hash(co_token), escrow_id) != escrow_id:
             return "this quote was already filled"
         item = co["lineItems"][0]
-        sku = self.sku_of_offer.get(item["offerId"])
+        sku = self.article_of(item)
         if len(co["lineItems"]) != 1 or sku is None:
             return "unknown item"
         if self.listings[sku].kind == PHYSICAL and self.listings[sku].inventory < item["quantity"]:
@@ -747,7 +755,7 @@ class MerchantAgent(AgoraAgent):
     def _take_order(self, eid: str, co_token: str, co: dict) -> None:
         """Stock leaves the shelf only against money in escrow, and the order goes on record with it."""
         item = co["lineItems"][0]
-        listing: Listing = self.listings[self.sku_of_offer[item["offerId"]]]
+        listing: Listing = self.listings[self.article_of(item)]
         # goods are on their way once the carrier has them; so is a scammer's bait. Honest content is handed
         # over only when the escrow has it on record.
         order = {"buyer": co["buyer"], "checkout": co_token, "escrow": co["escrow"], "sku": listing.sku, "qty": item["quantity"],

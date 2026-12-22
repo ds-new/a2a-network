@@ -507,6 +507,7 @@ def snapshot_seller(m) -> dict:
         "subscriber_cards": dict(m.subscriber_cards),
         "advice": [[*k, v] for k, v in m.advice.items()],
         "offers": {sku: tok for sku, (tok, _) in m.offer_of_sku.items()},
+        "sku_of_offer": {o: sku for o, sku in m.sku_of_offer.items() if sku in m.listings},   # (an order can be for an earlier offer)
         "proposed": sorted([list(x) for x in m.proposed]), "blocked_by": sorted(m.blocked_by),
         "subscribers": dict(m.subscribers), "answered_intents": sorted(m.answered_intents),
         "feedback_stats": {k: _counter_dict(v) for k, v in m.feedback_stats.items()},
@@ -529,6 +530,7 @@ def restore_seller(m, s: dict) -> None:
     m.sold_units.update(Counter(s.get("sold_units", {})))
     m.selling_since.update(s.get("selling_since", {}))
     offers = s.get("offers", {})
+    m.sku_of_offer.update(s.get("sku_of_offer", {}))
     for sku, d in s.get("listings", {}).items():
         m.listings[sku] = Listing(**d)
         tok = offers.get(sku)

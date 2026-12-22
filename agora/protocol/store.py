@@ -10,7 +10,8 @@ v0.4: a node keeps what is of use to it, and only as long as it is.
   of someone's production, ``labels:<labeler>`` for moderation labels. Agents exchange objects topic by
   topic (see agents/base.py), so what a node stores and verifies grows with what it is interested in, not
   with the size of the network.
-* Objects go when they expire, when their author replaces them (cards), or when a limit is reached: per
+* Objects go when they expire, when their author replaces them (a card by a newer card, an offer by a newer offer
+  of the same article: a seller that cuts a price says so once), or when a limit is reached: per
   author, per topic, and per kind. Nothing here grows for ever. A full topic keeps its newest objects, so
   agents that carry the same topic end up holding much the same ones, and tell each other from which date on
   they still take more (``floors``).
@@ -192,6 +193,8 @@ class ObjectStore:
         self._held: dict[tuple[str, str], int] = defaultdict(int)               # (topic, class) -> how many
         self.floors: dict[tuple[str, str], float] = {}   # full (topic, class) -> objects issued before this are not taken
         self._by_author: dict[tuple[str, str], dict[str, None]] = defaultdict(dict)   # (kind, author) -> keys, oldest first
+        self._article: dict[tuple[str, str], Parsed] = {}   # (seller, its number for the article) -> the newest offer of it
+        self._was: dict[str, tuple[str, str]] = {}          # offer that was replaced -> the article it was for
         self._count: dict[str, int] = defaultdict(int)
         self._expiry: list[tuple[float, str, str]] = []
         self._seen: dict[bytes, None] = {}   # digests of tokens looked at lately, good or bad: not looked at twice
@@ -244,6 +247,16 @@ class ObjectStore:
                 if cur.issued >= o.issued:
                     return False
                 self._remove(cur)
+        article = (o.author, o.payload["sku"]) if o.kind == "offer" and o.payload.get("sku") else None
+        if article is not None and (cur := self._article.get(article)) is not None:
+            old = min((cur, o), key=lambda x: (x.issued, x.key))
+            if len(self._was) >= 5000:
+                for k in list(self._was)[:2500]:
+                    del self._was[k]
+            self._was[old.key] = article
+            if old is o:
+                return False       # its seller has said something newer about it
+            self._remove(cur)
         mine = self.known(o.author)
         cls = o.cls
         topics = [t for t in o.topics if mine or o.issued > self.floors.get((t, cls), 0.0)]
@@ -253,6 +266,8 @@ class ObjectStore:
         if o.kind == "offer":
             self.offers[o.key] = entry
             self.offers_by_producer[o.author].append(o.key)
+            if article is not None:
+                self._article[article] = o
         elif o.kind == "endorsement":
             self.endorsements[o.key] = entry
             self.endorsements_by_offer[p["offerId"]].append(o.key)
@@ -328,6 +343,8 @@ class ObjectStore:
         if o.kind == "offer":
             self.offers.pop(o.key, None)
             unlist(self.offers_by_producer, o.author)
+            if self._article.get((o.author, p.get("sku"))) is o:
+                del self._article[(o.author, p["sku"])]
         elif o.kind == "endorsement":
             self.endorsements.pop(o.key, None)
             unlist(self.endorsements_by_offer, p["offerId"])
@@ -439,6 +456,18 @@ class ObjectStore:
                 break
             out.append(o.token)
         return out
+
+    def current(self, offer: dict) -> tuple[str, dict] | None:
+        """The offer its seller has put in the place of this one since (at another price, most of the time), if any."""
+        cur = self._article.get((offer["producer"], offer.get("sku")))
+        return (cur.token, cur.payload) if cur is not None and (cur.issued, cur.key) > (offer["createdAt"], offer["offerId"]) else None
+
+    def on_sale(self, offer_id: str) -> tuple[str, dict] | None:
+        """The offer of this name; if it has been replaced, what is in its place."""
+        got = self.offers.get(offer_id)
+        if got is None and (cur := self._article.get(self._was.get(offer_id, ("", "")))) is not None:
+            got = (cur.token, cur.payload)
+        return got
 
     def topics(self) -> list[str]:
         return list(self._topics)

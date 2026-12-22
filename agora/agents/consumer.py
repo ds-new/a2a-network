@@ -28,7 +28,7 @@ import hashlib
 import json
 import math
 from collections import Counter, OrderedDict, defaultdict, deque
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Protocol
 
 import numpy as np
@@ -526,7 +526,7 @@ class ConsumerAgent(AgoraAgent):
         liked = [e["offerId"] for e in self.memory.events if e["kind"] == "reaction" and e.get("signal", 0) >= 0.8]
         items = []
         for oid in reversed(liked):
-            entry = self.store.offers.get(oid)
+            entry = self.store.on_sale(oid)
             if entry and entry[1]["category"] == need.get("category") and entry[1]["kind"] == need.get("kind") \
                     and entry[1]["expiresAt"] >= clock.now():
                 items.append({"endorsement": make_endorsement(self.key, offer_token=entry[0])})
@@ -685,7 +685,8 @@ class ConsumerAgent(AgoraAgent):
             # recommendation passed on six times.)
             self.metrics.inc("forwards_at_depth_limit")
             return 0
-        token = make_endorsement(self.key, offer_token=it.token, parent=parent)
+        # (a chain is about the offer it began with, also when the article has got another price since)
+        token = make_endorsement(self.key, offer_token=endorsement_chain(parent)["offerToken"] if parent else it.token, parent=parent)
         eid = verify_endorsement(token)["endorsementId"]
         await self.ingest([token])
         note = f"you list {cat} among your interests"
@@ -724,7 +725,13 @@ class ConsumerAgent(AgoraAgent):
                 times.popleft()
         if self.profile.attention_per_day is not None:
             self.profile.attention_per_tick = max(0, self.profile.attention_per_day - len(self.shown_at))
-        items = [c for c in self.queue if c.offer["expiresAt"] >= now and c.offer_id not in self.memory.decided]
+        items, queued = [], {c.offer_id for c in self.queue}
+        for c in self.queue:
+            it = self.as_on_sale_now(c)
+            if it is not c and it.offer_id in queued and c.source in PUSHED:      # its seller has sent the new one, too
+                self.memory.producers[c.producer]["proposed"] -= 1
+            elif it.offer["expiresAt"] >= now and it.offer_id not in self.memory.decided:
+                items.append(it)
         self.queue = []
         obs = {"now": now, "items": items, "exclude": set()}
         decisions = await self.brain.decide(self, obs)
@@ -739,6 +746,13 @@ class ConsumerAgent(AgoraAgent):
         if self.social is not None:
             report["social"] = await self.social.step()
         return report
+
+    def as_on_sale_now(self, c: Candidate) -> Candidate:
+        """What was sent or recommended is an article, not a price: if its seller has put it on sale anew since, that
+        is what our principal gets to see. (Whoever recommended it is still to be thanked for it.)"""
+        cur = self.store.current(c.offer)
+        return c if cur is None else replace(c, offer_id=cur[1]["offerId"], token=cur[0], offer=cur[1],
+                                             meta={**c.meta, "sent_as": c.meta.get("sent_as", c.offer_id)})
 
     async def act(self, decisions: list[Decision], obs: dict) -> dict:
         by_id: dict[str, Candidate] = {}
@@ -787,22 +801,24 @@ class ConsumerAgent(AgoraAgent):
                 report["reasons"].update(reasons)
                 if set(reasons) & {"unsafe", "blocked", "low-trust"}:
                     self.memory.unsafe.add(it.offer_id)
-                if reasons == ["attention-budget"] and it.source in PUSHED:
+                if reasons in (["attention-budget"], ["too-expensive"]) and it.source in PUSHED:
                     # relevant, and others came first: that says something about how busy this principal is
-                    # and nothing about the sender. It must not count towards blocking it (v0.3 did count it,
-                    # and with a hundred agents that got dozens of honest sellers blocked)
+                    # and nothing about the sender. Neither does a price a little over what they wish to pay (what
+                    # is far over it does not get in): it can come down. None of this must count towards blocking a
+                    # seller for good. (v0.3 counted it, and with a hundred agents that got dozens of honest
+                    # sellers blocked, most of them by people who do not have much to spend.)
                     c = self.memory.producers[it.producer]
                     c["proposed"] -= 1
-                    c["crowded"] += 1
+                    c["crowded"] += reasons == ["attention-budget"]
                 if it.source in self.feedback_sources:
                     feedback[it.offer["producerUrl"]].append(
-                        make_feedback(self.key, to=it.producer, offer_id=it.offer_id, decision="reject", reasons=reasons))
+                        make_feedback(self.key, to=it.producer, offer_id=it.meta.get("sent_as", it.offer_id), decision="reject", reasons=reasons))
             elif d.action == "accept":
                 shown.append((it, d))
                 self.memory.producers[it.producer]["accepted"] += 1
                 if it.source in self.feedback_sources:
                     feedback[it.offer["producerUrl"]].append(
-                        make_feedback(self.key, to=it.producer, offer_id=it.offer_id, decision="accept", reasons=["relevant"]))
+                        make_feedback(self.key, to=it.producer, offer_id=it.meta.get("sent_as", it.offer_id), decision="accept", reasons=["relevant"]))
             elif d.action == "buy":
                 await self._buy_for_need(it, d, report, feedback, by_id)
             elif d.action == "intent":
@@ -889,7 +905,7 @@ class ConsumerAgent(AgoraAgent):
             reasons = None
         if reasons and it.source in FEEDBACK_SOURCES:
             feedback[it.offer["producerUrl"]].append(
-                make_feedback(self.key, to=it.producer, offer_id=it.offer_id, decision="purchased", reasons=reasons))
+                make_feedback(self.key, to=it.producer, offer_id=it.meta.get("sent_as", it.offer_id), decision="purchased", reasons=reasons))
         self.memory.record("purchase", offerId=it.offer_id, status=outcome["status"], need=need.text)
         if self.on_purchase is not None and outcome["status"] in ("completed", "refunded"):
             res = self.on_purchase(it, outcome, need)

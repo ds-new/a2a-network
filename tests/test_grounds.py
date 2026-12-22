@@ -184,6 +184,29 @@ def test_losing_out_on_attention_is_not_a_fault_and_makes_the_seller_step_back()
     run(scenario)
 
 
+def test_a_shop_that_is_a_little_too_dear_is_not_shut_out_for_good():
+    """Somebody with little to spend used to block one honest shop after another: six offers a few per cent over the
+    limit, and nothing it sent was read any more, not even after it had cut its prices."""
+    async def scenario(w):
+        shop, alice = shop_of(w), w.person("alice", ["coffee"], browse=False)
+        alice.profile.price_max["coffee"] = 27.0
+        alice.brain.accept_threshold = 0.6
+        await w.up()
+        await shop.ingest([await alice.share_card()])
+        for _ in range(9):
+            tok = await shop.produce("coffee")
+            assert await shop.propose(alice.did, alice.rpc_url, tok, verify_offer(tok))
+            rep = await alice.step()
+            assert rep["reasons"] == {"too-expensive": 1}
+            clock.get_clock().advance(DAY / 3)
+        assert alice.blocked == set() and alice.memory.producers[shop.did]["proposed"] == 0
+        assert shop.feedback_stats["coffee"]["too-expensive"] >= 1       # the shop has been told, and can come down
+        # what nobody could take for a match still counts
+        alice.memory.producers[shop.did]["proposed"] = 6
+        assert [d.action for d in alice.brain._relationships(alice) if d.target == shop.did] == ["block"]
+    run(scenario)
+
+
 def test_the_seller_reads_no_attention_left_as_come_back_later():
     async def scenario(w):
         shop, rival = shop_of(w), shop_of(w, "rival")
