@@ -15,7 +15,7 @@ import math
 from typing import Any
 
 from .. import clock, ids
-from ..crypto import KeyPair, content_id, jws_sign, jws_verify, text_hash
+from ..crypto import KeyPair, SeenGood, content_id, jws_sign, jws_verify, text_hash
 
 __all__ = [
     "EXT_MARKET", "EXT_MANDATES", "EXT_GOSSIP", "AGORA_EXTENSIONS", "PHYSICAL", "INFORMATION", "TYP",
@@ -153,12 +153,18 @@ def make_signed(kind: str, payload: dict, key: KeyPair, id_field: str | None = N
     return jws_sign(payload, key, typ=TYP[kind])
 
 
+_ids_checked = SeenGood()   # tokens whose content id was found to match (as with signatures: only successes)
+
+
 def verify_signed(kind: str, token: str, signer_field: str, id_field: str | None = None) -> dict:
     header, payload = jws_verify(token, expected_typ=TYP[kind])
     if payload.get(signer_field) != header["kid"]:
         raise ProtocolError(f"{kind}: {signer_field} is not the signer")
     if id_field:
-        _check_id(payload, id_field)
+        digest = SeenGood.digest(token)   # the kind, and with it the id field, is part of the signed token
+        if digest not in _ids_checked:
+            _check_id(payload, id_field)
+            _ids_checked.add(digest)
     return payload
 
 

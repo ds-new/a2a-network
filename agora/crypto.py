@@ -14,7 +14,10 @@ import base64
 import hashlib
 import json
 import math
+from collections import Counter
 from dataclasses import dataclass
+from functools import cached_property, lru_cache
+from json.encoder import encode_basestring as _json_str   # the C encoder of one string, no ASCII escaping
 from typing import Any
 
 from cryptography.exceptions import InvalidSignature
@@ -98,25 +101,44 @@ def _es_number(x: float) -> str:
     return sign + out
 
 
+def _utf16(key: str) -> bytes:
+    return key.encode("utf-16-be")
+
+
 def _jcs(o: Any) -> str:
+    # The exact types first: this runs once per value of everything that is signed or checked.
+    t = type(o)
+    if t is str:
+        return _json_str(o)
+    if t is dict:
+        keys = list(o)
+        # RFC 8785 orders keys by UTF-16 code units; for ASCII keys that is Python's own string order
+        keys.sort(key=None if all(map(str.isascii, keys)) else _utf16)
+        return "{" + ",".join([_json_str(k) + ":" + _jcs(o[k]) for k in keys]) + "}"
+    if t is float:
+        return str(int(o)) if o.is_integer() and abs(o) < 1e21 else _es_number(o)
     if o is None:
         return "null"
     if o is True:
         return "true"
     if o is False:
         return "false"
-    if isinstance(o, int):
+    if t is int:
         return str(o)
+    if t is list or t is tuple:
+        return "[" + ",".join([_jcs(v) for v in o]) + "]"
+    # subclasses (an IntEnum, a defaultdict, a Counter): the same rules by isinstance
+    if isinstance(o, int):
+        return str(int(o))
     if isinstance(o, float):
-        return str(int(o)) if o.is_integer() and abs(o) < 1e21 else _es_number(o)
+        return _jcs(float(o))
     if isinstance(o, str):
-        return json.dumps(o, ensure_ascii=False)
+        return _json_str(o)
     if isinstance(o, (list, tuple)):
-        return "[" + ",".join(_jcs(v) for v in o) + "]"
+        return _jcs(list(o))
     if isinstance(o, dict):
-        items = sorted(o.items(), key=lambda kv: kv[0].encode("utf-16-be"))
-        return "{" + ",".join(json.dumps(k, ensure_ascii=False) + ":" + _jcs(v) for k, v in items) + "}"
-    raise TypeError(f"not JSON-serializable: {type(o).__name__}")
+        return _jcs(dict(o))
+    raise TypeError(f"not JSON-serializable: {t.__name__}")
 
 
 def canonical_json(obj: Any) -> bytes:
@@ -158,13 +180,13 @@ class KeyPair:
         raw = seed.encode() if isinstance(seed, str) else seed
         return cls(Ed25519PrivateKey.from_private_bytes(hashlib.sha256(raw).digest()))
 
-    @property
+    @cached_property
     def public_bytes(self) -> bytes:
         return self.private_key.public_key().public_bytes(
             serialization.Encoding.Raw, serialization.PublicFormat.Raw
         )
 
-    @property
+    @cached_property
     def did(self) -> str:
         return "did:key:z" + b58encode(_ED25519_MULTICODEC + self.public_bytes)
 
@@ -172,6 +194,7 @@ class KeyPair:
         return self.private_key.sign(data)
 
 
+@lru_cache(maxsize=8192)
 def public_key_from_did(did: str) -> Ed25519PublicKey:
     if not did.startswith("did:key:z"):
         raise ValueError(f"unsupported DID method: {did[:16]}")
@@ -196,6 +219,40 @@ def verify_bytes(did: str, data: bytes, signature: bytes) -> bool:
 
 class SignatureError(ValueError):
     pass
+
+
+# What a signature check costs is one of the things a large network has to know about itself:
+# "checked" counts the tokens someone asked to verify, "ed25519" the times the curve was really evaluated.
+STATS: Counter = Counter()
+
+
+class SeenGood:
+    """Digests of tokens whose signature has been found valid, so that the same token is not checked over
+    and over (an offer arrives by gossip, in a proposal, in a quote request and inside endorsements).
+
+    Whether a compact JWS is valid depends on nothing but its own bytes: the signer's key is in its header.
+    Only successes are remembered, so a forged token gains nothing here and costs its sender a full check
+    every time. Bounded: the oldest half goes when it is full."""
+
+    def __init__(self, limit: int = 40_000):
+        self.limit = limit
+        self._seen: dict[bytes, None] = {}
+
+    @staticmethod
+    def digest(token: str) -> bytes:
+        return hashlib.blake2b(token.encode("utf-8", "surrogatepass"), digest_size=20).digest()
+
+    def __contains__(self, digest: bytes) -> bool:
+        return digest in self._seen
+
+    def add(self, digest: bytes) -> None:
+        if len(self._seen) >= self.limit:
+            for old in list(self._seen)[: self.limit // 2]:
+                del self._seen[old]
+        self._seen[digest] = None
+
+
+_good = SeenGood()
 
 
 def jws_sign(payload: dict, key: KeyPair, typ: str = "JWT", extra_header: dict | None = None) -> str:
@@ -223,9 +280,14 @@ def jws_verify(token: str, expected_kid: str | None = None, expected_typ: str | 
         raise SignatureError("signed by an unexpected key")
     if expected_typ is not None and header.get("typ") != expected_typ:
         raise SignatureError(f"unexpected typ {header.get('typ')!r}")
-    h, p, s = token.split(".")
-    if not verify_bytes(kid, f"{h}.{p}".encode("ascii"), b64url_decode(s)):
-        raise SignatureError("bad signature")
+    STATS["checked"] += 1
+    digest = SeenGood.digest(token)
+    if digest not in _good:
+        STATS["ed25519"] += 1
+        h, p, s = token.split(".")
+        if not verify_bytes(kid, f"{h}.{p}".encode("ascii"), b64url_decode(s)):
+            raise SignatureError("bad signature")
+        _good.add(digest)
     return header, payload
 
 
