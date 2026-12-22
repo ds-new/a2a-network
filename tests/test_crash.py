@@ -13,6 +13,8 @@ import asyncio
 import json
 import os
 import shutil
+import tempfile
+from pathlib import Path
 
 import httpx
 import pytest
@@ -376,6 +378,43 @@ def test_a_parcel_that_goes_back_and_a_payer_that_goes_off():
     for pair in pairs[:: max(1, len(pairs) // 20)]:
         _, bad = asyncio.run(ct.run_one(*pair))
         assert bad == [], f"{'; '.join(map(str, pair))}: {bad}"
+
+
+@pytest.mark.parametrize("returns", [False, True])
+def test_when_nobody_waits_for_the_others_the_books_balance_too(returns):
+    """The same market, with every message taking its own time and everybody going on meanwhile; with and without faults."""
+    m, bad = asyncio.run(ct.run_one(returns=returns))
+    assert bad == []
+    for k in range(8):
+        faults = ct.several(m, k) if k % 4 else ()
+        _, bad = asyncio.run(ct.run_one(*faults, returns=returns, busy=k))
+        assert bad == [], f"busy {k}; " + "; ".join(map(str, faults))
+
+
+def test_a_process_that_is_gone_does_nothing_any_more():
+    """What it was in the middle of when it died ends with it, and does not go on writing to a disk that somebody else reads."""
+    async def scenario():
+        clock.set_clock(clock.VirtualClock())
+        try:
+            m = ct.Market(Path(tempfile.mkdtemp()), ct.Fault("bank", "after", 1))
+            for h in m.hosts.values():
+                await h.boot()
+            bank = m.hosts["bank"]
+            old = bank.node.agent
+            with pytest.raises(ct.Killed):
+                old.note("paid", {"moves": []})
+            for up_again in (False, True):
+                if up_again:
+                    await bank.boot()
+                with pytest.raises(ct.Killed):
+                    old.note("paid", {"moves": []})
+                with pytest.raises(ct.Killed):
+                    await old.send(m.hosts["escrow"].url + "/a2a", {"type": "agora.hello"})
+            assert not bank.dead and bank.starts == 2
+            await m.http.aclose()
+        finally:
+            clock.set_clock(clock.Clock())
+    asyncio.run(scenario())
 
 
 def test_the_crash_test_notices_a_log_that_is_not_read_back(monkeypatch):

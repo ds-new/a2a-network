@@ -5,6 +5,7 @@
     python -m agora.node.crashtest --returns       # the same, and the first parcel the person gets goes back (16 hours)
     python -m agora.node.crashtest --away          # a payer goes off right after it has paid, and then something else fails
     python -m agora.node.crashtest --random 200    # 200 runs with two to five faults each, drawn at random
+    python -m agora.node.crashtest --busy 200      # 200 runs in which all act at the same time, three out of four with faults
 
 Six agents (bank, carrier, escrow, a wholesaler, a maker that buys its input, a person) trade for a few
 days of virtual time over an in-memory transport, each with a real state directory. Every run has one
@@ -17,7 +18,8 @@ fault, and the faults are gone through one by one:
             and then the request arrives after all
 
 The dead agent is down for a while (8 hours, or 40: longer than the escrow waits) and is then built again
-from its directory, by the same code a node uses (``Node.open``). At the end of every run the following must
+from its directory, by the same code a node uses (``Node.open``). The agents take turns, except with ``--busy``:
+there every message takes its own time, drawn at random, and everybody goes on meanwhile. At the end of every run the following must
 hold. It is checked from the bank's ledger and the escrow's contracts, not from what the agents believe:
 
     * no money was made or lost, and the escrow is left with its fees and nothing else;
@@ -31,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import logging
 import random
 import shutil
@@ -79,9 +82,10 @@ class Wire(MemoryNetwork):
 
     async def handle_async_request(self, request):  # type: ignore[override]
         host = self.market.by_port.get(request.url.port)
+        await self.market.a_moment()
         if host is None or host.dead:
             raise httpx.ConnectError("connection refused", request=request)
-        body = request.method == "POST"
+        body, life = request.method == "POST", host.starts
         if body and host.hit("late", host.handled + 1):
             host.handled += 1
             self.market.late.append((host, request))
@@ -90,24 +94,22 @@ class Wire(MemoryNetwork):
             response = await super().handle_async_request(request)
             await response.aread()
         except Killed:
-            host.dead = True
             raise httpx.ReadError("connection reset", request=request) from None
-        if host.dead:
+        if host.dead or host.starts != life:         # (dead, or dead and up again: whatever was to answer this is gone)
             raise httpx.ReadError("connection reset", request=request)
         if body:
             host.handled += 1
             if host.hit("reply", host.handled):
                 raise httpx.ReadError("the answer got lost", request=request)
+        await self.market.a_moment()
         return response
 
     async def deliver(self, host: "Host", request) -> None:
         """A request that was held up arrives. Nobody is waiting for the answer any more."""
         if host.dead:
             return
-        try:
+        with contextlib.suppress(Killed):
             await (await super().handle_async_request(request)).aread()
-        except Killed:
-            host.dead = True
 
 
 class Host:
@@ -140,9 +142,22 @@ class Host:
             self.node.ahead.close()
         self.node = Node(m.config(self.name), http=m.http)
         self.node.open(self.identity, m.services(self.name))
-        write = self.node.agent.note
+        write, send, life = self.node.agent.note, self.node.agent.client.send_message, self.starts + 1
+
+        def alive() -> None:
+            """What a process was in the middle of ends with it: it writes nothing more, and says nothing."""
+            if self.dead or self.starts != life:
+                raise Killed
+
+        async def sends(*a, **kw):
+            alive()
+            answer = await send(*a, **kw)
+            alive()
+            return answer
+        self.node.agent.client.send_message = sends
 
         def note(op: str, data: dict) -> None:
+            alive()
             if op == "published":   # how many units a batch had when it was made
                 m.batches.setdefault((self.name, data["listing"]["sku"]), data["listing"]["inventory"])
             self.writes += 1
@@ -174,11 +189,14 @@ class Host:
 
 
 class Market:
-    def __init__(self, base: Path, *faults: Fault, rounds: int = 0, hours: float = 8.0, returns: bool = False, way_back: int = 2):
+    def __init__(self, base: Path, *faults: Fault, rounds: int = 0, hours: float = 8.0, returns: bool = False, way_back: int = 2,
+                 busy: int | None = None):
         """``returns``: the person finds that the first thing that arrives is not what was promised, sends it back, and
         orders another one after three days: there is nobody else who has any. The parcel is on its way back for
-        ``way_back`` rounds."""
+        ``way_back`` rounds. ``busy``: nobody waits for the others to finish; how long everything takes is drawn with this
+        number."""
         self.base, self.faults, self.hours, self.returns, self.way_back = base, faults, hours, returns, way_back
+        self.haste = None if busy is None else random.Random(f"busy/{busy}")
         # every fault can cost the escrow's waiting times
         self.rounds = rounds or 14 + 8 * max(0, len(faults) - 1) + (18 + way_back if returns else 0)
         self.round = 0
@@ -246,6 +264,24 @@ class Market:
             self.bad, self.sent_back = order, self.round
         return (False, 1) if order == self.bad else (True, 4)
 
+    async def a_moment(self, most: int = 12) -> None:
+        """Others do something first."""
+        for _ in range(self.haste.randrange(most) if self.haste is not None else 0):
+            await asyncio.sleep(0)
+
+    async def turn(self, h: "Host", times: int) -> None:
+        for _ in range(times):
+            await self.a_moment(150)
+            if h.dead:
+                continue
+            try:
+                await h.node.tick()
+                h.node.snapshot_if_due()
+            except Killed:
+                pass
+            if h.node.tick_errors and not self.faults:    # (parts of a tick may fail while somebody is down)
+                raise RuntimeError(f"{h.name} failed without a fault")
+
     async def run(self) -> None:
         for h in self.hosts.values():
             await h.boot()
@@ -258,15 +294,11 @@ class Market:
             for h in self.hosts.values():
                 if h.dead and self.round >= h.back_at:
                     await h.boot()
-            for h in self.hosts.values():
-                if not h.dead:
-                    try:
-                        await h.node.tick()
-                        h.node.snapshot_if_due()
-                    except Killed:
-                        pass
-                    if h.node.tick_errors and not self.faults:    # (parts of a tick may fail while somebody is down)
-                        raise RuntimeError(f"{h.name} failed without a fault")
+            if self.haste is not None:
+                await asyncio.gather(*(self.turn(h, 3) for h in self.hosts.values()))
+            else:
+                for h in self.hosts.values():
+                    await self.turn(h, 1)
             for host, request in held:
                 await self.wire.deliver(host, request)
         await self.http.aclose()
@@ -391,6 +423,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--way-back", type=int, default=2, metavar="N", help="... and takes N ticks to get there")
     ap.add_argument("--away", action="store_true", help="instead: a payer goes off for a day or two right after it paid, and one fault at the bank or the escrow")
     ap.add_argument("--random", type=int, default=0, metavar="N", help="instead: N runs with two to five faults each")
+    ap.add_argument("--busy", type=int, default=0, metavar="N", help="instead: N runs in which all act at the same time, three out of four with "
+                    "two to five faults")
     args = ap.parse_args(argv)
     logging.disable(logging.WARNING)
     kw = {"returns": args.returns, "way_back": args.way_back}
@@ -399,19 +433,22 @@ def main(argv: list[str] | None = None) -> int:
         print("the market does not balance even without a fault:", *bad, sep="\n  ")
         return 1
     i, n = (int(x) for x in args.shard.split("/"))
-    todo = [(f,) for f in points(m, tuple(args.agents), tuple(args.how), tuple(args.down))]
-    if args.random:
+    todo: list[tuple[Fault, ...]] = [(f,) for f in points(m, tuple(args.agents), tuple(args.how), tuple(args.down))]
+    if args.busy:
+        todo = [several(m, k) if k % 4 else () for k in range(args.busy)]
+    elif args.random:
         todo = [several(m, k) for k in range(args.random)]
     elif args.away:
         todo = asyncio.run(away(m, **kw))
     failed = 0
-    for faults in todo[i::n]:
-        _, bad = asyncio.run(run_one(*faults, **kw))
+    for k in range(i, len(todo), n):
+        _, bad = asyncio.run(run_one(*todo[k], **kw, **({"busy": k} if args.busy else {})))
         if bad:
             failed += 1
-            print("; ".join(map(str, faults)) + ":", *bad, sep="\n    ", flush=True)
-    print(f"{len(todo[i::n])} runs with {'several faults' if args.random else 'two faults' if args.away else 'one fault'} each: "
-          f"{failed} left the books wrong")
+            print((f"busy {k}; " if args.busy else "") + "; ".join(map(str, todo[k])) + ":", *bad, sep="\n    ", flush=True)
+    what = ("everybody at the same time, and several faults in three out of four" if args.busy else "several faults each" if args.random
+            else "two faults each" if args.away else "one fault each")
+    print(f"{len(todo[i::n])} runs with {what}: {failed} left the books wrong")
     return 1 if failed else 0
 
 

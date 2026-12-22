@@ -315,6 +315,7 @@ class EscrowAgent(AgoraAgent):
         self.unclaimed_s = 86400.0              # money that came in and that nobody has said a word about goes back after this
         self.forgotten_s = 30 * 86400.0         # an order that nobody comes back to is closed so long after somebody could have closed it
         self._forgotten: list[str] = []
+        self._being_paid: set[str] = set()       # contracts for which the bank has been asked just now, and has not answered yet
         self._read_until = self._read_at = 0.0  # the bank's statement: up to when, and when it was read last
         self.absence_s = 12 * 3600.0       # away for longer than this (switched off, asleep), it could not be told anything ...
         self._there = [[clock.now(), clock.now()]]     # ... and this is when it could: from, to
@@ -524,7 +525,12 @@ class EscrowAgent(AgoraAgent):
         plan is carried out again until the bank confirms it (``upkeep``). Going back to "funded" at that
         point, as v0.3 did, meant that a later refund could be paid on top of a release that had gone through.
         From then on a "no" does not lead back either: the bank may turn down the second order for a reason of
-        its own (it finds it dated in the future, say) and have carried out the first."""
+        its own (it finds it dated in the future, say) and have carried out the first.
+
+        Whoever calls this has looked at the contract before; but it may have waited for somebody since, and others go on
+        meanwhile. So whether there is anything left to settle is decided here, in the same breath as the plan is written down."""
+        if self.contracts[eid]["status"] not in ("open", "funded"):
+            raise ProtocolError("the order has been settled meanwhile, or is being settled")
         self._change(eid, status="settling", plan={"before": self.contracts[eid]["status"], "final": final, "reason": reason,
                                                    "splits": splits, "fee": fee, "at": clock.now()})
         return await self._carry_out(eid, first=True)
@@ -532,6 +538,7 @@ class EscrowAgent(AgoraAgent):
     async def _carry_out(self, eid: str, *, first: bool = False) -> dict:
         c = self.contracts[eid]
         plan = c["plan"]
+        self._being_paid.add(eid)
         try:
             await self._pay([(s["to"], s["amount"], s["role"]) for s in plan["splits"]], f"{eid}:{plan['final']}",
                             c["co"]["total"]["currency"])
@@ -545,6 +552,8 @@ class EscrowAgent(AgoraAgent):
         except Exception as exc:  # noqa: BLE001
             self.metrics.inc("settlements_waiting_for_bank")
             raise ProtocolError("the bank could not be reached; the order is being settled") from exc
+        finally:
+            self._being_paid.discard(eid)
         if c["status"] == "settling":   # (else: someone else finished the same plan while we waited)
             settlement = make_settlement(self.key, escrow_id=eid, checkout_token=c["checkout"], status=plan["final"],
                                          reason=plan["reason"], splits=plan["splits"], fee=plan["fee"])
@@ -561,11 +570,17 @@ class EscrowAgent(AgoraAgent):
 
     async def upkeep(self) -> None:
         """Finish what was begun: contracts whose payout the bank has not confirmed yet (it was down, or this
-        process was)."""
+        process was).
+
+        Every step of this round waits for somebody, and meanwhile others deal with the same orders. So each is looked at
+        again when its turn comes; what was true when the round began does not count."""
         self.notice_absence()
         self.housekeeping()
         for eid in [e for e, c in self.contracts.items() if c["status"] == "settling"]:
-            if clock.now() - self.contracts[eid]["plan"]["at"] > self.receipt_age_s:
+            c = self.contracts.get(eid)
+            if c is None or c["status"] != "settling" or eid in self._being_paid:     # (whoever has asked the bank just now sees to it. A
+                continue                                                    # second order beside the first, and its "no" would mean nothing)
+            if clock.now() - c["plan"]["at"] > self.receipt_age_s:
                 # the bank remembers what it paid for a limited time. Asked after that, it would pay again: this
                 # one is for the person who runs the escrow
                 self.metrics.inc("settlements_for_the_operator")
@@ -576,15 +591,20 @@ class EscrowAgent(AgoraAgent):
             except Exception:  # noqa: BLE001  next time
                 continue
         for tid in list(self._returning):
+            if tid not in self._returning:
+                continue
             try:
                 await self._send_back(tid)
             except Exception:  # noqa: BLE001  next time
                 break
         for eid in self._forgotten:
             # Nobody has come back for this money (a computer that was lost, say). Whoever could have had it for a month gets it
-            # now: the buyer if nothing was delivered, and else the seller
+            # now: the buyer if nothing was delivered, and else the seller. (Unless somebody comes back at this very moment)
+            c = self.contracts.get(eid)
+            if c is None or c["status"] != "funded":
+                continue
             try:
-                await (self._reclaim(eid) if self.contracts[eid]["delivered_at"] is None else self._claim(eid))
+                await (self._reclaim(eid) if c["delivered_at"] is None else self._claim(eid))
                 self.metrics.inc("orders_forgotten")
             except Exception:  # noqa: BLE001  tomorrow
                 continue
@@ -895,11 +915,12 @@ class EscrowAgent(AgoraAgent):
                 raise ProtocolError("the order was delivered: confirm it, or dispute it with evidence")
             if not sure and clock.now() < self._reclaimable_at(c) + self.ask_carrier_s:
                 raise ProtocolError("the carrier cannot be asked just now whether this order was delivered: try again later")
-        self.metrics.inc("reclaimed")
         # A refund counts against the seller, so it takes the seller's own signature that it had the order: the lock.
         # Without one, all that is known is that somebody paid. Else a rival could pay, tell the seller nothing, take
         # its money back a day later, and repeat that until the seller's record is ruined, for free
-        return await self._refund(eid, "not-delivered", "refunded" if c["locked_at"] is not None else "cancelled")
+        done = await self._refund(eid, "not-delivered", "refunded" if c["locked_at"] is not None else "cancelled")
+        self.metrics.inc("reclaimed")
+        return done
 
     async def on_claim(self, ctx, data, handle):
         """The seller takes the money: it delivered, and the buyer neither confirmed nor disputed in time."""
@@ -925,8 +946,9 @@ class EscrowAgent(AgoraAgent):
                 raise ProtocolError("too early: the buyer is sending it back")      # it has said so while the carrier was asked, or the carrier says so
             if back is None and clock.now() < self._claimable_at(c) + self.ask_carrier_s:
                 raise ProtocolError("the carrier cannot be asked just now whether the parcel came back: try again later")
+        done = await self._pay_out(eid, UNCONFIRMED)
         self.metrics.inc("claimed")
-        return await self._pay_out(eid, UNCONFIRMED)
+        return done
 
     async def _came_back(self, eid: str) -> bool | None:
         """Does the carrier of a delivered order have the parcel again? None: it cannot be asked just now. If it is on its way

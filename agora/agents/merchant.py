@@ -740,6 +740,8 @@ class MerchantAgent(AgoraAgent):
         st = self.status_data(res, "agora.escrow.status") or {}
         if st.get("checkoutHash") != checkout_hash(co_token) or st.get("status") != "funded":
             raise ProtocolError("the escrow holds no money for this checkout")
+        if eid in self._orders:   # the same notice arrived twice, and the other one got here first (it may have taken the last unit)
+            return await self._hand_over(eid, step["by"], handle)
         if st.get("delivered"):
             # delivered already (we no longer remember filling it): never a reason to send the money back
             raise ProtocolError("this order was delivered already")
@@ -878,8 +880,8 @@ class MerchantAgent(AgoraAgent):
                                   "agora.escrow.status")
         except Exception:  # noqa: BLE001
             return
-        if st is None or st["status"] == "settling" or eid not in self._orders:
-            return
+        if st is None or st["status"] == "settling" or eid not in self._orders or order["fulfil"] is not None or order.get("busy"):
+            return            # (somebody else may have begun, or finished, while we asked)
         if st["status"] == "released" or (st["status"] == "funded" and clock.now() < st.get("reclaimableAt", 0.0) - 1800):
             await self._fill_order(eid)
             return
@@ -961,7 +963,10 @@ class MerchantAgent(AgoraAgent):
         delivery is registered if that failed before, and the money is claimed once the escrow's waiting
         time is over and the buyer has neither confirmed nor disputed. Returns how many were claimed."""
         for eid in [e for e, o in self._orders.items() if o["fulfil"] is None]:
-            await self._finish_order(eid)
+            try:
+                await self._finish_order(eid)
+            except Exception:  # noqa: BLE001  its escrow went down in the middle of it: that keeps no other order waiting
+                self.metrics.inc("orders_put_off")
         claimed, ask = 0, defaultdict(list)
         for eid, u in list(self.unsettled.items()):
             known = next((e[0] for st in ("released", "refunded", "cancelled")

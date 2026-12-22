@@ -771,7 +771,10 @@ def main(argv: list[str] | None = None) -> int:
     print(f"configs, state and logs: {base}")
     if args.json:
         print(json.dumps({**summary, "books": books, "killed": net.killed}, indent=1))
-    return 1 if books["problems"] else 0
+    failed = summary["errors"] and not net.killed     # (while somebody is down, parts of a tick may fail)
+    if failed:
+        print(f"{summary['errors']} parts of a tick failed, and nobody was killed: that is a bug. See the logs", file=sys.stderr)
+    return 1 if books["problems"] or failed else 0
 
 
 if __name__ == "__main__":
