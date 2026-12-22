@@ -46,6 +46,13 @@ def _log(state_dir: Path, after: int) -> list[dict]:
     return out
 
 
+def last_seen(state_dir: Path) -> float:
+    """The latest moment this node knows of: the last thing it wrote down, or, for an escrow, the last tick before its snapshot."""
+    s = st.read_json(state_dir / st.STATE)
+    there = (s.get("escrow") or {}).get("there") or [[0.0, 0.0]]
+    return max([float(there[-1][1])] + [float(e["t"]) for e in _log(state_dir, int(s.get("ahead", 0)))])
+
+
 def bank_books(state_dir: Path) -> tuple[dict[str, float], list[dict]]:
     """(balances, every payment the bank still remembers)."""
     s = st.read_json(state_dir / st.STATE)
@@ -82,7 +89,8 @@ def audit(bank_dir: Path, escrow_dirs: list[Path], *, opening: float | None = No
     held = fees = 0.0
     counts: dict[str, int] = defaultdict(int)
     waiting: list[str] = []
-    last = max((m["at"] for m in moves), default=0.0)
+    # (not since the bank's last payment: in a quiet market that can be the one that is stuck)
+    last = max([m["at"] for m in moves] + [last_seen(d) for d in [bank_dir, *escrow_dirs]], default=0.0)
     for path in escrow_dirs:
         me, contracts = escrow_books(path)
         came, went, when = defaultdict(float), defaultdict(list), {}

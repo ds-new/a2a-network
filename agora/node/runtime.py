@@ -439,6 +439,8 @@ class Node:
         if since:
             log.warning("%s was not shut down properly: %d steps since the last snapshot were read back from the log",
                         cfg.name, len(since))
+        if isinstance(agent, EscrowAgent):
+            agent.notice_absence()
         agent.on_stored = self.journal.append   # every object that enters the store is written to disk
         agent.note = self.ahead.append          # and so is every step that must not be lost, before it takes effect
         return fresh, kept, dropped

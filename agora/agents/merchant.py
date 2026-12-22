@@ -58,6 +58,7 @@ from ..protocol.schema import (
     endorsement_chain,
     make_capability_card,
     card_is_for,
+    card_price_cap,
     make_checkout,
     make_endorsement,
     make_offer,
@@ -159,8 +160,8 @@ class MerchantAgent(AgoraAgent):
         self.feedback_stats: dict[str, Counter] = defaultdict(Counter)
         self.consumer_stats: dict[tuple[str, str], Counter] = defaultdict(Counter)
         self.proposed: set[tuple[str, str]] = set()
-        self.approached: dict[tuple[str, str], float] = {}     # (agent, article number) -> when it was last sent this
-        self.too_dear: dict[tuple[str, str], float] = {}       # (agent, category) -> the lowest price it said was too much
+        self.approached: dict[tuple[str, str], tuple[float, float]] = {}   # (agent, article number) -> when it was last sent this, at what price
+        self.too_dear: dict[tuple[str, str, str], tuple[float, float]] = {}   # (agent, kind, category) -> the lowest price it said was too much, when
         self.blocked_by: set[str] = set()
         self.subscribers: dict[str, str] = {}
         self.subscriber_cards: dict[str, dict] = {}
@@ -226,7 +227,7 @@ class MerchantAgent(AgoraAgent):
         if len(self.sent) > 500:
             self.sent = Counter({k: n for k, n in self.sent.items() if k[1] == day})
         if len(self.approached) > 2000:
-            self.approached = {x: t for x, t in self.approached.items() if clock.now() - t < 86400.0}
+            self.approached = {x: at for x, at in self.approached.items() if clock.now() - at[0] < 86400.0}
         if len(self.proposed) + len(self._feedback_from) + len(self._endorsed) > 2000:
             live = {p["offerId"] for _, p in self.offer_of_sku.values() if p["expiresAt"] >= now}
             self.proposed = {x for x in self.proposed if x[1] in live}
@@ -1065,12 +1066,18 @@ class MerchantAgent(AgoraAgent):
     def sent_lately(self, did: str, offer: dict) -> bool:
         """Has this agent heard of the article from us in the last day? A price that has come down since is a reason to
         come back tomorrow, not to come back three times today."""
-        return clock.now() - self.approached.get((did, str(offer.get("sku"))), -math.inf) < 86400.0
+        return clock.now() - self.approached.get((did, str(offer.get("sku"))), (-math.inf, 0.0))[0] < 86400.0
 
     def too_much_for(self, did: str, offer: dict) -> bool:
-        """It has told us that this much is more than its principal wants to pay for such a thing. Something clearly
-        cheaper is a reason to come back; the same again is not, and it is held against us."""
-        return offer["price"]["amount"] > CHEAPER * self.too_dear.get((did, offer["category"]), math.inf)
+        """It has told us in the last week that this much is more than its principal wants to pay for such a thing. Something
+        clearly cheaper is a reason to come back, and so is a card of theirs from after that which allows for more; the same
+        again is not, and it is held against us."""
+        most, when = self.too_dear.get((did, offer["kind"], offer["category"]), (math.inf, 0.0))
+        price = offer["price"]["amount"]
+        if price <= CHEAPER * most or clock.now() - when > 7 * 86400.0:
+            return False
+        card = self.subscriber_cards.get(did) or (self.store.interest_cards.get(did) or (None, None))[1]
+        return card is None or card["issuedAt"] <= when or price > (card_price_cap(card, offer["kind"], offer["category"]) or 0.0)
 
     def grounds_for(self, did: str, intent_id: str | None = None) -> tuple[dict | None, str | None]:
         """What entitles us to approach this agent unasked: the need it broadcast, its subscription to us, or
@@ -1092,7 +1099,7 @@ class MerchantAgent(AgoraAgent):
             self.metrics.inc("not_approached_no_grounds")
             return False
         self.proposed.add((did, offer["offerId"]))
-        self.approached[(did, str(offer.get("sku")))] = clock.now()
+        self.approached[(did, str(offer.get("sku")))] = (clock.now(), offer["price"]["amount"])
         self.sent[(did, int(clock.now() // 86400))] += 1
         self.metrics.inc("proposals")
         sig = {"type": "agora.proposal", "target": did, "offerId": offer["offerId"], "pitch": pitch[:240],
@@ -1153,8 +1160,11 @@ class MerchantAgent(AgoraAgent):
             if accepted:
                 self.crowded.pop(who, None)
         if "too-expensive" in why and not accepted:
-            price = (self.store.offers.get(fb["offerId"]) or self.offer_of_sku[sku])[1]["price"]["amount"]
-            self.too_dear[(who, cat)] = min(price, self.too_dear.pop((who, cat), math.inf))
+            # (at the price they were shown: it may have come down since)
+            what = (who, self.listings[sku].kind, cat)
+            price = self.approached.get((who, sku), (0.0, self.offer_of_sku[sku][1]["price"]["amount"]))[1]
+            before = self.too_dear.pop(what, (math.inf, 0.0))[0]
+            self.too_dear[what] = (min(price, before), clock.now())
             if len(self.too_dear) > 5_000:
                 for old in list(self.too_dear)[:1_000]:
                     del self.too_dear[old]

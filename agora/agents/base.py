@@ -47,7 +47,7 @@ MAX_OBJECTS = 400          # objects taken from one gossip message
 MAX_HINTS = 2_000          # agents heard of and not contacted yet
 
 
-@dataclass
+@dataclass(slots=True)
 class Peer:
     did: str
     base_url: str

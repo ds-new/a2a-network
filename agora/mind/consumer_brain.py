@@ -86,7 +86,7 @@ class ConsumerRuleBrain:
                     and skills.has("ask_reviewers")):
                 need.asked_reviewers = True
                 endorsed = [g for g in await skills.call(agent, "ask_reviewers", need=need)
-                            if not agent.memory.done_with(g.offer)]
+                            if not agent.done_with(g.offer)]
                 items = self._dedupe(items + endorsed)
                 obs["items"].extend(endorsed)
             if any(self._would_do(agent, it, need) for it in items):
@@ -103,7 +103,7 @@ class ConsumerRuleBrain:
                 if any(self._would_do(agent, g, need) for g in got):
                     break
             known = {it.offer_id for it in items}
-            fresh = [g for g in found if not agent.memory.done_with(g.offer) and g.offer_id not in known]
+            fresh = [g for g in found if not agent.done_with(g.offer) and g.offer_id not in known]
             items = self._dedupe(items + fresh)
             obs["items"].extend(fresh)
             if (not any(self._would_do(agent, g, need) for g in fresh) and need.attempts >= 1

@@ -21,7 +21,7 @@ from typing import Any
 log = logging.getLogger("agora.pipeline")
 
 
-@dataclass
+@dataclass(slots=True)
 class Candidate:
     offer_id: str
     token: str

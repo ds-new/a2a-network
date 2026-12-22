@@ -137,8 +137,8 @@ def within_reach(agent, offer: dict, need=None, explore: bool = False) -> bool:
     if (offer.get("minQuantity", 1) > (need.quantity if need is not None else p.max_quantity)
             or offer["kind"] == PHYSICAL and p.region not in offer["shipping"]["regions"]):
         return False
-    if need is not None:
-        return price <= need.max_price * (1.15 if agent.haggle else 1.0)
+    if need is not None:        # (what its seller has just said it does not have is not found: the seller is asked, then)
+        return price <= need.max_price * (1.15 if agent.haggle else 1.0) and agent.memory.may_ask(offer["offerId"])
     return (offer["category"] not in p.dislikes and (explore or p.like(offer["category"]) >= LIKED)
             and price <= p.price_ceiling(offer["kind"], offer["category"]) and (p.trade or not offer.get("trade"))
             and offer["offerId"] not in agent.memory.passed and agent.memory.may_ask(offer["offerId"]) and agent.memory.is_news(offer)
@@ -156,7 +156,7 @@ async def search_local(agent, need=None, k: int = 10, explore: bool = False) -> 
     want = text_vector(need.text) if need is not None else None
     scored = []
     for oid, (tok, p) in agent.store.offers.items():
-        if agent.memory.done_with(p) or p["producer"] in agent.blocked or p["expiresAt"] < now:
+        if agent.done_with(p) or p["producer"] in agent.blocked or p["expiresAt"] < now:
             continue
         if p["producer"] == agent.did or not within_reach(agent, p, need, explore):
             continue
@@ -274,8 +274,11 @@ async def query_producers(agent, need, limit: int = 4) -> list[Candidate]:
     for did, (_, url) in targets:
         try:
             res = await agent.send(url, signed_query(agent, did, need, region=agent.profile.region))
-            out += _items_from_reply((agent.status_data(res, "agora.query.reply") or {}).get("items", []),
-                                     "producer-query", did, False)
+            got = _items_from_reply((agent.status_data(res, "agora.query.reply") or {}).get("items", []), "producer-query", did, False)
+            for c in got:
+                if c.producer == did:       # it says itself that it has it (again)
+                    agent.memory.no_deal.pop(c.offer_id, None)
+            out += got
         except Exception:  # noqa: BLE001
             agent.metrics.inc("query_fail")
     await agent.ingest([c.token for c in out])

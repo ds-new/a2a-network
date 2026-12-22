@@ -486,6 +486,10 @@ class ConsumerAgent(AgoraAgent):
             return self._feedback_now(producer, oid, "blocked")
         source, why = self._check_grounds(sig, data.get("grounds"), offer)
         if why is not None:
+            if why == "too-expensive":           # (far too expensive: it does not even get in. Often enough, and that counts as well)
+                c = self.memory.producers[producer]
+                c["dear"] += 1
+                c["proposed"] += c["dear"] > TOO_DEAR
             return self._feedback_now(producer, oid, why)
         self.producer_urls.setdefault(producer, offer["producerUrl"])
         # so many a day from one producer, and as many again in answer to each open request
@@ -504,7 +508,8 @@ class ConsumerAgent(AgoraAgent):
         self.memory.no_deal.pop(oid, None)        # (it says it has it)
         self.memory.producers[producer]["proposed"] += 1
         await self.ingest([data["offer"]])
-        c = Candidate(oid, data["offer"], offer, source, in_network=producer in self.subscriptions,
+        token, offer = self.store.offers.get(oid) or (data["offer"], offer)      # (the copy that is kept anyway, not one more)
+        c = Candidate(oid, token, offer, source, in_network=producer in self.subscriptions,
                       meta={"from": producer, "pitch": str(sig.get("pitch", ""))[:240]})
         self.first_seen.setdefault(oid, source)
         self.queue.append(c)
@@ -524,8 +529,10 @@ class ConsumerAgent(AgoraAgent):
         if oid in self.memory.decided or any(c.offer_id == oid for c in self.queue):
             return reply({"type": "agora.ack", "accepted": False})
         await self.ingest([data["endorsement"]])
-        c = Candidate(oid, ch["offerToken"], ch["offer"], "friend", in_network=True, endorsers=ch["endorsers"],
-                      endorsement_token=data["endorsement"], meta={"from": sender, "pitch": str(sig.get("note", ""))[:240]})
+        token, offer = self.store.offers.get(oid) or (ch["offerToken"], ch["offer"])
+        by = (self.store.endorsements.get(sig["endorsementId"]) or (data["endorsement"],))[0]
+        c = Candidate(oid, token, offer, "friend", in_network=True, endorsers=ch["endorsers"],
+                      endorsement_token=by, meta={"from": sender, "pitch": str(sig.get("note", ""))[:240]})
         self.first_seen.setdefault(oid, "friend")
         self.queue.append(c)
         self.inbox.append(c)
@@ -813,7 +820,7 @@ class ConsumerAgent(AgoraAgent):
                 if d.action == "accept":
                     self.memory.saw(it.offer)
             if d.action == "buy":  # a need can justify buying something seen before, never twice
-                if it is None or self.memory.done_with(it.offer):
+                if it is None or self.done_with(it.offer):
                     continue
                 self.memory.decided.add(it.offer_id)
                 self.memory.saw(it.offer)
@@ -884,7 +891,7 @@ class ConsumerAgent(AgoraAgent):
         if self.profile.compare_quotes:  # other sellers that could meet the same need
             for oid, worth in d.args.get("alternatives", []):
                 alt = by_id.get(oid)
-                if alt is not None and not self.memory.done_with(alt.offer):
+                if alt is not None and not self.done_with(alt.offer):
                     options.append((alt, float(worth)))
         if len(options) > 1:
             it, outcome = await self.buy_best(options, reservation, need.quantity, need=need)
@@ -894,7 +901,7 @@ class ConsumerAgent(AgoraAgent):
         for oid in d.args.get("then", []):        # nobody asked has it any more: on to the next best, today and not tomorrow
             if outcome["status"] != "rejected":
                 break
-            if (nxt := by_id.get(oid)) is not None and not self.memory.done_with(nxt.offer) and self.memory.may_ask(oid):
+            if (nxt := by_id.get(oid)) is not None and not self.done_with(nxt.offer) and self.memory.may_ask(oid):
                 it, outcome = nxt, await self.buy(nxt, reservation, need.quantity, need=need)
                 self.memory.decided.add(oid)
         outcome.update(need=need.need_id, via=it.source, why="need", purpose=need.purpose,
@@ -934,19 +941,16 @@ class ConsumerAgent(AgoraAgent):
                 need.status, need.satisfied_by = "satisfied", it.offer_id
                 report["needs_satisfied"].append(need.need_id)
             self.memory.producers[it.producer]["bought_ok"] += 1
-            self.memory.think_again(it.offer)
             self.profile.learn(it.offer["category"], 1.0)
             reasons = ["need-match"]
         elif outcome["status"] == "refunded":
             self.memory.producers[it.producer]["refunded"] += 1
-            self.memory.avoid(it.offer)
+            self.memory.went_back(it.offer)
             reasons = None
         else:
             if outcome["status"] == "undelivered":
                 # the seller was told the money is in escrow and neither delivered nor cancelled. The money
-                # comes back after the escrow's waiting time; meanwhile this thing is not ordered again, or
-                # a silent seller could tie up the whole budget one order at a time
-                self.memory.avoid(it.offer)
+                # comes back after the escrow's waiting time (meanwhile: see ``_on_hold``)
                 self.memory.producers[it.producer]["negative"] += 1
             reasons = None
         if reasons and it.source in FEEDBACK_SOURCES:
@@ -1014,13 +1018,26 @@ class ConsumerAgent(AgoraAgent):
                 del self.unseen[oid]
 
     def take_stock(self) -> None:
-        """After a restart: what has been ordered does not wait to be looked at any more, and what is on its way back is not
-        ordered again (the snapshot may be older than the order)."""
+        """After a restart: what has been ordered does not wait to be looked at any more (the snapshot may be older than the order)."""
         for o in self.open_orders.values():
-            offer = jws_decode_unverified(o["offer"])[1]
-            self._no_longer_waiting(offer)
-            if o.get("returning"):
-                self.memory.avoid(offer)
+            self._no_longer_waiting(jws_decode_unverified(o["offer"])[1])
+
+    def _on_hold(self) -> set[str]:
+        """What is paid for and not here: its seller neither delivers nor cancels, or it is on its way back. Not ordered again
+        meanwhile, or one silent seller could tie up the whole budget one order at a time. (What the open orders
+        say, and nothing else: it ends when they do, and is the same after a crash.)"""
+        out = set()
+        for o in self.open_orders.values():
+            back = o.get("returning") or o.get("verdict") and not o["verdict"][0]
+            if back or not o.get("busy") and o["reclaimableAt"] is not None and o.get("deliveredAt") is None:
+                if "mark" not in o:
+                    o["mark"] = shelf_mark(jws_decode_unverified(o["offer"])[1])
+                out.add(o["mark"])
+        return out
+
+    def done_with(self, offer: dict) -> bool:
+        """Not to be bought, or not now: bought already, sent back lately, or paid for and not here."""
+        return self.memory.done_with(offer) or bool(self.open_orders) and shelf_mark(offer) in self._on_hold()
 
     def _wait_for_a_look(self, it: Candidate, d: Decision) -> None:
         self._no_longer_waiting(it.offer)
@@ -1200,7 +1217,7 @@ class ConsumerAgent(AgoraAgent):
         result = await self.skills.call(self, name, **kwargs)
         if isinstance(result, list):  # new candidates found by a search skill
             result = [self.as_on_sale_now(c) for c in result]
-            fresh = [c for c in result if c.offer_id not in by_id and not self.memory.done_with(c.offer)]
+            fresh = [c for c in result if c.offer_id not in by_id and not self.done_with(c.offer)]
             obs["items"].extend(fresh)
             return [self._brief(c) for c in result]
         if isinstance(result, dict):
@@ -1659,7 +1676,6 @@ class ConsumerAgent(AgoraAgent):
             elif d.get("type") in ("agora.dispute.noted", "agora.dispute.rejected"):   # it waits for the parcel, or has waited long enough
                 status = "returning"
                 self._order_changed(eid, returning=True, returnBy=d.get("until"))
-                self.memory.avoid(offer)                                 # not the same thing again meanwhile
                 self._reopen_need((order.get("ctx") or {}).get("need"))  # what it was for is still needed
             else:
                 status = "unsettled"      # not settled just now (the bank did not answer, say): tried again
@@ -1765,8 +1781,6 @@ class ConsumerAgent(AgoraAgent):
                     if late is not None:
                         closed.append((cand, {**late, **ctx, "followedUp": True}))
                     else:
-                        if got["status"] == "cancelled":
-                            self.memory.think_again(offer)
                         self._reopen_need(ctx.get("need"))
                     continue
                 o["reclaimableAt"] = got.get("reclaimableAt", o["reclaimableAt"])
@@ -1869,8 +1883,7 @@ class ConsumerAgent(AgoraAgent):
     async def _took_back(self, o: dict, settlement: str) -> dict:
         """The money for an order that was never delivered is back."""
         await self.ingest([settlement])
-        self.memory.producers[o["producer"]]["refunded"] += 1   # paid and never served: that is about the seller ...
-        self.memory.think_again(jws_decode_unverified(o["offer"])[1])   # ... and not about the thing, which nobody has seen
+        self.memory.producers[o["producer"]]["refunded"] += 1   # paid and never served: that is about the seller, and not about the thing
         self.metrics.inc("deals_reclaimed")
         return {"status": "reclaimed", "settlement": settlement}
 

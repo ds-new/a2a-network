@@ -13,6 +13,7 @@ def _counter() -> defaultdict:
 
 
 CHEAPER = 0.95       # a price has to come down to this share of the lowest one seen before the same thing is news again
+NOT_AGAIN_S = 3 * 86400.0      # what was sent back is not bought again for so long; the second time four times as long, and so on
 
 
 class Recent:
@@ -63,23 +64,27 @@ class Memory:
         self.no_deal: dict[str, float] = {}      # offer -> when its seller last would not give us a price for it
         self.passed = Recent(5_000)   # what the agent came across by itself and did not think worth showing: not looked at again
         self.bought = Recent()    # offers already bought (never bought twice)
-        self.unsafe = Recent()    # offers turned down as unsafe/blocked/untrusted (never reconsidered), and things not to buy again
+        self.unsafe = Recent()    # offers turned down as unsafe/blocked/untrusted (never reconsidered)
+        self.sent_back: dict[str, list[float]] = {}      # what went back (see shelf_mark) -> when, each time
         self.read = Recent()      # hashes of texts the principal has: free ones they were shown, others they bought
         self.offered = Recent()   # hashes of texts they were offered: the same one in a new offer is no news (they may still buy it)
 
-    def avoid(self, offer: dict) -> None:
-        """Not this thing again, whatever it costs tomorrow: it was sent back, or was paid for and did not come. (An offer
-        changes with every change of its price. What was wrong with the thing does not.)"""
-        self.unsafe.update((offer["offerId"], shelf_mark(offer)))
-
-    def think_again(self, offer: dict) -> None:
-        """It came after all, or the order is over and the money is back."""
-        self.unsafe.discard(offer["offerId"])
-        self.unsafe.discard(shelf_mark(offer))
+    def went_back(self, offer: dict, at: float | None = None) -> None:
+        """Not this thing again for a while, whatever it costs tomorrow. (An offer changes with every change of its price. What
+        was wrong with the thing does not. But the number on it stands for a whole batch, and it may have been this one
+        piece: so not never.)"""
+        mark = shelf_mark(offer)
+        self.sent_back[mark] = [*self.sent_back.pop(mark, []), clock.now() if at is None else at][-6:]
+        if len(self.sent_back) > 5_000:
+            for old in list(self.sent_back)[:1_000]:
+                del self.sent_back[old]
 
     def done_with(self, offer: dict) -> bool:
-        """Bought already, or not to be bought."""
-        return offer["offerId"] in self.bought or offer["offerId"] in self.unsafe or shelf_mark(offer) in self.unsafe
+        """Bought already, or not to be bought (for now)."""
+        if offer["offerId"] in self.bought or offer["offerId"] in self.unsafe:
+            return True
+        times = self.sent_back.get(shelf_mark(offer)) if self.sent_back else None
+        return bool(times) and clock.now() < times[-1] + NOT_AGAIN_S * 4 ** (len(times) - 1)
 
     def turned_down(self, offer_id: str) -> None:
         """Its seller will not give us a price for this (it is sold out, most of the time)."""

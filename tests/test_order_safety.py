@@ -339,7 +339,7 @@ def test_a_seller_that_goes_silent_cannot_keep_the_money(monkeypatch):
         assert (await alice.follow_up_orders()) == [] and eid in alice.open_orders
         # once the escrow's waiting time is over, her agent takes the money back on its own
         clock.get_clock().advance(2 * 3600)
-        assert verify_offer(tok)["offerId"] in alice.memory.unsafe     # an offer that was paid for and not served is not ordered again
+        assert alice.done_with(verify_offer(tok))                      # what is paid for and not here is not ordered again
         report = await alice.step()
         reclaimed = [p for p in report["purchases"] if p["status"] == "reclaimed"]
         assert len(reclaimed) == 1 and reclaimed[0]["need"] == need.need_id and alice.open_orders == {}

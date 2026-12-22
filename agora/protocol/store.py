@@ -204,7 +204,7 @@ class ObjectStore:
         self._ages: dict[tuple[str, str], list[tuple[float, bytes]]] = defaultdict(list)   # (topic, class) -> heap, oldest first
         self._held: dict[tuple[str, str], int] = defaultdict(int)               # (topic, class) -> how many
         self.floors: dict[tuple[str, str], float] = {}   # full (topic, class) -> objects issued before this are not taken
-        self._by_author: dict[tuple[str, str], dict[str, None]] = defaultdict(dict)   # (kind, author) -> keys, oldest first
+        self._by_author: dict[tuple[str, str], list[str]] = {}   # (kind, author) -> keys (of offers and cards: see _from)
         self._article: dict[str, Parsed] = {}     # article (see schema.article) -> the newest offer of it
         self._latest: dict[str, tuple[float, str]] = {}   # ... and which one was the newest, also when that has run out
         self._was: dict[str, str] = {}            # offer that was replaced -> the article it was for
@@ -212,7 +212,10 @@ class ObjectStore:
         self._uncounted: dict[tuple[str, str], set[bytes]] = defaultdict(set)   # on a topic past its limit: from those we deal with
         self._count: dict[str, int] = defaultdict(int)
         self._expiry: list[tuple[float, str, str]] = []
-        self._seen: dict[bytes, None] = {}   # digests of tokens looked at lately, good or bad: not looked at twice
+        # digests of tokens looked at since yesterday, good or bad: not looked at twice (and those of the day before)
+        self._seen: set[bytes] = set()
+        self._seen_before: set[bytes] = set()
+        self._seen_since = clock.now()
         self._max_seen = 60_000
 
     # ------------------------------------------------------------------ intake
@@ -222,7 +225,7 @@ class ObjectStore:
         if not isinstance(token, str) or len(token) > MAX_TOKEN:
             return None
         digest = SeenGood.digest(token)
-        if digest in self._seen:
+        if digest in self._seen or digest in self._seen_before:
             return None
         obj = parse(token, digest)
         if obj is None:
@@ -246,10 +249,9 @@ class ObjectStore:
         return sum(1 for t in tokens if self.add(t) is not None)
 
     def _remember(self, digest: bytes) -> None:
-        if len(self._seen) >= self._max_seen:
-            for old in list(self._seen)[: self._max_seen // 2]:
-                del self._seen[old]
-        self._seen[digest] = None
+        if len(self._seen) >= self._max_seen // 2:
+            self._seen_before, self._seen, self._seen_since = self._seen, set(), clock.now()
+        self._seen.add(digest)
 
     def _turn_down(self, o: Parsed) -> None:
         """Another agent has this and we do not want it, for a reason of our own (we know something newer, its author has more
@@ -294,9 +296,9 @@ class ObjectStore:
             self._turn_down(o)
             return False   # the word of an escrow this agent does not trust proves nothing to it
         if o.kind in ("interest", "capability"):   # one card per agent: the newest
-            mine = self._by_author.get(o.by)
+            mine = self._from(o)
             if mine:
-                cur = self._objects[(o.kind, next(iter(mine)))]
+                cur = self._objects[(o.kind, mine[0])]
                 self._turn_down(o if cur.issued >= o.issued else cur)
                 if cur.issued >= o.issued:
                     return False
@@ -339,7 +341,8 @@ class ObjectStore:
             self._topics[t][o.gid] = o
             self._held[(t, cls)] += 1
             heapq.heappush(self._ages[(t, cls)], o.age)
-        self._by_author[o.by][o.key] = None
+        if o.kind not in ("offer", "interest", "capability"):
+            self._by_author.setdefault(o.by, []).append(o.key)
         self._count[o.kind] += 1
         if math.isfinite(o.expires):
             heapq.heappush(self._expiry, o.end)
@@ -349,8 +352,18 @@ class ObjectStore:
         self._keep_within_limits(o)
         return o.name in self._objects   # (older than everything kept on a full topic, it went straight out again)
 
+    def _from(self, o: Parsed) -> list[str]:
+        """The keys of all that the author of this has here, of this kind."""
+        if o.kind == "offer":
+            return self.offers_by_producer.get(o.author, [])
+        if o.kind == "interest":
+            return [self.interest_cards[o.author][1]["cardId"]] if o.author in self.interest_cards else []
+        if o.kind == "capability":
+            return [self.capability_cards[o.author][1]["capId"]] if o.author in self.capability_cards else []
+        return self._by_author.get(o.by, [])
+
     def _keep_within_limits(self, newest: Parsed) -> None:
-        mine, most = self._by_author[newest.by], self.per_author[newest.kind]
+        mine, most = self._from(newest), self.per_author[newest.kind]
         if len(mine) > most and newest.author != self.owner and (len(mine) > 10 * most or not self.known(newest.author)):
             oldest = min((self._objects[(newest.kind, k)] for k in mine), key=lambda o: o.issued)
             self._turn_down(oldest)
@@ -419,9 +432,8 @@ class ObjectStore:
             self.capability_cards.pop(o.author, None)
         for t in o.topics:
             self._drop_from_topic(o, t, whole=True)
-        mine = self._by_author.get(o.by)
-        if mine is not None:
-            mine.pop(o.key, None)
+        if (mine := self._by_author.get(o.by)) is not None:
+            mine.remove(o.key)
             if not mine:
                 del self._by_author[o.by]
         self._count[o.kind] -= 1
@@ -446,6 +458,8 @@ class ObjectStore:
     def gc(self, now: float | None = None) -> int:
         """Forget what has expired. Cheap: only expired objects are touched. Returns how many went."""
         now, gone = clock.now() if now is None else now, 0
+        if now - self._seen_since > 86400.0:
+            self._seen_before, self._seen, self._seen_since = self._seen, set(), now
         while self._expiry and self._expiry[0][0] < now:
             _, kind, key = heapq.heappop(self._expiry)
             o = self._objects.get((kind, key))
@@ -462,7 +476,7 @@ class ObjectStore:
         for gid in [g for g, (until, _, _) in self._turned.items() if until < now]:
             del self._turned[gid]
         for at, heap in self._ages.items():
-            if len(heap) > 2 * self._held[at] + 200:   # mostly entries of objects that are gone
+            if len(heap) > 2 * self._held[at] + 30:   # mostly entries of objects that are gone
                 live = self._topics.get(at[0], {})
                 self._ages[at] = [e for e in heap if e[1] in live]
                 heapq.heapify(self._ages[at])

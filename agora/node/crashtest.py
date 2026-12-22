@@ -2,7 +2,7 @@
 
     python -m agora.node.crashtest                 # every point of failure there is, about 5 minutes
     python -m agora.node.crashtest --agents maker  # only those of one agent
-    python -m agora.node.crashtest --returns       # the same, and the first parcel the person gets goes back
+    python -m agora.node.crashtest --returns       # the same, and the first parcel the person gets goes back (16 hours)
     python -m agora.node.crashtest --away          # a payer goes off right after it has paid, and then something else fails
     python -m agora.node.crashtest --random 200    # 200 runs with two to five faults each, drawn at random
 
@@ -154,6 +154,8 @@ class Host:
             if f := self.hit("after", self.writes):
                 self.die(f)
         self.node.agent.note = note
+        if self.name == "carrier" and m.returns:
+            self.node.agent.confirm_return = lambda co: m.sent_back is not None and m.round >= m.sent_back + m.way_back
         if self.name == "alice" and m.returns:
             self.node.agent.principal.inspect = m.look_at
             self.node.agent.profile.min_trust = 0.0      # one order that came to nothing and one that went back: there is no other maker
@@ -172,14 +174,17 @@ class Host:
 
 
 class Market:
-    def __init__(self, base: Path, *faults: Fault, rounds: int = 0, hours: float = 8.0, returns: bool = False):
-        """``returns``: the person finds that the first thing that arrives is not what was promised, and sends it back."""
-        self.base, self.faults, self.hours, self.returns = base, faults, hours, returns
+    def __init__(self, base: Path, *faults: Fault, rounds: int = 0, hours: float = 8.0, returns: bool = False, way_back: int = 2):
+        """``returns``: the person finds that the first thing that arrives is not what was promised, sends it back, and
+        orders another one after three days: there is nobody else who has any. The parcel is on its way back for
+        ``way_back`` rounds."""
+        self.base, self.faults, self.hours, self.returns, self.way_back = base, faults, hours, returns, way_back
         # every fault can cost the escrow's waiting times
-        self.rounds = rounds or 14 + 8 * max(0, len(faults) - 1) + (10 if returns else 0)
+        self.rounds = rounds or 14 + 8 * max(0, len(faults) - 1) + (18 + way_back if returns else 0)
         self.round = 0
         self.late: list[tuple[Host, httpx.Request]] = []
         self.bad: str | None = None      # the order that goes back
+        self.sent_back: int | None = None      # and since when it is on its way
         self.batches: dict[tuple[str, str], int] = {}
         self.wire = Wire(self)
         self.http = self.wire.client()
@@ -237,7 +242,8 @@ class Market:
             return True, 4
         orders = self.hosts["alice"].node.agent.open_orders
         order = next((e for e, o in orders.items() if _payload(o["offer"])["offerId"] == offer["offerId"]), None)
-        self.bad = self.bad or order
+        if self.bad is None and order is not None:
+            self.bad, self.sent_back = order, self.round
         return (False, 1) if order == self.bad else (True, 4)
 
     async def run(self) -> None:
@@ -382,11 +388,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--down", nargs="*", type=int, default=[1, 5], help="ticks (of 8 hours) a killed process stays away")
     ap.add_argument("--shard", default="0/1", help="i/n: do every n-th point, starting at i (to split the work)")
     ap.add_argument("--returns", action="store_true", help="the first parcel the person gets is sent back")
+    ap.add_argument("--way-back", type=int, default=2, metavar="N", help="... and takes N ticks to get there")
     ap.add_argument("--away", action="store_true", help="instead: a payer goes off for a day or two right after it paid, and one fault at the bank or the escrow")
     ap.add_argument("--random", type=int, default=0, metavar="N", help="instead: N runs with two to five faults each")
     args = ap.parse_args(argv)
     logging.disable(logging.WARNING)
-    m, bad = asyncio.run(run_one(returns=args.returns))
+    kw = {"returns": args.returns, "way_back": args.way_back}
+    m, bad = asyncio.run(run_one(**kw))
     if bad:
         print("the market does not balance even without a fault:", *bad, sep="\n  ")
         return 1
@@ -395,10 +403,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.random:
         todo = [several(m, k) for k in range(args.random)]
     elif args.away:
-        todo = asyncio.run(away(m, returns=args.returns))
+        todo = asyncio.run(away(m, **kw))
     failed = 0
     for faults in todo[i::n]:
-        _, bad = asyncio.run(run_one(*faults, returns=args.returns))
+        _, bad = asyncio.run(run_one(*faults, **kw))
         if bad:
             failed += 1
             print("; ".join(map(str, faults)) + ":", *bad, sep="\n    ", flush=True)

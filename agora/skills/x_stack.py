@@ -96,7 +96,7 @@ async def x_retrieve(agent, need=None, k: int = 20, explore: bool = False) -> li
     (``explore``) whatever their taste is said to be."""
     now = clock.now()
     pool = [(oid, tok, p) for oid, (tok, p) in agent.store.offers.items()
-            if not agent.memory.done_with(p) and p["producer"] not in agent.blocked and p["producer"] != agent.did
+            if not agent.done_with(p) and p["producer"] not in agent.blocked and p["producer"] != agent.did
             and p["expiresAt"] >= now and within_reach(agent, p, need, explore)
             and (need is None or (p["category"] == need.category and p["kind"] == need.kind))]
     if not pool:

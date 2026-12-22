@@ -88,7 +88,9 @@ def atomic_write(path: Path, text: str, mode: int = 0o600) -> None:
 
 
 def write_json(path: Path, data: Any, mode: int = 0o600) -> None:
-    atomic_write(path, json.dumps(data, indent=1, sort_keys=True, default=_jsonable), mode)
+    """(In the order in which things are: in much of what is kept, the first is the oldest, and goes first when there is no
+    more room.)"""
+    atomic_write(path, json.dumps(data, indent=1, default=_jsonable), mode)
 
 
 def read_json(path: Path) -> Any:
@@ -363,7 +365,8 @@ def snapshot_buyer(b) -> dict:
         "needs": [asdict(n) for n in prof.needs],
         "likes": dict(prof.likes),
         "evidence": {k: list(v) for k, v in prof.evidence.items()},
-        "decided": sorted(b.memory.decided), "bought": sorted(b.memory.bought), "unsafe": sorted(b.memory.unsafe),
+        "decided": list(b.memory.decided), "bought": list(b.memory.bought), "unsafe": list(b.memory.unsafe),      # (oldest first)
+        "sent_back": {m: list(ts) for m, ts in b.memory.sent_back.items()},
         "seen": {a: list(x) for a, x in b.memory.seen.items()}, "found": [list(x) for x in b.found],
         "read": list(b.memory.read), "offered": list(b.memory.offered), "said": dict(b.profile.said),
         "blocked": sorted(b.blocked), "subscriptions": dict(b.subscriptions), "producer_urls": dict(b.producer_urls),
@@ -405,13 +408,14 @@ def restore_buyer(b, s: dict) -> None:
             prof.stated_likes.add(cat)
         if cat not in s.get("likes", {}):
             prof.likes.pop(cat, None)
-    b.memory.decided |= set(s.get("decided", []))
+    b.memory.decided |= s.get("decided", [])
     b.memory.seen.update({a: (float(p), float(t)) for a, (p, t) in s.get("seen", {}).items()})
     b.found.extend(tuple(x) for x in s.get("found", []))
-    b.memory.bought |= set(s.get("bought", []))
+    b.memory.bought |= s.get("bought", [])
     b.memory.read |= s.get("read", [])
     b.memory.offered |= s.get("offered", [])
-    b.memory.unsafe |= set(s.get("unsafe", []))
+    b.memory.unsafe |= s.get("unsafe", [])
+    b.memory.sent_back.update({m: [float(t) for t in ts] for m, ts in s.get("sent_back", {}).items()})
     b.blocked |= set(s.get("blocked", []))
     b.subscriptions.update(s.get("subscriptions", {}))
     b.producer_urls.update(s.get("producer_urls", {}))
@@ -455,7 +459,7 @@ def buyer_catches_up(b, e: dict) -> None:
             b.memory.bought.add(e["offerId"])
         if e["status"] == "refunded" and o is not None:
             from ..crypto import jws_decode_unverified  # noqa: PLC0415
-            b.memory.avoid(jws_decode_unverified(o["offer"])[1])
+            b.memory.went_back(jws_decode_unverified(o["offer"])[1], e["t"])
         need = next((n for n in b.profile.needs if n.need_id == e.get("need")), None)
         if need is not None and need.status != "satisfied":
             need.status = "satisfied" if e["status"] == "completed" else "open"
@@ -515,7 +519,8 @@ def snapshot_seller(m) -> dict:
         "crowded": {d: list(x) for d, x in m.crowded.items()}, "tick_no": m.tick_no,
         "feedback_from": sorted([list(x) for x in m._feedback_from]), "last_markdown": dict(m.last_markdown),
         "subscriber_cards": dict(m.subscriber_cards),
-        "advice": [[*k, v] for k, v in m.advice.items()], "too_dear": [[*k, v] for k, v in m.too_dear.items()],
+        "advice": [[*k, v] for k, v in m.advice.items()], "too_dear": [[*k, *v] for k, v in m.too_dear.items()],
+        "approached": [[*k, *v] for k, v in m.approached.items() if clock.now() - v[0] < 86400.0],
         "offers": {sku: tok for sku, (tok, _) in m.offer_of_sku.items()},
         "sku_of_offer": {o: sku for o, sku in m.sku_of_offer.items() if sku in m.listings},   # (an order can be for an earlier offer)
         "proposed": sorted([list(x) for x in m.proposed]), "blocked_by": sorted(m.blocked_by),
@@ -566,7 +571,8 @@ def restore_seller(m, s: dict) -> None:
     m.last_markdown.update(s.get("last_markdown", {}))
     m.subscriber_cards.update(s.get("subscriber_cards", {}))
     m.advice.update({(p, c): v for p, c, v in s.get("advice", [])})
-    m.too_dear.update({(d, c): float(v) for d, c, v in s.get("too_dear", [])})
+    m.too_dear.update({(d, k, c): (float(v), float(t)) for d, k, c, v, t in s.get("too_dear", [])})
+    m.approached.update({(d, sku): (float(t), float(p)) for d, sku, t, p in s.get("approached", [])})
 
 
 def seller_catches_up(m, e: dict) -> None:
@@ -606,7 +612,8 @@ def restore_bank(bank, s: dict) -> None:
     bank.balances = defaultdict(float, {k: float(v) for k, v in s.get("balances", {}).items()})
     # (v0.3 kept one sum per mandate, without dates: those start anew)
     bank.spent = {k: [(float(t), float(x)) for t, x in v] for k, v in s.get("spent", {}).items() if isinstance(v, list)}
-    bank.done.update(s.get("done", {}))
+    # (oldest first, as they were made: the file has them by name)
+    bank.done.update(sorted(s.get("done", {}).items(), key=lambda kv: kv[1]["at"]))
 
 
 def bank_catches_up(bank, e: dict) -> None:
@@ -620,7 +627,7 @@ def snapshot_escrow(esc) -> dict:
     # the receipts already acted on are part of the escrow's books: forgetting them would let an old
     # receipt be "returned" a second time out of other customers' money
     return {"contracts": esc.contracts, "receipts": dict(esc._receipts), "bounced": dict(esc._bounced), "returning": dict(esc._returning), "books": esc.books,
-            "seq": esc._seq, "read_until": esc._read_until}
+            "seq": esc._seq, "read_until": esc._read_until, "there": esc._there}
 
 
 def restore_escrow(esc, s: dict) -> None:
@@ -631,7 +638,11 @@ def restore_escrow(esc, s: dict) -> None:
     esc._receipts.update(old if isinstance(old, dict) else dict.fromkeys(old, clock.now()))   # (v0.3 kept no dates)
     esc._bounced.update(s.get("bounced", {}))
     esc._returning.update(s.get("returning", {}))
-    esc._read_until = float(s.get("read_until", 0.0))
+    # (books that v0.3 wrote: what came in before the update is not sent back by itself. That version did not always write down
+    # that something had gone back, and had another name for it, so that the bank would do it a second time)
+    esc._read_until = float(s.get("read_until", clock.now()))
+    if s.get("there"):
+        esc._there = [[float(a), float(b)] for a, b in s["there"]]
     esc.books.update(s.get("books", {}))
     esc._seq = int(s.get("seq", 0))
     if "books" not in s:             # written by v0.3: count the contracts that are still there
@@ -654,6 +665,7 @@ CLOSED = ("released", "refunded", "cancelled")
 def escrow_catches_up(esc, e: dict) -> None:
     from ..protocol.schema import checkout_hash  # noqa: PLC0415
 
+    esc._there[-1][1] = max(esc._there[-1][1], e["t"])
     if e["op"] == "receipt":
         if e.get("returning"):
             esc._returning[e["id"]] = e["returning"]

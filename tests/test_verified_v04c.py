@@ -40,6 +40,14 @@ def later(seconds):
     clock.get_clock().advance(seconds)
 
 
+async def days(w, n, *also):
+    """So many days pass as they pass for nodes that are switched on: the escrow (and ``also``) looks after its things every eight hours."""
+    for _ in range(round(3 * n)):
+        later(8 * HOUR)
+        for a in (w.escrow, *also):
+            await a.upkeep()
+
+
 def thing(sku="t", price=20.0, *, title="mug", description="a mug", category="coffee", **kw):
     return Listing(**{**dict(sku=sku, kind=PHYSICAL, title=title, description=description, category=category, tags=["x"], list_price=price,
                              cost=5.0, inventory=9, ship_regions=["SG"]), **kw})
@@ -207,8 +215,8 @@ def test_a_paid_order_stays_open_until_the_escrow_has_taken_the_payment_or_sent_
     run(scenario)
 
 
-@pytest.mark.parametrize("days", [2, 31, 100])
-def test_money_that_nobody_says_a_word_about_goes_back(days):
+@pytest.mark.parametrize("off", [2, 31, 100])
+def test_money_that_nobody_says_a_word_about_goes_back(off):
     """Her computer went off between paying and telling the escrow. After thirty days nobody would take the receipt, and
     nobody would send the money back."""
     async def scenario(w):
@@ -218,13 +226,9 @@ def test_money_that_nobody_says_a_word_about_goes_back(days):
         await alice.buy(cand(await shop.produce("coffee")), reservation=40)
         paid = 300.0 - w.bank.balances[alice.principal_did]
         assert held and paid > 0 and len(alice.open_orders) == 1
-        later(12 * HOUR)
-        await w.escrow.upkeep()
+        await days(w, 2 / 3)
         assert w.bank.balances[w.escrow.did] == round(paid, 2)                # she may still come and say what it is for
-        for _ in range(days):
-            later(DAY)
-            await w.escrow.upkeep()
-            await w.bank.upkeep()
+        await days(w, off, w.bank)
         assert w.bank.balances[alice.principal_did] == 300.0 and w.bank.balances[w.escrow.did] == 0.0
         assert w.escrow.metrics.counters["unclaimed_returned"] == 1           # once
         alice.renew_mandates(alice.principal.key)
@@ -240,7 +244,8 @@ def test_a_statement_is_read_page_by_page_and_only_by_its_owner():
         await w.up()
         for i in range(450):                       # paid to the escrow for nothing it knows of, all in one moment
             w.bank.execute_payments([{"payer": payer.did, "payee": me.did, "amount": 1.0, "reference": f"r{i}"}])
-        later(2 * DAY)
+        await days(w, 2 / 3)
+        later(12 * HOUR)
         w.bank.execute_payments([{"payer": payer.did, "payee": me.did, "amount": 1.0, "reference": "today"}])
         await me.upkeep()
         assert w.bank.balances[payer.did] == 999.0 and w.bank.balances[me.did] == 1.0
@@ -581,7 +586,7 @@ def test_what_goes_back_is_not_ordered_again_at_another_price():
         assert shelf(shop).list_price < 30.0 and bought == ["returning"]
         again = ConsumerAgent("again", **w._buy(alice.principal, UserProfile(region="SG")), **w._base())
         st.restore_buyer(again, json.loads(json.dumps(st.snapshot_buyer(alice), default=st._jsonable)))
-        assert again.memory.done_with(verify_offer(shop.offer_of_sku["grinder"][0]))
+        assert again.done_with(verify_offer(shop.offer_of_sku["grinder"][0]))
     run(scenario)
 
 
@@ -886,68 +891,4 @@ def test_the_button_goes_by_the_price_on_the_page():
         assert mug["price"] == 24.0 and (letter["price"], letter["content"]) == (0.0, "text")      # what came free stays free
         out = await page_of(alice).react({"offerId": mug["offerId"], "what": "buy"})               # no limit named: what the page says
         assert out["purchases"][0]["status"] == "delivered" and out["purchases"][0]["amount"] <= 24.0
-    run(scenario)
-
-
-# ------------------------------------------------------------------ what the third verification found in the fixes of the second
-
-
-@pytest.mark.parametrize("how", ["answer lost", "killed before it is sent", "killed after it was sent", "disk full"])
-def test_a_payment_that_goes_back_cannot_fund_its_order_any_more(how):
-    """The escrow sent unclaimed money back and did not get to write that down. The payer came back, showed its receipt for an order
-    that was still open, and had goods for money that was no longer there: another buyer's."""
-    async def scenario(w):
-        shop, alice, bob = shop_of(w), w.person("alice", ["coffee"], funds=300.0), human(w, "bob")
-        await w.up()
-        await bob.buy(cand(await shop.produce("coffee")), reservation=40)             # delivered, he has not looked yet
-        (bobs,) = bob.open_orders
-        held_up(alice, w.escrow.rpc_url, "agora.escrow.fund")
-        await alice.buy(cand(await shop.produce("coffee")), reservation=40)
-        later(1.1 * DAY)
-        w.escrow.reclaim_after_s = 10 * DAY
-        note, send, log = w.escrow.note, w.escrow.client.send_message, []
-
-        class Killed(BaseException):
-            pass
-
-        def writes(op, data):
-            if op == "receipt" and (how == "disk full" or how == "killed after it was sent" and "back" in data):
-                raise OSError(28, "No space left on device") if how == "disk full" else Killed()
-            log.append(json.loads(json.dumps({"op": op, "t": clock.now(), **data}, default=st._jsonable)))
-
-        async def sends(url, msg, *a, **kw):
-            if msg["parts"][0]["data"]["type"] == "agora.transfer":
-                if how == "killed before it is sent":
-                    raise Killed()
-                await send(url, msg, *a, **kw)
-                if how == "answer lost":
-                    raise ConnectionError("no answer")
-            return await send(url, msg, *a, **kw)
-        before = json.loads(json.dumps(st.snapshot_escrow(w.escrow), default=st._jsonable))
-        w.escrow.note, w.escrow.client.send_message = writes, sends
-        try:
-            await w.escrow.upkeep()
-        except Killed:
-            again = type(w.escrow)("escrow", port=w.escrow.port, fee_bps=100, bank=w.escrow.bank, carriers={w.carrier.did}, http=w.net.client())
-            st.restore_escrow(again, before)
-            st.catch_up(again, log)
-            again.peers.update(w.escrow.peers)
-            again.reclaim_after_s = 10 * DAY
-            w.net.register(again.base_url, again.app)
-            w.escrow = again
-        else:
-            w.escrow.note, w.escrow.client.send_message = note, send
-        later(300)
-        await alice.follow_up_orders()                                               # she is back
-        for _ in range(3):
-            later(HOUR)
-            await w.escrow.upkeep()
-            await alice.follow_up_orders()
-            await shop.follow_up_orders()
-        assert alice.open_orders == {}
-        bought = w.escrow.books.get(shop.did, {"sales": 0})["sales"]                 # her order went through, or her money is back: not both
-        assert (bought, w.bank.balances[alice.principal_did]) in ((0, 300.0), (1, w.bank.balances[bob.principal_did]))
-        ((_, d),) = await bob.judge(bobs, True)
-        assert d["status"] == "completed"                                            # and his money is there
-        assert w.bank.balances[w.escrow.did] == pytest.approx(w.escrow.metrics.counters["fees"]) and not w.escrow._returning
     run(scenario)

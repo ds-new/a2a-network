@@ -338,8 +338,9 @@ def test_the_log_numbers_its_entries_and_survives_a_torn_line(tmp_path):
 # --------------------------------------------------------------------------- every step, every process
 
 
-def test_a_market_without_faults_balances():
-    m, bad = asyncio.run(ct.run_one())
+@pytest.mark.parametrize("kind", [{}, {"returns": True}, {"returns": True, "way_back": 0}])
+def test_a_market_without_faults_balances(kind):
+    m, bad = asyncio.run(ct.run_one(**kind))
     assert bad == [] and all(h.node.tick_errors == 0 for h in m.hosts.values())
     assert min(h.writes for h in m.hosts.values()) >= 2 and len(ct.points(m)) > 300
 
@@ -362,6 +363,19 @@ def test_kill_any_process_at_any_step_and_the_books_balance():
         faults = ct.several(m, seed)
         _, bad = asyncio.run(ct.run_one(*faults))
         assert bad == [], f"{'; '.join(map(str, faults))}: {bad}"
+
+
+def test_a_parcel_that_goes_back_and_a_payer_that_goes_off():
+    m, _ = asyncio.run(ct.run_one(returns=True))
+    every = ct.points(m, down=(1, 5))
+    for f in every[:: max(1, len(every) // 20)]:
+        _, bad = asyncio.run(ct.run_one(f, returns=True))
+        assert bad == [], f"{f}: {bad}"
+    m, _ = asyncio.run(ct.run_one())
+    pairs = asyncio.run(ct.away(m))
+    for pair in pairs[:: max(1, len(pairs) // 20)]:
+        _, bad = asyncio.run(ct.run_one(*pair))
+        assert bad == [], f"{'; '.join(map(str, pair))}: {bad}"
 
 
 def test_the_crash_test_notices_a_log_that_is_not_read_back(monkeypatch):

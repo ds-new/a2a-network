@@ -20,9 +20,10 @@ from __future__ import annotations
 import math
 from collections import Counter
 from dataclasses import dataclass, field
+from functools import lru_cache
 
 from .. import clock
-from ..crypto import SignatureError
+from ..crypto import SignatureError, jws_decode_unverified
 from ..protocol.records import sign_instruction
 from ..protocol.schema import ProtocolError
 from ..protocol.social import (SEEKING, OneTimeKey, make_social_card, plain_note, request_hash, verify_social_card)
@@ -31,6 +32,13 @@ from .base import reply
 RECEIVED = {"type": "agora.friend.received"}
 FORGET_S = 30 * 86400.0       # after this long the same person may be suggested, or may ask, once more
 ANSWER_WITHIN_S = 14 * 86400.0
+
+
+@lru_cache(maxsize=4096)
+def _once(token: str) -> tuple[str, dict]:
+    """A card (verified before) and what it says: one copy for all the agents of this process that keep it."""
+    return token, jws_decode_unverified(token)[1]
+
 
 
 @dataclass
@@ -114,7 +122,7 @@ class SocialLife:
             return None
         if cur is None or cur[1]["issuedAt"] < card["issuedAt"]:
             self.people.pop(did, None)
-            self.people[did] = (token, card)
+            self.people[did] = _once(token)
             if len(self.people) > 400:
                 del self.people[next(iter(self.people))]
         return card
