@@ -380,7 +380,7 @@ def test_a_model_buys_what_the_words_say_and_not_what_a_seller_makes_of_them():
             sku=(n := next(names)), kind=PHYSICAL, title=n, description="what everybody means by good tea", category=c, tags=[], list_price=price, cost=5.0,
             inventory=5, ship_regions=["SG"]))
         mei = human(w, "mei")
-        mei.profile.compare_quotes = False
+        mei.profile.compare_quotes, mei.profile.exact_words = False, True     # (exact_words: as in a node)
         mei.skills.remove("query_producers")                                  # (asked, the shop would make what she wants)
         await w.up()
         mei.profile.add_need(text="aged oolong from Taiwan", kind=PHYSICAL, category="tea", max_price=25.0)
