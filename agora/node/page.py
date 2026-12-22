@@ -34,7 +34,7 @@ from starlette.routing import Route
 from .. import clock
 from ..agents.consumer import ConsumerAgent, Reaction
 from ..crypto import SignatureError, jws_decode_unverified
-from ..protocol.schema import INFORMATION, ProtocolError
+from ..protocol.schema import INFORMATION, PHYSICAL, ProtocolError
 from .config import ConfigError, _need, _Table
 
 PAGE = Path(__file__).with_name("page.html")
@@ -116,6 +116,9 @@ class Page:
     async def need(self, body: dict) -> dict:
         b = self.buyer
         n = _need(_Table(body, "body"))
+        if n.quantity > (most := b.most_at_once(n.kind, n.category)):      # (else it would look, and bargain, and be turned away, for ever)
+            raise ConfigError("quantity" if most else "category", f"your agent may order at most {most} of one thing at a time (max_quantity "
+                              f"under [buy])" if most else "your agent may not order that: it buys inputs only (see [[buy.checkout_item]])")
         need = b.profile.add_need(text=n.text, kind=n.kind, category=n.category, max_price=n.max_price,
                                   quantity=n.quantity, ttl_s=n.ttl_hours * 3600, purpose=n.purpose)
         return {"need": {**need.brief(), "status": need.status}, "_created": True}
@@ -297,7 +300,8 @@ def buyers_view(b: ConsumerAgent, node) -> dict:
         "likes": {c: round(w, 2) for c, w in sorted(b.profile.likes.items(), key=lambda kv: -kv[1])[:30]},
         "dislikes": sorted(b.profile.dislikes), "onSale": dict(sorted(on_sale.items())[:200]), "blocked": [{"did": d, "name": names.get(d, "")} for d in sorted(b.blocked)][:100],
         "library": node.library(20), "attentionPerDay": b.profile.attention_per_day,
-        "mandates": {"budget": b.budget, "maxItemPrice": b.max_item_price, "maxOrderAmount": b.max_order_amount}}
+        "mandates": {"budget": b.budget, "maxItemPrice": b.max_item_price, "maxOrderAmount": b.max_order_amount,
+                     "maxQuantity": b.most_at_once(PHYSICAL, "")}}
 
 
 __all__ = ["Page", "buyers_view"]

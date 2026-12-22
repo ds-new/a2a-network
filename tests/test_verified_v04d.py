@@ -5,6 +5,7 @@ of a price that was too much, and what a buyer remembers of a shelf that was emp
 
 import asyncio
 import json
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -12,12 +13,16 @@ from test_hardening import cand, shop_of
 from test_open_network import human
 from test_prosumer import peer, run
 from test_verified_v04 import held_up
-from test_verified_v04c import DAY, HOUR, days, later, tell, text, thing
+from test_verified_v04c import DAY, HOUR, days, later, page_of, tell, text, thing
 
 from agora import clock
+from agora.agents.base import Peer
 from agora.agents.infra import BankAgent, EscrowAgent
 from agora.node import store as st
 from agora.node.audit import audit
+from agora.node.config import ConfigError, parse_config
+from agora.node.page import buyers_view
+from agora.node.runtime import Node, Services
 from agora.protocol.mandates import payment_mandate
 from agora.protocol.records import sign_instruction
 from agora.protocol.schema import INFORMATION, PHYSICAL, verify_offer
@@ -643,3 +648,40 @@ def test_the_audit_knows_how_long_money_has_been_waiting_in_a_quiet_market(tmp_p
         w.escrow.notice_absence()                                           # (it is there, and for some reason does not do its work)
         assert "14.0 days ago" in books()["problems"][0]
     run(scenario)
+
+
+# ------------------------------------------------------------------ found on the page itself
+
+
+def test_nobody_asks_in_vain_for_more_than_the_agent_may_order():
+    """Three pieces of tea were asked for on the page. The mandate allows for two at a time, so every shop turned the order away, and
+    the page said "looked 21 times" and nothing else."""
+    async def scenario(w):
+        shop, alice = w.seller("teahouse", {"tea": {"kind": PHYSICAL, "unit_cost": 8.0, "base_price": 17.0}}, None), human(w, "alice")
+        await w.up()
+        await alice.ingest([await shop.publish(thing("t", 17.0, title="Tieguanyin oolong", category="tea", cost=8.0))])
+        page, ask = page_of(alice), {"text": "tieguanyin oolong", "kind": "physical", "category": "tea", "max_price": 22.0}
+        with pytest.raises(ConfigError, match="at most 2 of one thing"):
+            await page.need({**ask, "quantity": 3})
+        with pytest.raises(ConfigError, match="at most 1 of one thing"):
+            await page.need({**ask, "kind": "information", "quantity": 2})
+        assert buyers_view(alice, SimpleNamespace(library=lambda n: []))["mandates"]["maxQuantity"] == 2 and alice.profile.needs == []
+        await page.need({**ask, "quantity": 2})
+        assert [(p["status"], p["quantity"]) for p in (await alice.step())["purchases"]] == [("delivered", 2)]
+    run(scenario)
+
+
+def test_a_node_that_is_to_get_more_than_it_may_order_says_so_when_it_starts(tmp_path):
+    def node(**buy):
+        need = {"text": "beans", "kind": "physical", "category": "coffee", "max_price": 30.0, "quantity": 5}
+        cfg = parse_config({"agent": {"name": "mei", "role": "consumer", "port": 34571, "state_dir": "mei"},
+                            "services": {"bank": "http://127.0.0.1:1", "escrows": ["http://127.0.0.1:2"], "logistics": "http://127.0.0.1:3"},
+                            "buy": {"region": "SG", "need": [need], **buy}}, base_dir=tmp_path)
+        n = Node(cfg)
+        ident = st.load_or_create_identity(tmp_path / "mei", with_principal=True)
+        other = Peer("did:key:zother", "http://127.0.0.1:1", "http://127.0.0.1:1/a2a", ["bank"], "x")
+        n.open(ident, Services(bank=other, escrows=[other], logistics=other))
+        return n.agent.profile.needs
+    with pytest.raises(ConfigError, match="at most 2 of one thing"):
+        node()
+    assert [x.quantity for x in node(max_quantity=5)] == [5]

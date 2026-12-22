@@ -21,6 +21,7 @@ from __future__ import annotations
 import hashlib
 import math
 from collections import defaultdict
+from sys import intern
 
 import numpy as np
 
@@ -51,17 +52,18 @@ def _b(x: float, base: float = 2.0, cap: int = 8) -> int:
 
 
 def item_tokens(offer: dict) -> list[str]:
-    return ([f"offer:{offer['offerId']}", f"producer:{offer['producer']}", f"cat:{offer['category']}",
-             f"kind:{offer['kind']}", f"price_b:{_b(offer['price']['amount'])}"]
-            + [f"tag:{t}" for t in offer.get("tags", [])[:4]])
+    # (interned: they are kept in the history and in the training examples, and most of them come up again and again)
+    return [intern(x) for x in [f"offer:{offer['offerId']}", f"producer:{offer['producer']}", f"cat:{offer['category']}",
+                                f"kind:{offer['kind']}", f"price_b:{_b(offer['price']['amount'])}"]
+            + [f"tag:{t}" for t in offer.get("tags", [])[:4]]]
 
 
 def context_tokens(c: Candidate) -> list[str]:
     f = c.features
-    return [f"src:{c.source}", f"inn:{int(c.in_network)}", f"rep_b:{int(f.get('reputation', 0) * 5)}",
-            f"pop_b:{_b(f.get('popularity', 0))}", f"match_b:{int(f.get('intent_match', 0) * 5)}",
-            f"lab:{int(bool(f.get('labels')))}", f"endorsed:{int(bool(c.endorsers))}",
-            f"kind_cat:{c.kind}:{c.offer['category']}"]
+    return [intern(x) for x in (
+        f"src:{c.source}", f"inn:{int(c.in_network)}", f"rep_b:{int(f.get('reputation', 0) * 5)}",
+        f"pop_b:{_b(f.get('popularity', 0))}", f"match_b:{int(f.get('intent_match', 0) * 5)}",
+        f"lab:{int(bool(f.get('labels')))}", f"endorsed:{int(bool(c.endorsers))}", f"kind_cat:{c.kind}:{c.offer['category']}")]
 
 
 # --------------------------------------------------------------------------- #

@@ -29,7 +29,7 @@ import json
 import math
 from collections import Counter, OrderedDict, defaultdict, deque
 from dataclasses import asdict, dataclass, field, replace
-from typing import Protocol
+from typing import NamedTuple, Protocol
 
 import numpy as np
 
@@ -42,8 +42,8 @@ from ..mind.consumer_brain import UNASKED, ConsumerRuleBrain
 from ..mind.memory import Memory, Recent
 from ..mind.profile import UserProfile
 from ..mind.skills import SkillRegistry
-from ..protocol.mandates import (VCT_OPEN_CHECKOUT, VCT_OPEN_PAYMENT, MandateError, checkout_mandate,
-                                 open_mandate_parties, payment_mandate, renewed, standing_mandates)
+from ..protocol.mandates import (VCT_OPEN_CHECKOUT, VCT_OPEN_PAYMENT, MandateError, checkout_mandate, most_at_once,
+                                 open_mandate_parties, order_rules, payment_mandate, renewed, standing_mandates)
 from ..protocol.negotiation import BuyerPolicy
 from ..protocol.records import (UNCONFIRMED, make_review, sign_instruction, verify_checkout_signature, verify_content,
                                 verify_delivery, verify_instruction, verify_settlement)
@@ -99,6 +99,16 @@ class Reaction:
     dwell_time: float = 0.0
     wants_buy: bool = False
     reservation: float = 0.0
+
+
+class Received(NamedTuple):
+    """Something that another agent sent: a proposal, or a friend's recommendation."""
+    offer_id: str
+    token: str
+    offer: dict
+    source: str
+    endorsers: tuple[str, ...] = ()
+    endorsement_token: str | None = None
 
 
 class PrincipalPolicy(Protocol):
@@ -161,7 +171,7 @@ class ConsumerAgent(AgoraAgent):
         self.memory = Memory()
         self.queue: list[Candidate] = []
         self.max_queue = 400                      # undecided items kept between two ticks
-        self.inbox: deque[Candidate] = deque(maxlen=300)    # what was received lately (read by the x_for_you skill)
+        self.inbox: deque[Received] = deque(maxlen=300)    # what was received lately (read by the x_for_you skill)
         self._strikes: dict[str, int] = {}        # sender -> proposals it made without grounds (oldest forgotten first)
         self._told_blocked: dict[str, int] = {}   # producer -> day it was last told that it is blocked
         self.friends: dict[str, str] = {}
@@ -171,7 +181,7 @@ class ConsumerAgent(AgoraAgent):
         self.blocked: set[str] = set()
         self.muted_keywords: list[str] = []
         self.daily: Counter = Counter()
-        self.decision_log: deque = deque(maxlen=1000)
+        self.decision_log: deque = deque(maxlen=400)
         self.record_ttl_s = 3 * 3600.0            # how long an escrow's word about a seller is taken as current
         self.decoys: list[str] = []               # topics carried so that peers cannot tell which ones matter
         self._explore_day, self._explore_topic = -1, ""
@@ -220,6 +230,10 @@ class ConsumerAgent(AgoraAgent):
         if agent != self.did or payer_agent != self.did or who != payer:
             raise MandateError("the two mandates must be signed by one principal, for this agent")
         self.open_checkout, self.open_payment, self.principal_did = open_checkout, open_payment, who
+
+    def most_at_once(self, kind: str, category: str) -> int:
+        """How many of one thing the principal lets this agent order at a time. No seller and no escrow takes an order for more."""
+        return most_at_once(order_rules(self.open_checkout), kind, category)
 
     def mandates_until(self) -> float:
         """When the first of the standing mandates runs out. After that this agent can buy nothing."""
@@ -513,7 +527,7 @@ class ConsumerAgent(AgoraAgent):
                       meta={"from": producer, "pitch": str(sig.get("pitch", ""))[:240]})
         self.first_seen.setdefault(oid, source)
         self.queue.append(c)
-        self.inbox.append(c)
+        self.inbox.append(Received(oid, token, offer, source))
         return reply({"type": "agora.proposal.ack", "queued": True})
 
     async def on_recommend(self, ctx, data, handle):
@@ -535,7 +549,7 @@ class ConsumerAgent(AgoraAgent):
                       endorsement_token=by, meta={"from": sender, "pitch": str(sig.get("note", ""))[:240]})
         self.first_seen.setdefault(oid, "friend")
         self.queue.append(c)
-        self.inbox.append(c)
+        self.inbox.append(Received(oid, token, offer, "friend", tuple(ch["endorsers"]), by))
         return reply({"type": "agora.ack", "accepted": True})
 
     async def on_query(self, ctx, data, handle):

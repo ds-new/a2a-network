@@ -84,7 +84,7 @@ config error: input[0].category: 'raw:tea' is not an input of any capability
 
 **[sell]**：`referral_bps`（300）、`regions`、`min_margin`（0.15）、`ttl_hours`（48）、`min_batch`（5）、`open_with_stock`（true）。`[[sell.capability]]`：`category`、`kind`、`unit_cost`、`base_price`、`inputs`、`input_price`、`min_quantity`、`trade`、`lead_days`、`paid_only`、`advises`。`[[sell.product]]`：上架用的模板：`category`、`title`、`description`、`tags`、`inventory`、`content` / `teaser`、`ttl_hours`。每个 capability 至少一份。
 
-**[buy]**：`region`、`disclosure`（public / subscribers / private）、`budget`（每 30 天的上限）、`max_item_price`、`max_order_amount`、`likes`、`dislikes`、`price_max`、`default_price_max`、`info_price_max`、`attention_per_tick`、`attention_per_day`（真人默认 12）、`exact_words`、`max_quantity`、`trade`、`browse`（注意力有空时，自己去找你可能喜欢的；个人默认开，做生意的默认关）、`explore`（偶尔看点你没提过的）、`use_evidence`、`compare_quotes`、`use_x_skills`。`[[buy.need]]`：`text`、`kind`、`category`、`max_price`、`quantity`、`ttl_hours`、`purpose`，只在第一次启动时加入。`[[buy.checkout_item]]`：授权允许买什么，不写就按上面的设置推出来。
+**[buy]**：`region`、`disclosure`（public / subscribers / private）、`budget`（每 30 天的上限）、`max_item_price`、`max_order_amount`、`likes`、`dislikes`、`price_max`、`default_price_max`、`info_price_max`、`attention_per_tick`、`attention_per_day`（真人默认 12）、`exact_words`、`max_quantity`（同一样东西一次最多买几件，默认 2；写在授权里，要得更多的需求当场拒绝）、`trade`、`browse`（注意力有空时，自己去找你可能喜欢的；个人默认开，做生意的默认关）、`explore`（偶尔看点你没提过的）、`use_evidence`、`compare_quotes`、`use_x_skills`。`[[buy.need]]`：`text`、`kind`、`category`、`max_price`、`quantity`、`ttl_hours`、`purpose`，只在第一次启动时加入。`[[buy.checkout_item]]`：授权允许买什么，不写就按上面的设置推出来。
 
 **[buy.social]**：写了才交友，不写就谁也不找、谁也不答。`adult = true`（必须）、`seeking`（friends / activity-partner / professional / language-exchange）、`languages`、`about`、`tags`、`contact`（只在两边都点头之后加密交给对方）。
 
@@ -120,7 +120,8 @@ config error: input[0].category: 'raw:tea' is not an input of any capability
 
 ```bash
 python -m agora.node.crashtest --down 1 5          # 每个断点断一次
-python -m agora.node.crashtest --returns --down 1 5  # 同样，而且第一件货被退回去
+python -m agora.node.crashtest --returns --down 1 5  # 同样，而且第一件货被退回去（路上 16 小时）
+python -m agora.node.crashtest --away              # 付款的人刚付完钱就离线一两天，同时银行或托管方再断一次
 python -m agora.node.crashtest --random 400        # 一次断两到五处，随机 400 组
 python -m agora.node.localnet --dir /tmp/killed --ticks 20 --kill 15   # 真实进程，随机 kill -9 十五次
 python -m agora.node.audit /tmp/killed/state/bank /tmp/killed/state/escrow   # 离线对账
@@ -131,7 +132,7 @@ python -m agora.node.audit /tmp/killed/state/bank /tmp/killed/state/escrow   # �
 <!-- crash results -->
 <!-- /crash results -->
 
-`audit` 只读磁盘上的文件：银行的余额等于开户的钱，托管账户里的钱等于它还没结算的订单加手续费，每一份合约的收支和银行流水一致。付给了托管方、却还没有哪一单认领的钱单独列出来：买方刚付完款时是正常的，托管方一天之后会把它退回去，超过两天还在就算对不上。
+`audit` 只读磁盘上的文件：银行的余额等于开户的钱，托管账户里的钱等于它还没结算的订单加手续费，每一份合约的收支和银行流水一致。付给了托管方、却还没有哪一单认领的钱单独列出来：买方刚付完款时是正常的，托管方一天之后会把它退回去，超过两天还在就算对不上（天数算到各方日志里最晚的那一刻为止）。
 
 ## 6. 放到公网上
 

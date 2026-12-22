@@ -70,7 +70,7 @@
 
 `public` 以外的兴趣卡，给谁就单独给谁开一张，`for` 写着他的 DID。它不经 gossip 转交；收到的卡不是开给自己的，不存也不用；拿着别人的卡上门，和没有依据一样。所以把卡转给第三方，既帮不了他，也害不了他。
 
-同一件货一天最多上门一次（对方在求购的除外）。对方说过「太贵」的，降到那个价的 95% 以下才再来：前 6 次「太贵」不算卖方的过失，再往后就算。
+同一件货一天最多上门一次（对方在求购的除外）。对方说过「太贵」的，一周之内不再拿同样贵的来：降到那个价的 95% 以下，或者对方的新卡把上限提到了这个价以上，才再来（按「实体或信息 + 品类」记）。前 6 次「太贵」不算卖方的过失，再往后就算，贵到进不了门的也一样计数。
 
 ### 2.3 查询
 
@@ -116,7 +116,7 @@
 
 | type | 主要字段 | 返回与规则 |
 |---|---|---|
-| `agora.pay` | `openPaymentMandate`, `paymentMandate`, `reference` | `agora.payment.receipt {receipt}` |
+| `agora.pay` | `openPaymentMandate`, `paymentMandate`, `reference` | `agora.payment.receipt {receipt}`。收款方必须是一个账户（`did:` 开头），`reference` 最多 200 个字符：收款的人要在自己的流水里读到它 |
 | `agora.paid` | `openPaymentMandate`（过期的也行）, `instruction`：智能体签名的 `{reference}` | 付过没有？`agora.payment.receipt {receipt}`，或 `agora.payment.none {final}`。`final: true` 是**最终答复**：没付过的，从此不会再付。付款人在这家银行还没有账户时，`final` 是 `false`，并带上银行的时间 `at`：等付款授权（一小时有效）按这个时间过期了，才算定论 |
 | `agora.transfer` | `orders[]`：签名的 `agora.transfer-order {to, amount, currency, reference}`，一次最多 200 笔 | `agora.transfer.receipts {receipts[]}`；一批要么全部执行，要么一笔都不动 |
 | `agora.balance` | `instruction` | `agora.balance {did, balance}`，只返回签名者自己的 |
@@ -133,7 +133,7 @@
 | type | 谁能发 | 规则与返回 |
 |---|---|---|
 | `agora.escrow.open` | 买方 | `checkout`, `checkoutMandate`, `openCheckoutMandate`。托管方自己验一遍委托人的结账授权链，记住委托人。一张报价单只有一份合约。将来分不出去的（各级分成加托管费超过总价、收款人是托管方自己、收款账户根本不是一个 DID）、判断不了的（实物，而承运方不是它认识的那几家）当场不接。返回 `agora.escrow.opened {escrowId, payTo, amount, currency}` |
-| `agora.escrow.fund` | 任何人 | `escrowId`, `receipt`。回执的金额、币种、付款人、时间都对得上，合约转为 `funded`，返回 `agora.escrow.funded {reclaimableAt}`；否则原路退回，返回 `agora.escrow.fund_refused {reason, returned}`。每张回执只处理一次；退回过的再拿来，得到的还是那句「已经退了」 |
+| `agora.escrow.fund` | 任何人 | `escrowId`, `receipt`。回执的金额、币种、付款人、时间都对得上，合约转为 `funded`，返回 `agora.escrow.funded {reclaimableAt}`；否则原路退回，返回 `agora.escrow.fund_refused {reason, returned}`。每张回执只处理一次：要退的先记下来，再让银行退，从记下的那一刻起它不能再给任何订单付款；退回过的再拿来，得到的还是那句「已经退了」 |
 | `agora.escrow.status` | 任何人 | `escrowId` → `agora.escrow.status {status, checkoutHash, amount, delivered, reclaimableAt?, claimableAt?, settlement?}`；`escrowIds[]`（最多 200）→ `agora.escrow.statuses {orders[]}` |
 | `agora.escrow.lock` | 卖方 | 发货前调用：买方的取回时间从此刻重新算一次，只算一次。返回 `agora.escrow.locked {deliverBy}` |
 | `agora.escrow.delivered` | 任何人 | `escrowId`, `proof`：承运方签名的签收回执，或卖方签名的内容（哈希必须等于报价单承诺的）。返回 `agora.escrow.delivery_noted {claimableAt}`。实物由承运方直接登记，不等卖方 |
@@ -141,7 +141,7 @@
 | `agora.escrow.release` | 买方 | 放款：卖方得「总价 − 托管费 − 各级分成」，付到报价单的 `payTo` |
 | `agora.escrow.dispute` | 买方 | `evidence`：退货回执，或哈希不符而有卖方签名的内容。成立就全额退款。实物退回来要时间，所以可以先说一声：没有证据的第一次争议返回 `agora.dispute.noted {until}`，卖方领款的时间推迟到 7 天后，其间承运方收到退货就退款；过了 `until` 还没有，返回 `agora.dispute.rejected`，货款归卖方。只能推迟一次：说了退却留着货的人，除了让卖方多等几天什么也得不到 |
 | `agora.escrow.reclaim` | 买方 | 注资满 24 小时（锁定过则从锁定算）而没有交付记录，全额取回。卖方锁定过的实物订单，托管方先让承运方撤单（`agora.call-off`）：送到了就登记交付、不退；没送过的以后也不会再送；承运方联系不上，最多再等 7 天。卖方锁定过才记一次退款（`refunded`）；从没锁定过的记作取消（`cancelled`），不进卖方的记录：否则谁都可以付款、不告诉卖方、一天后取回，白白弄脏它的名声 |
-| `agora.escrow.claim` | 卖方 | 交付满 72 小时而买方没有确认（说过要退货的，满 7 天而没退回来），按正常放款分账。实物先问承运方包裹是不是回来了：回来了就退款给买方，不管买方在不在线；承运方联系不上，最多再等 7 天 |
+| `agora.escrow.claim` | 卖方 | 交付满 72 小时而买方没有确认（说过要退货的，满 7 天而没退回来），按正常放款分账。实物先问承运方包裹是不是回来了：回来了就退款给买方，不管买方在不在线；正在回来的路上，就当买方说过要退货；承运方联系不上，或者答的是一个错误，最多再等 7 天。问完之后时间再核对一次：买方可能就在这时候说了要退货 |
 | `agora.escrow.returned` | 承运方 | `escrowId`, `proof`：退货回执。包裹回到承运方手里，由它自己来说一声，合约当场退款 |
 | `agora.escrow.cancel` | 卖方 | 未结算的合约，全额退给付款人，记作取消。**送到了的不能取消**：锁定过的实物订单先问承运方，送到了就登记交付，指令作废（它可能是迟到的）。送到之后仍愿意退钱的，指令里写明 `delivered: true`，那是一次退款，照样进卖方的记录 |
 | `agora.escrow.complain` | 买方 | 已放款的订单，60 天内发现货不对版，记进卖方的记录。每单一次；统计的是投诉过的**买家数**。返回 `agora.escrow.complaint_noted` |
@@ -150,7 +150,11 @@
 
 **结算只发生一次，而且会做完。** 托管方先把「准备怎么分」写进合约（状态 `settling`），再调银行；从这一刻起别的指令都动不了它。银行对第一次请求明确拒绝，合约回到原来的状态；银行没有回音，合约带着方案留在 `settling`，每一轮重发一次，直到银行确认。因为转账是幂等的，重发不会多付。重发被拒绝也不退回：第一次可能已经付出去了。
 
-**没有主的钱会自己回去。** 买方付了款，还没来得及出示回执就断了电，钱就停在托管方账上，哪一单都不是。托管方每小时看一次银行流水（`agora.statement`），到账满一天而没有人说起过的，原路退回；付款人以后再拿着回执来，得到的是「已经退了」。
+**没有主的钱会自己回去。** 买方付了款，还没来得及出示回执就断了电，钱就停在托管方账上，哪一单都不是。托管方每小时看一次银行流水（`agora.statement`，从上次看到的地方接着看，不管隔了多久），到账满一天而没有人说起过的，原路退回；付款人以后再拿着回执来，得到的是「已经退了」。别的托管方退回来的钱不再退（两家会来回退个没完），留给经营的人处理。
+
+**没有人回来的订单也会有个了结。** 付了钱或者送了货之后，再也没有人来（电脑丢了）：某一方本来可以拿走这笔钱而过了 30 天没来拿，托管方就替它办了。没送到的退给买方，送到了的付给卖方，条件和自己来办时一样。
+
+**沉默只在有人听得见的时候才算数。** 上面这些等待期（一天、24 小时、72 小时、7 天），托管方自己至少要在场半天。它停机两天再回来，第一件事不能是把一直在敲门的买家的钱退掉，或者把货款付给先到的那一方。几乎不在场的托管方，最多再多等两周。
 
 ### 2.8 物流与标注
 
@@ -159,7 +163,7 @@
 | `agora.ship` | 承运方 | `order`：卖方签名的 `agora.ship-order {checkout, escrowId}` → `agora.delivery {delivery}`。只接报价单上写着自己的单，而且先问托管方：钱在托管里才发货（一家托管方都不认识的承运方只能信卖方的话）。同一张报价单再发一次，得到同一张回执，不会多发一件。承运方自己去托管方登记，登记不上每轮重试 |
 | `agora.call-off` | 承运方 | `order`：卖方或托管方签名的 `{checkout, escrowId?}`：这一单不发了。发过的返回 `agora.delivery {delivery}`；没发过的返回 `agora.delivery.none`，从此不会再发，迟到的发货单到了也不执行 |
 | `agora.return` | 承运方 | `order`：买方签名的 `agora.return-order {checkout}` → 收到退件后 `agora.delivery`（status=returned），还没收到 `agora.return.expected`，过一阵再问。只对自己送过的订单签，每单一次。退件到了，承运方同时告诉托管方 |
-| `agora.track` | 承运方 | `checkout` → `agora.delivery {delivery, returned?}`（`returned` 是退货回执，包裹回来了才有）或 `agora.delivery.none` |
+| `agora.track` | 承运方 | `checkout` → `agora.delivery {delivery, returned?, expected?}`（`returned` 是退货回执，包裹回来了才有；`expected` 是买方从什么时候起说要退、而包裹还没到）或 `agora.delivery.none` |
 | `agora.labels.query` | 标注方 | `subject` → `agora.labels {labels[]}` |
 
 承运方配置了 `confirm_delivery` / `confirm_return` 时，只有确认包裹真的交接了才签字；没配置的照单签收，只适合演示。
@@ -241,7 +245,7 @@
 | `relevant` | 符合用户兴趣 | 放行展示时 |
 | `off-topic` | 与用户兴趣不符 | 决策时 |
 | `disliked-category` | 用户说过不要这个品类 | 收件或决策时（硬性） |
-| `too-expensive` | 别的都合适，只是超过用户的价格上限。上限的 1.25 倍以内允许上门（议价还能降下来），同一个卖方前 6 次被这样拒绝不进它的命中率 | 收件或决策时 |
+| `too-expensive` | 别的都合适，只是超过用户的价格上限。上限的 1.25 倍以内允许上门（议价还能降下来），更贵的在门口就被挡住；不管在哪里被挡，同一个卖方前 6 次不进它的命中率，之后都算 | 收件或决策时 |
 | `low-trust` | 卖方的已验证记录太差 | 决策时（硬性） |
 | `unsafe` | 订阅的标注方或安全规则判为不安全 | 决策时（硬性） |
 | `attention-budget` | 相关，但注意力额度已用完。不算卖方的过失：不进它的命中率；卖方据此退避 1、2、4、最多 6 轮 | 收件或决策时 |

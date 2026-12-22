@@ -127,6 +127,16 @@ def _constraint(p: dict, ctype: str) -> dict | None:
     return next((c for c in p.get("constraints", []) if c.get("type") == ctype), None)
 
 
+def most_at_once(rules: list[dict], kind: str, category: str) -> int:
+    """How many of one thing these rules let an agent order at a time (0: none at all)."""
+    return max((int(r.get("maxQuantity", 1)) for r in rules if r.get("kind") in (None, kind) and r.get("category") in (None, category)), default=0)
+
+
+def order_rules(open_checkout: str) -> list[dict]:
+    """What a standing mandate lets its agent order."""
+    return (_constraint(jws_decode_unverified(open_checkout)[1], "checkout.line_items") or {}).get("items", [])
+
+
 def verify_checkout_chain(open_token: str, closed_token: str, *, merchant: str, any_age: bool = False) -> tuple[str, dict]:
     """Merchant-side check. Returns (principal DID, checkout payload). ``any_age``: the quote may have expired
     meanwhile (the escrow took the order, and the money, while it was valid)."""
@@ -141,9 +151,7 @@ def verify_checkout_chain(open_token: str, closed_token: str, *, merchant: str, 
         raise MandateError("merchant not allowed by the open checkout mandate")
     rules = (_constraint(op, "checkout.line_items") or {}).get("items", [])
     for li in checkout["lineItems"]:
-        ok = any((r.get("kind") in (None, li["kind"])) and (r.get("category") in (None, li["category"]))
-                 and li["quantity"] <= r.get("maxQuantity", 1) for r in rules)
-        if not ok:
+        if li["quantity"] > most_at_once(rules, li["kind"], li["category"]):
             raise MandateError(f"line item {li['title']!r} is outside the user's intent")
     return op["iss"], checkout
 

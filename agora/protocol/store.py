@@ -214,7 +214,7 @@ class ObjectStore:
         self._expiry: list[tuple[float, str, str]] = []
         # digests of tokens looked at since yesterday, good or bad: not looked at twice (and those of the day before)
         self._seen: set[bytes] = set()
-        self._seen_before: set[bytes] = set()
+        self._seen_before: frozenset[bytes] = frozenset()
         self._seen_since = clock.now()
         self._max_seen = 60_000
 
@@ -250,7 +250,7 @@ class ObjectStore:
 
     def _remember(self, digest: bytes) -> None:
         if len(self._seen) >= self._max_seen // 2:
-            self._seen_before, self._seen, self._seen_since = self._seen, set(), clock.now()
+            self._seen_before, self._seen, self._seen_since = frozenset(self._seen), set(), clock.now()
         self._seen.add(digest)
 
     def _turn_down(self, o: Parsed) -> None:
@@ -459,7 +459,7 @@ class ObjectStore:
         """Forget what has expired. Cheap: only expired objects are touched. Returns how many went."""
         now, gone = clock.now() if now is None else now, 0
         if now - self._seen_since > 86400.0:
-            self._seen_before, self._seen, self._seen_since = self._seen, set(), now
+            self._seen_before, self._seen, self._seen_since = frozenset(self._seen), set(), now      # (packed: it does not grow any more)
         while self._expiry and self._expiry[0][0] < now:
             _, kind, key = heapq.heappop(self._expiry)
             o = self._objects.get((kind, key))

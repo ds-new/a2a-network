@@ -35,6 +35,7 @@ import json
 import math
 from collections import Counter, defaultdict, deque
 from dataclasses import asdict, dataclass, field, replace
+from sys import intern
 from typing import Callable
 
 from .. import clock
@@ -168,7 +169,7 @@ class MerchantAgent(AgoraAgent):
         self.sent: Counter = Counter()  # (consumer, day) -> proposals
         self.last_demand: dict | None = None
         self.memory = Memory()
-        self.decision_log: deque = deque(maxlen=1000)
+        self.decision_log: deque = deque(maxlen=400)
         self.skills = SkillRegistry()
         self.skills.add(*producer_base_skills())
         if use_x_skills:
@@ -1129,7 +1130,8 @@ class MerchantAgent(AgoraAgent):
         # answer (so a replayed token counts for nothing): otherwise anyone could steer a competitor's prices
         # with made-up feedback. (Nothing is remembered about feedback that does not count: junk must not
         # fill memory.)
-        pair, once = (fb["from"], fb["offerId"]), (fb["from"], fb["offerId"], fb["decision"])
+        pair = intern(fb["from"]), intern(fb["offerId"])
+        once = *pair, intern(fb["decision"])
         if (pair not in self.proposed and pair not in self.shown and not self.anyones_feedback) or once in self._feedback_from:
             self.metrics.inc("feedback_ignored")
             return

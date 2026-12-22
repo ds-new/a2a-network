@@ -89,7 +89,7 @@ const WORDS = {
   en: {
     of: "{name}'s agent", balance: "{n} in the account", peers: "knows {n} other agents", lang: "中文",
     ask: "What should your agent get for you?", askText: "In your words", askKind: "It is", physical: "a thing", information: "something to read",
-    askCat: "Category", askMax: "Up to, each", askQty: "How many", askGo: "Go and get it", asked: "Your agent is looking for it.",
+    askCat: "Category", askMax: "Up to, each", askQty: "How many", askGo: "Go and get it", asked: "Your agent is looking for it.", askedDear: "Your agent is looking for it. It can pay {order} at most for the whole order.",
     waiting: "Waiting for you", nothing: "Nothing needs you. Your agent lets things in as they come; look again later.",
     auto: "This node answers by fixed rules, so nothing waits here. To decide yourself, set mode = \"human\" under [principal] in its configuration.",
     from: "from {who}", unknown: "a seller your agent has not met", price: "{n} {cur}", several: "{n} {cur} each, {q} pieces: {all} {cur}", free: "Free",
@@ -113,7 +113,7 @@ const WORDS = {
     block: "Block", invite: "Invite a friend", inviteText: "Give this to one person you know. It works once, for a week.",
     join: "Take up an invite", joinText: "Paste what your friend gave you", joinGo: "Connect", joined: "You are connected.", joinFailed: "That did not work. The invite may be used or out of date.",
     selling: "Selling", stock: "In stock: {n}", sold: "{orders} orders, {units} units, {rev} taken in", makeMore: "Make another batch of {cat}", made: "It is on offer now.",
-    tastes: "What your agent goes by", likes: "Likes", dislikes: "Never show", add: "Add", remove: "Remove", category: "Category", stops: "Your agent may spend {budget} in any 30 days, {item} on one item, {order} on one order.",
+    tastes: "What your agent goes by", likes: "Likes", dislikes: "Never show", add: "Add", remove: "Remove", category: "Category", stops: "Your agent may spend {budget} in any 30 days, {item} on one item, {order} on one order, and order {q} of one thing at a time.",
     blocked: "Blocked sellers", unblock: "Let them in again", service: "This node serves others", done: "Done.", lost: "The node does not answer. Is it running?",
     key: "Open this page with the link that the node prints: python -m agora.node --config your.toml --page", completed: "done", delivered: "arrived", refunded: "sent back", cancelled: "called off by the seller",
     undelivered: "not delivered yet", unsettled: "being settled", rejected: "no deal", error: "went wrong", reclaimed: "money taken back", dispute_rejected: "the seller was paid all the same", returning: "on its way back",
@@ -124,7 +124,7 @@ const WORDS = {
   zh: {
     of: "{name} 的智能体", balance: "账户余额 {n}", peers: "认识 {n} 个其他智能体", lang: "English",
     ask: "想让智能体替你去找什么？", askText: "用你自己的话说", askKind: "它是", physical: "实物", information: "信息内容",
-    askCat: "类别", askMax: "单价上限", askQty: "数量", askGo: "去找", asked: "智能体已经在找了。",
+    askCat: "类别", askMax: "单价上限", askQty: "数量", askGo: "去找", asked: "智能体已经在找了。", askedDear: "智能体已经在找了。整单最多付 {order}。",
     waiting: "等你决定", nothing: "现在没有要你决定的事。有合适的东西进来时会放在这里。",
     auto: "这个节点按固定规则替你回答，所以这里不会有东西等你。想自己决定，请在配置的 [principal] 里设置 mode = \"human\"。",
     from: "来自 {who}", unknown: "智能体还不认识的卖家", price: "{n} {cur}", several: "每件 {n} {cur}，{q} 件共 {all} {cur}", free: "免费",
@@ -148,7 +148,7 @@ const WORDS = {
     block: "拉黑", invite: "邀请朋友", inviteText: "把它交给一位你认识的人。只能用一次，一周内有效。",
     join: "接受邀请", joinText: "把朋友给你的内容粘贴到这里", joinGo: "建立联系", joined: "已经建立联系。", joinFailed: "没有成功。邀请可能已被使用或已过期。",
     selling: "在卖的", stock: "库存：{n}", sold: "{orders} 单，{units} 件，收入 {rev}", makeMore: "再做一批 {cat}", made: "已经上架。",
-    tastes: "智能体判断的依据", likes: "喜欢", dislikes: "永远不要", add: "添加", remove: "去掉", category: "类别", stops: "智能体任意 30 天内最多花 {budget}，单件不超过 {item}，单笔不超过 {order}。",
+    tastes: "智能体判断的依据", likes: "喜欢", dislikes: "永远不要", add: "添加", remove: "去掉", category: "类别", stops: "智能体任意 30 天内最多花 {budget}，单件不超过 {item}，单笔不超过 {order}，同一样东西一次最多买 {q} 件。",
     blocked: "已拉黑的卖家", unblock: "重新放行", service: "这个节点为其他智能体提供服务", done: "好了。", lost: "节点没有回应。它在运行吗？",
     key: "请用节点给出的链接打开本页：python -m agora.node --config your.toml --page", completed: "完成", delivered: "已送达", refunded: "已退货", cancelled: "卖家取消",
     undelivered: "尚未送达", unsettled: "结算中", rejected: "没谈成", error: "出错了", reclaimed: "已取回货款", dispute_rejected: "货款还是归了卖家", returning: "退回途中",
@@ -241,20 +241,23 @@ function person(p, asks) {
            : [btn(t("askThem"), "yes", (b) => act(b, "person", { did: p.did, yes: true, note: note.value }, t("askedThem"))), btn(t("notNow"), "", (b) => act(b, "person", { did: p.did, yes: false }))],
       btn(t("block"), "plain", (b) => act(b, "person", { did: p.did, block: true }))));
 }
-function askForm(onSale) {
+function askForm({ onSale, mandates }) {
   const f = {};
-  const known = (e) => { const k = onSale[e.target.value.trim()]; if (k) f.kind.value = k; };
+  const most = () => { f.qty.max = f.kind.value === "information" ? 1 : mandates.maxQuantity; };
+  const known = (e) => { const k = onSale[e.target.value.trim()]; if (k) { f.kind.value = k; most(); } };
   const field = (k, label, node) => { f[k] = node; return el("label", {}, label, node); };
   return el("form", { class: "ask", onsubmit: (e) => { e.preventDefault();
-      act(e.submitter, "need", { text: f.text.value, kind: f.kind.value, category: f.cat.value.trim(), max_price: Number(f.max.value), quantity: Number(f.qty.value) }, t("asked"));
+      const all = Number(f.max.value) * Number(f.qty.value);
+      act(e.submitter, "need", { text: f.text.value, kind: f.kind.value, category: f.cat.value.trim(), max_price: Number(f.max.value), quantity: Number(f.qty.value) },
+        all > mandates.maxOrderAmount ? t("askedDear", { order: money(mandates.maxOrderAmount) }) : t("asked"));
       f.text.value = ""; } },
     el("h2", {}, t("ask")),
     field("text", t("askText"), el("input", { type: "text", required: true, maxlength: "200" })),
-    field("kind", t("askKind"), el("select", {}, el("option", { value: "physical" }, t("physical")), el("option", { value: "information" }, t("information")))),
+    field("kind", t("askKind"), el("select", { onchange: most }, el("option", { value: "physical" }, t("physical")), el("option", { value: "information" }, t("information")))),
     field("cat", t("askCat"), el("input", { type: "text", required: true, maxlength: "60", list: "on-sale", onchange: known })),
     el("datalist", { id: "on-sale" }, Object.keys(onSale).map((c) => el("option", { value: c }))),
     field("max", t("askMax"), el("input", { type: "number", required: true, min: "0.01", step: "0.01" })),
-    field("qty", t("askQty"), el("input", { type: "number", required: true, min: "1", step: "1", value: "1" })),
+    field("qty", t("askQty"), el("input", { type: "number", required: true, min: "1", max: String(mandates.maxQuantity), step: "1", value: "1" })),
     el("button", { class: "yes" }, t("askGo")));
 }
 const room = (title, ...kids) => el("section", {}, el("h2", {}, title), ...kids);
@@ -311,7 +314,7 @@ function selling(s) {
 function tastes(p) {
   const field = el("input", { type: "text", maxlength: "60", placeholder: t("category"), "aria-label": t("category") });
   const row = (c, extra, off) => el("li", {}, c, " ", extra ? el("span", { class: "soft small num" }, extra) : null, btn(t("remove"), "plain", (b) => act(b, "taste", { category: c, ...off })));
-  return room(t("tastes"), el("p", { class: "soft small" }, t("stops", { budget: money(p.mandates.budget), item: money(p.mandates.maxItemPrice), order: money(p.mandates.maxOrderAmount) })),
+  return room(t("tastes"), el("p", { class: "soft small" }, t("stops", { budget: money(p.mandates.budget), item: money(p.mandates.maxItemPrice), order: money(p.mandates.maxOrderAmount), q: p.mandates.maxQuantity })),
     el("h3", {}, t("likes")), el("ul", { class: "tight" }, Object.entries(p.likes).slice(0, 12).map(([c, w]) => row(c, Math.round(w * 100) + "%", { like: null }))),
     p.dislikes.length ? [el("h3", {}, t("dislikes")), el("ul", { class: "tight" }, p.dislikes.map((c) => row(c, "", { avoid: false })))] : null,
     el("div", { class: "answers" }, field, btn(t("likes"), "", (b) => act(b, "taste", { category: field.value.trim(), like: 0.8, avoid: false })), btn(t("dislikes"), "", (b) => act(b, "taste", { category: field.value.trim(), avoid: true }))),
@@ -327,8 +330,9 @@ function draw(s) {
   const p = s.principal, old = document.querySelector("form.ask"), typed = old ? [...old.querySelectorAll("input,select")].map((x) => x.value) : null;
   const parts = [];
   if (p) {
-    const form = askForm(p.onSale);
+    const form = askForm(p);
     if (typed) [...form.querySelectorAll("input,select")].forEach((x, i) => { x.value = typed[i]; });   // a refresh does not eat what was typed
+    form.querySelector("select").dispatchEvent(new Event("change"));
     parts.push(form, door(p));
   }
   parts.push(el("div", { class: "rooms" }, p ? [getting(s.needs), bought(s.purchases), library(p.library)] : null, s.offers ? selling(s) : null,

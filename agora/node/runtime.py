@@ -57,7 +57,7 @@ from ..protocol.schema import INFORMATION, PHYSICAL
 from ..protocol.store import GOSSIP_KINDS
 from ..skills.market import ENOUGH_WORDS, share_of_words
 from . import store as st
-from .config import Capability, NodeConfig, SellConfig
+from .config import Capability, ConfigError, NodeConfig, SellConfig
 from .page import Page, buyers_view
 from .principal import AutoPrincipal, HumanPrincipal
 
@@ -450,6 +450,9 @@ class Node:
         b, s = buy_face(self.agent), sell_face(self.agent)
         if b is not None:
             for n in self.cfg.buy.needs:
+                if n.quantity > (most := b.most_at_once(n.kind, n.category)):
+                    raise ConfigError("buy.need", f"{n.text!r}: the agent may order at most {most} of one thing at a time (max_quantity "
+                                                  f"under [buy], or a [[buy.checkout_item]])")
                 b.profile.add_need(text=n.text, kind=n.kind, category=n.category, max_price=n.max_price,
                                    quantity=n.quantity, ttl_s=n.ttl_hours * 3600, purpose=n.purpose)
         if s is not None:

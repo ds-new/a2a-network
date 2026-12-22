@@ -317,7 +317,10 @@ def test_local_api_requires_the_token_and_leaks_no_secrets(tmp_path):
             ok = {"Authorization": f"Bearer {node.token}"}
             r = await c.post("/local/need", headers=ok, json={"text": "a grinder", "kind": "physical",
                                                                "category": "grinder", "max_price": 50})
-            assert r.status_code == 201 and r.json()["need"]["category"] == "grinder"
+            assert r.status_code == 400 and "inputs only" in r.json()["error"]      # its mandate is for restocking
+            r = await c.post("/local/need", headers=ok, json={"text": "green beans", "kind": "physical",
+                                                               "category": "raw:coffee", "max_price": 9})
+            assert r.status_code == 201 and r.json()["need"]["category"] == "raw:coffee"
             r = await c.post("/local/need", headers=ok, json={"text": "x", "kind": "physical", "category": "g"})
             assert r.status_code == 400 and "body.max_price" in r.json()["error"]
             r = await c.post("/local/offer", headers=ok, json={"category": "coffee"})
@@ -327,7 +330,7 @@ def test_local_api_requires_the_token_and_leaks_no_secrets(tmp_path):
             r = await c.get("/local/state", headers=ok)
             assert r.status_code == 200
             s = r.json()
-            assert s["role"] == "prosumer" and len(s["offers"]) == 1 and s["needs"][0]["text"] == "a grinder"
+            assert s["role"] == "prosumer" and len(s["offers"]) == 1 and s["needs"][0]["text"] == "green beans"
             text = r.text
             assert node.token not in text and ident["agent_seed"] not in text and ident["principal_seed"] not in text
     asyncio.run(scenario())
