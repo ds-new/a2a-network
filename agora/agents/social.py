@@ -73,6 +73,7 @@ class SocialLife:
         self.incoming: dict[str, dict] = {}      # request hash -> someone who asks, waiting for its own principal
         self.outgoing: dict[str, dict] = {}      # request hash -> someone its principal wants to meet, not answered yet
         self.granted: dict[str, dict] = {}       # request hash -> accepted by us, and not heard back yet
+        self._on_its_way: set[str] = set()       # ... and just now being told to them
         self.settled: dict[str, dict] = {}       # request hash -> accepted by them: what we answered (in case they ask again)
         self.contacts: dict[str, dict] = {}      # DID -> what they shared
         self.made: dict[str, float] = {}         # DID -> when the two became friends this way
@@ -286,14 +287,20 @@ class SocialLife:
         return True
 
     async def _send_acceptance(self, h: str) -> bool:
-        a, g = self.agent, self.granted[h]
+        a, g = self.agent, self.granted.get(h)
+        if g is None or h in self._on_its_way:       # (a round that begins before the answer to the first one is here)
+            return False
         key = OneTimeKey.load(g["key"])
         token = sign_instruction(a.key, {
             "type": "agora.friend.accept", "target": g["to"], "request": h, "key": key.public,
             "contact": key.seal(self.prefs.contact, g["their_key"], request=h, sender=a.did)})
-        res = await a._push(g["url"], {"type": "agora.friend.accept", "accept": token, "card": a.card_for(g["to"])})
-        if res is None:
-            return False                 # not reachable just now: tried again at the next tick
+        self._on_its_way.add(h)
+        try:
+            res = await a._push(g["url"], {"type": "agora.friend.accept", "accept": token, "card": a.card_for(g["to"])})
+        finally:
+            self._on_its_way.discard(h)
+        if res is None or h not in self.granted:
+            return False                 # not reachable just now: tried again at the next tick. (Or our principal has blocked them meanwhile)
         del self.granted[h]
         d = a.status_data(res, "agora.friend.ok")
         if d is None:

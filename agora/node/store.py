@@ -595,12 +595,7 @@ def seller_catches_up(m, e: dict) -> None:
     elif e["op"] == "order_closed":
         m.order_closed(e["id"], e["back"])
     elif e["op"] == "order_over" and e.get("purpose") == "input" and e["status"] == "completed":
-        m.stock[e["category"]] += int(e["units"])   # an input that was bought; the next entry has the exact figures
-        m.input_cost.setdefault(e["category"], float(e["unitPrice"]))
-    elif e["op"] == "inputs":
-        m.stock.clear()
-        m.stock.update(e["stock"])
-        m.input_cost.update(e["cost"])
+        m.input_arrived(e["category"], int(e["units"]), float(e["unitPrice"]))
 
 
 def snapshot_bank(bank) -> dict:

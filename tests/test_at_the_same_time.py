@@ -5,18 +5,24 @@ with one order, the parties to the next one go on. What the round found out befo
 there."""
 
 import asyncio
+import json
 import random
+from collections import Counter
 
 import httpx
 import pytest
-from test_hardening import cand, pay_into_escrow, shop_of
-from test_prosumer import run
+from test_hardening import cand, pay_into_escrow, shelf, shop_of
+from test_prosumer import RAW, run, supplier
+from test_social import person
 from test_verified_v04c import DAY, HOUR, days, later, paper_of, tell, text
 
+from agora import clock
 from agora.agents.base import reply
 from agora.agents.infra import EscrowAgent
-from agora.crypto import jws_decode_unverified
+from agora.crypto import KeyPair, jws_decode_unverified
+from agora.node import store as st
 from agora.protocol.records import sign_instruction
+from agora.protocol.schema import PHYSICAL, make_intent
 
 
 async def paid_for(w, buyer, shop):
@@ -111,6 +117,128 @@ def test_a_first_no_from_the_bank_is_about_the_only_order_there_was():
         assert (await tell(shop, w.escrow, "agora.escrow.cancel", escrowId=eid))["type"] == "agora.settlement"
         assert w.bank.balances[alice.principal_did] == 300.0
         books_balance(w)
+    run(scenario)
+
+
+def test_strangers_that_take_their_time_do_not_take_up_every_connection():
+    """A request says where it is to be answered. Forty of them from forty names, and nobody at the address says a word."""
+    async def scenario(w):
+        shop, alice = shop_of(w), w.person("alice", ["coffee"], funds=300.0)
+        await w.up()
+        await shop.produce("coffee")
+        gate, waiting, send = asyncio.Event(), [], shop.client.send_message
+
+        async def nobody_home(url, msg, *a, **kw):
+            if "nowhere" in url:
+                waiting.append(url)
+                await gate.wait()
+            return await send(url, msg, *a, **kw)
+        shop.client.send_message = nobody_home
+        asks = [make_intent(KeyPair.from_seed(f"mask {i}"), consumer_url=f"http://nowhere.example/{i}", text="coffee beans", kind=PHYSICAL,
+                            category="coffee", max_price=50.0, region="SG") for i in range(40)]
+        pushes = [asyncio.create_task(alice.send(shop.rpc_url, {"type": "agora.gossip.push", "from": alice.did, "objects": [t]})) for t in asks]
+        await asyncio.sleep(0.05)
+        assert len(waiting) == shop._answering == 16
+        assert len(shop.store.intents) == 40                 # the others are there for the next round
+        gate.set()
+        await asyncio.gather(*pushes)
+        assert shop._answering == 0
+    run(scenario)
+
+
+def test_a_delivery_is_in_stock_before_anything_else_is_written_down():
+    """What a maker had bought was counted into its stock a moment after the order had been closed. A batch made in between was written
+    down with a stock in which the delivery was missing, and when the process died, it was gone: paid for, and nowhere."""
+    async def scenario(w):
+        farm, roaster = supplier(w), w.maker("roaster", stock=8)
+        await w.up()
+        await w.gossip()
+        await farm.produce(RAW)
+        await w.gossip()
+        kept = json.loads(json.dumps([st.snapshot_buyer(roaster.buyer), st.snapshot_seller(roaster.seller)], default=st._jsonable))
+        log, over = [], roaster.buyer._order_over
+        roaster.note = lambda op, data: log.append(json.loads(json.dumps({"op": op, "t": clock.now(), **data}, default=st._jsonable)))
+
+        def and_somebody_asks_for_coffee(eid, status):
+            over(eid, status)
+            with pytest.raises(StopIteration):                          # (it waits for nobody: it is done in one go)
+                roaster.seller.produce("coffee", units=5).send(None)
+        roaster.buyer._order_over = and_somebody_asks_for_coffee
+        await roaster.step()
+        ops = [e["op"] for e in log]
+        at = ops.index("published", ops.index("order_over"))
+        assert log[at]["listing"]["inventory"] == 5
+        again = w.maker("roaster")                                      # its process dies right after that, and starts again
+        st.restore_buyer(again.buyer, kept[0])
+        st.restore_seller(again.seller, kept[1])
+        st.catch_up(again, log[: at + 1])
+        made = sum(e["listing"]["inventory"] for e in log[: at + 1] if e["op"] == "published")
+        assert again.seller.stock[RAW] == 8 + 40 - made and again.seller.input_cost[RAW] > 0
+        assert again.buyer.open_orders == {} and roaster.seller.stock[RAW] == again.seller.stock[RAW]
+    run(scenario)
+
+
+@pytest.mark.parametrize("early", [False, True])
+def test_a_parcel_that_is_there_and_back_before_its_seller_knows_goes_on_the_shelf(early):
+    """The carrier has delivered, the buyer has sent it back, the escrow has refunded, and only then the seller hears that it has shipped at
+    all. It found the order closed, forgot about it, and the goods were nowhere. A buyer could empty a shelf that way, for free."""
+    async def scenario(w):
+        shop, eve = shop_of(w), w.person("eve", ["coffee"], funds=100.0)
+        await w.up()
+        await shop.produce("coffee")
+        neg = await eve._negotiate(cand(shop.current_offers()[-1]), 40.0)
+        slip = sign_instruction(eve.key, {"type": "agora.return-order", "checkout": neg["checkout"]})
+        send = w.carrier.client.send_message
+
+        async def sends_it_back_at_once(url, msg, *a, **kw):
+            res = await send(url, msg, *a, **kw)
+            if early and msg["parts"][0]["data"]["type"] == "agora.escrow.delivered":
+                await eve.send(w.carrier.rpc_url, {"type": "agora.return", "order": slip})
+            return res
+        w.carrier.client.send_message = sends_it_back_at_once
+        eid, _, _ = await pay_into_escrow(w, eve, neg)
+        w.carrier.client.send_message = send
+        if not early:
+            await eve.send(w.carrier.rpc_url, {"type": "agora.return", "order": slip})
+        for _ in range(2):
+            await w.carrier.upkeep()
+            await shop.follow_up_orders()
+        assert w.escrow.contracts[eid]["status"] == "refunded" and w.bank.balances[eve.principal_did] == 100.0
+        assert shop.unsettled == {} and shelf(shop).inventory == 20 and shop.sold_units["coffee"] == 0
+    run(scenario)
+
+
+def test_one_acceptance_at_a_time_and_what_was_bought_is_reported_whatever_happens():
+    """His node tells hers that he would like to meet her as well. She takes her time, his next round begins, and tells her again."""
+    async def scenario(w):
+        ann, ben, shop = person(w, "ann"), person(w, "ben"), shop_of(w)
+        await w.up()
+        ann.principal.yes.add(ben.did)
+        await ann.step()
+        (h,) = ben.social.incoming
+        accept, times, gate = ann.handlers["agora.friend.accept"], [], asyncio.Event()
+
+        async def slowly(ctx, data, handle):
+            times.append(1)
+            await gate.wait()
+            return await accept(ctx, data, handle)
+        ann.handlers["agora.friend.accept"] = slowly
+        first = asyncio.create_task(ben.social.answer_request(h, True))
+        await asyncio.sleep(0.01)
+        tick = asyncio.create_task(ben.step())
+        await asyncio.sleep(0.01)
+        gate.set()
+        await tick                                                      # (this ended with a KeyError, and with it the round)
+        assert await first and times == [1]
+        assert ben.friends == {ann.did: ann.rpc_url} and ann.friends == {ben.did: ben.rpc_url} and ben.social.granted == {}
+
+        async def fails():
+            raise KeyError("something")
+        ben.social.step = fails
+        tok = await shop.produce("coffee")
+        ben.profile.add_need(text="coffee", kind=PHYSICAL, category="coffee", max_price=40.0)
+        await ben.ingest([tok])
+        assert [p["status"] for p in (await ben.step())["purchases"]] == ["completed"]
     run(scenario)
 
 
@@ -228,3 +356,39 @@ async def everything_at_once(w, seed):
 @pytest.mark.parametrize("seed", range(12))
 def test_whatever_happens_at_the_same_time_every_order_is_settled_once(seed):
     run(lambda w: everything_at_once(w, seed))
+
+
+async def a_rush(w, seed):
+    """Ten people want one of six at the same moment. Requests cross, answers get lost, the shop, the carrier and the escrow go about
+    their things meanwhile. In the end as many were sold as are missing on the shelf, and who has none has its money."""
+    busy = Busy(seed, lost=0.06, refused=0.02)
+    shop = shop_of(w, inventory=3)
+    people = [w.person(f"p{i}", ["coffee"], funds=300.0) for i in range(10)]
+    await w.up()
+    batches = [await shop.produce("coffee"), await shop.produce("coffee")]
+    everybody = [w.escrow, w.carrier, shop, *people]
+    busy.begin(*everybody)
+    rounds = [shop.follow_up_orders, w.escrow.upkeep, w.carrier.upkeep]
+    outcomes = await asyncio.gather(*(p.buy(cand(busy.rng.choice(batches)), reservation=40) for p in people), *(r() for r in rounds * 3))
+    for _ in range(4):
+        later(busy.rng.choice((60.0, HOUR, 9 * HOUR)))
+        await asyncio.gather(*(p.follow_up_orders() for p in people), *(r() for r in rounds * 2))
+    busy.end()
+    for _ in range(12):
+        await days(w, 2 / 3, w.carrier)
+        for x in (*people, shop):
+            await x.follow_up_orders()
+    sold = [c for c in w.escrow.contracts.values() if c["status"] == "released"]
+    assert sum(lst.inventory for lst in shop.listings.values()) + len(sold) == 6, (seed, len(sold), [lst.inventory for lst in shop.listings.values()])
+    assert sum(1 for p in w.carrier.shipped.values() if not p.get("never")) == len(sold), seed
+    paid = {c["payer"]: c["co"]["total"]["amount"] for c in sold}
+    assert len(paid) == len(sold)
+    for p in people:
+        assert w.bank.balances[p.principal_did] == pytest.approx(300.0 - paid.get(p.principal_did, 0.0)) and p.open_orders == {}, seed
+    books_balance(w)
+    return Counter(o["status"] for o in outcomes[:10])
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_ten_people_want_one_of_six_at_the_same_moment(seed):
+    run(lambda w: a_rush(w, seed))

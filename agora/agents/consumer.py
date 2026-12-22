@@ -155,7 +155,8 @@ class ConsumerAgent(AgoraAgent):
         self.max_order_amount = max_order_amount or max_item_price   # most one order may cost (price x quantity)
         self.haggle = True                        # False: takes the first price or leaves it
         self.feedback_sources = FEEDBACK_SOURCES
-        self.on_purchase = None                   # hook(candidate, outcome, need): a sell drive restocks / writes a report
+        self.on_purchase = None                   # hook(candidate, outcome, need): the sell drive writes a report on it, say
+        self.on_input = None                      # hook(category, units, unit price): something for the sell drive's production is here
         self._asked_at: dict[str, float] = {}     # open orders -> when they were last asked about
         self._bank_said_at: dict[str, float] = {}   # ... and what time it was at the bank when it did not know us
         self.on_content = None                    # hook(escrow id, offer, content): paid information that was delivered
@@ -792,7 +793,10 @@ class ConsumerAgent(AgoraAgent):
                 del self.first_seen[oid]
         report = await self.act(decisions, obs)
         if self.social is not None:
-            report["social"] = await self.social.step()
+            try:
+                report["social"] = await self.social.step()
+            except Exception:  # noqa: BLE001  whatever it was: what was bought in this round is bought, and is reported
+                self.metrics.inc("social_errors")
         return report
 
     def as_on_sale_now(self, c: Candidate) -> Candidate:
@@ -1497,6 +1501,8 @@ class ConsumerAgent(AgoraAgent):
                                      "units": o["quantity"] if o["kind"] == PHYSICAL else 1, "unitPrice": o["unitPrice"]})
             self.open_orders.pop(eid, None)
             self._asked_at.pop(eid, None)
+            if status == "completed" and ctx.get("purpose") == "input" and self.on_input is not None:
+                self.on_input(offer["category"], o["quantity"] if o["kind"] == PHYSICAL else 1, float(o["unitPrice"]))
             if status == "refunded":
                 self.memory.went_back(offer)
 

@@ -10,11 +10,13 @@
 """
 
 import asyncio
+import contextlib
 import datetime
 import ipaddress
 import json
 import re
 import ssl
+import time
 from types import SimpleNamespace
 
 import httpx
@@ -381,6 +383,49 @@ def test_an_answer_that_is_too_large_is_not_read():
         alice.client.max_response = 1_000_000
         assert (await alice.client.fetch_card(shop.base_url))["name"].endswith("shop")
     run(scenario)
+
+
+def test_an_answer_that_comes_a_byte_at_a_time_is_not_waited_for(tmp_path):
+    """The patience of the HTTP client begins again with every byte. A stranger that sends one every few seconds could hold up an
+    agent's whole round for good, and with enough such answers on their way it could not reach its bank either."""
+    async def scenario():
+        async def drip(reader, writer):
+            with contextlib.suppress(ConnectionError, asyncio.IncompleteReadError):
+                await reader.readuntil(b"\r\n\r\n")
+                writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1000000\r\n\r\n")
+                while True:
+                    writer.write(b" ")
+                    await writer.drain()
+                    await asyncio.sleep(0.05)
+        slow = await asyncio.start_server(drip, "127.0.0.1", 0)
+        stranger = f"http://127.0.0.1:{slow.sockets[0].getsockname()[1]}/a2a"
+        bank_port, shop_port = free_ports(2)
+        bank = Node(parse_config({"agent": {"name": "bank", "role": "bank", "port": bank_port, "state_dir": "bank"}}, base_dir=tmp_path))
+        shop = Node(parse_config({"agent": {"name": "shop", "role": "escrow", "port": shop_port, "state_dir": "shop"}, "limits": {"answer_seconds": 5},
+                                  "services": {"bank": f"http://127.0.0.1:{bank_port}"}}, base_dir=tmp_path))
+        held = []
+        try:
+            await bank.start()
+            await shop.start()
+            client, hello = shop.agent.client, {"type": "agora.hello", "from": shop.agent.did}
+            assert (client.deadline_s, bank.agent.client.deadline_s) == (5, 60)
+            client.deadline_s, t0 = 0.5, time.monotonic()
+            with pytest.raises(httpx.ReadTimeout, match="no complete answer within 0.5"):
+                await shop.agent.send(stranger, hello)
+            assert time.monotonic() - t0 < 2
+            client.deadline_s = 20
+            held = [asyncio.create_task(shop.agent.send(stranger, hello)) for _ in range(80)]        # more than there are connections for strangers
+            await asyncio.sleep(0.5)
+            answer = await asyncio.wait_for(shop.agent.send(shop.services.bank.rpc_url, hello), 3)
+            assert shop.agent.status_data(answer, "agora.hello.reply")["did"] == bank.agent.did
+        finally:
+            for t in held:
+                t.cancel()
+            await asyncio.gather(*held, return_exceptions=True)
+            await shop.close()
+            await bank.close()
+            slow.close()
+    asyncio.run(scenario())
 
 
 # --------------------------------------------------------------------------- by its words

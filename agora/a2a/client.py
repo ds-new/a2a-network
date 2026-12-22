@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import itertools
 import json
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Iterable
+from urllib.parse import urlsplit
 
 try:  # httpx, or its API-compatible successor httpx2
     import httpx  # type: ignore
@@ -16,6 +18,12 @@ from .types import A2A_VERSION, AGENT_CARD_PATH, A2AError, InvalidAgentResponseE
 
 
 
+def at(url: str) -> tuple[str, int]:
+    """Where a URL leads: host and port."""
+    u = urlsplit(url)
+    return (u.hostname or "").lower(), u.port or (443 if u.scheme == "https" else 80)
+
+
 class A2AClient:
     def __init__(self, http: "httpx.AsyncClient | None" = None, *, timeout: float = 30.0,
                  extensions: list[str] | tuple[str, ...] = ()):
@@ -23,10 +31,20 @@ class A2AClient:
         self.extensions = list(extensions)
         self.bytes_sent = self.bytes_received = 0
         self._ids = itertools.count(1)
-        self.max_response: int | None = None   # bytes; a node on the open network sets it (whom it asks may be anyone)
+        # whom an agent asks may be anyone, so a node sets limits: how many bytes an answer can have ...
+        self.max_response: int | None = None
+        # ... and by when it has to be there, all of it. (The timeouts of the HTTP client are about the time between two bytes: an
+        # answer that comes a byte at a time would hold up whoever waits for it for as long as the other side likes)
+        self.deadline_s: float | None = None
+        self._kept: tuple[frozenset[tuple[str, int]], httpx.AsyncClient] | None = None
 
     async def aclose(self) -> None:
         await self.http.aclose()
+
+    def keep_for(self, urls: Iterable[str], http: "httpx.AsyncClient") -> None:
+        """Connections of their own for a few addresses (its bank, its escrow, its carrier): strangers that are slow to answer
+        can take up all the others, and money still gets where it has to."""
+        self._kept = frozenset(at(u) for u in urls), http
 
     def _headers(self, extensions: list[str] | None) -> dict[str, str]:
         headers = {"A2A-Version": A2A_VERSION, "Content-Type": "application/json"}
@@ -62,12 +80,23 @@ class A2AClient:
         return body["result"]
 
     async def _request(self, method: str, url: str, **kw) -> bytes:
-        """The body of a successful response. With ``max_response`` set, one that is larger is not read to its end."""
+        """The body of a successful response, whole and in time."""
+        if self.deadline_s is None:
+            return await self._read(method, url, **kw)
+        try:
+            async with asyncio.timeout(self.deadline_s):
+                return await self._read(method, url, **kw)
+        except TimeoutError as exc:
+            raise httpx.ReadTimeout(f"no complete answer within {self.deadline_s:g} seconds") from exc
+
+    async def _read(self, method: str, url: str, **kw) -> bytes:
+        """With ``max_response`` set, a response that is larger is not read to its end."""
+        http = self._kept[1] if self._kept is not None and at(url) in self._kept[0] else self.http
         if self.max_response is None:
-            resp = await self.http.request(method, url, **kw)
+            resp = await http.request(method, url, **kw)
             resp.raise_for_status()
             return resp.content
-        async with self.http.stream(method, url, **kw) as resp:
+        async with http.stream(method, url, **kw) as resp:
             resp.raise_for_status()
             chunks, size = [], 0
             async for chunk in resp.aiter_bytes():

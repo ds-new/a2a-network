@@ -18,7 +18,6 @@ import ipaddress
 import socket
 import ssl
 from typing import Iterable
-from urllib.parse import urlsplit
 
 try:  # httpx, or its API-compatible successor httpx2
     import httpcore  # type: ignore
@@ -26,6 +25,8 @@ try:  # httpx, or its API-compatible successor httpx2
 except ImportError:  # pragma: no cover
     import httpcore2 as httpcore  # type: ignore
     import httpx2 as httpx  # type: ignore
+
+from .client import at
 
 PRIVATE = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fc00::/7")]
 NAT64 = ipaddress.ip_network("64:ff9b::/96")
@@ -83,11 +84,6 @@ def _binds(ip) -> bool:
     except OSError:
         return False
     return True
-
-
-def at(url: str) -> tuple[str, int]:
-    u = urlsplit(url)
-    return u.hostname or "", u.port or (443 if u.scheme == "https" else 80)
 
 
 class Egress(httpcore.AsyncNetworkBackend):

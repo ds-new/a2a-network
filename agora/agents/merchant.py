@@ -185,6 +185,7 @@ class MerchantAgent(AgoraAgent):
         self.sku_of_offer: dict[str, str] = {}
         self.negotiations: dict[str, dict] = {}
         self.answered_intents: set[str] = set()
+        self._answering = 0                        # how many of these answers are on their way just now
         self._feedback_from: set[tuple[str, str, str]] = set()
         self.anyones_feedback = False              # True where a platform stands between and says who saw what
         self.tick_no = 0
@@ -240,6 +241,14 @@ class MerchantAgent(AgoraAgent):
             here = set(self.store.interest_cards) | set(self.subscribers)
             self.consumer_stats = defaultdict(Counter, {k: v for k, v in self.consumer_stats.items() if k[0] in here})
         self.crowded = {d: x for d, x in self.crowded.items() if x[1] + 20 >= self.tick_no}
+
+    def input_arrived(self, category: str, units: int, price: float) -> None:
+        """Something this seller makes its goods from has been bought. This happens in one stroke with closing the order, and in
+        the log it is that same entry. (Done a moment later, a batch made in between was written down with a stock in which
+        the delivery was missing, and after a crash it was gone.)"""
+        self.stock[category] += units
+        old = self.input_cost.get(category)     # a moving average, so one cheap or dear lot does not make the price of the goods jump
+        self.input_cost[category] = price if old is None else round(0.5 * old + 0.5 * price, 2)
 
     async def renew_offers(self, before_s: float = 12 * 3600.0) -> int:
         """Goods still on the shelf when their offer is about to run out are offered again, at today's price.
@@ -507,9 +516,15 @@ class MerchantAgent(AgoraAgent):
                     and listing.min_quantity <= int(payload.get("quantity") or 1)
                     and (listing.kind != PHYSICAL or (listing.inventory >= int(payload.get("quantity") or 1)
                                                       and payload.get("region") in listing.ship_regions))):
+                if self._answering >= 16:     # (whoever asks says where it is to be answered, and may take its time there: that ties up
+                    return                    # no more of our connections than this. What is left out here, the next round looks at)
                 self.answered_intents.add(payload["intentId"])
-                await self.propose(payload["consumer"], payload["consumerUrl"], token, offer,
-                                   intent_id=payload["intentId"], pitch=f"answers your intent: {payload['text']}")
+                self._answering += 1
+                try:
+                    await self.propose(payload["consumer"], payload["consumerUrl"], token, offer,
+                                       intent_id=payload["intentId"], pitch=f"answers your intent: {payload['text']}")
+                finally:
+                    self._answering -= 1
                 self.metrics.inc("intent_responses")
                 return
 
@@ -945,14 +960,17 @@ class MerchantAgent(AgoraAgent):
         if noted:
             u["claimableAt"] = noted["claimableAt"]
             return True
-        # not on record. If the order is settled meanwhile there is nothing to wait for; otherwise it is
-        # tried again at the next tick (the escrow may only have been busy)
+        # not on record. If the order is settled meanwhile, how? (The parcel may have been there and back again before the
+        # escrow heard of it from us: then the goods go back on the shelf.) Otherwise it is tried again at the next tick:
+        # the escrow may only have been busy
         try:
-            state = (self.status_data(await self.send(escrow.rpc_url, {"type": "agora.escrow.status", "escrowId": escrow_id}),
-                                      "agora.escrow.status") or {}).get("status")
+            st = self.status_data(await self.send(escrow.rpc_url, {"type": "agora.escrow.status", "escrowId": escrow_id}),
+                                  "agora.escrow.status") or {}
         except Exception:  # noqa: BLE001
             return False
-        if state not in ("funded", "settling"):
+        if st.get("status") in ("released", "refunded", "cancelled"):
+            await self._close_order(escrow_id, st.get("settlement"))
+        elif st.get("status") not in ("funded", "settling"):          # the escrow does not know the order any more
             self.unsettled.pop(escrow_id, None)
         return False
 

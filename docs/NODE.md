@@ -79,7 +79,7 @@ config error: input[0].category: 'raw:tea' is not an input of any capability
 
 **[tls]**：`cert`、`key`（PEM，相对配置文件），`ca`（私有网络自己的 CA）。
 
-**[limits]**：一个来源能要多少，本机除外。`body_kb`（1024）、`response_kb`（16384，别人回答的上限）、`requests_per_minute`（600）、`burst`（120）、`concurrent`（200）、`connections_per_address`（24）、`peers_per_host`（4）、`trust_forwarded_for`（在反向代理后面才开）、`private_peers`（见第 6 节）。
+**[limits]**：一个来源能要多少，本机除外。`body_kb`（1024）、`response_kb`（16384，别人回答的上限）、`answer_seconds`（60，一个回答整个到齐的期限：一次挤一个字节的，不等）、`requests_per_minute`（600）、`burst`（120）、`concurrent`（200）、`connections_per_address`（24）、`peers_per_host`（4）、`trust_forwarded_for`（在反向代理后面才开）、`private_peers`（见第 6 节）。
 
 **[services]**：`bank`、`escrows`、`logistics`、`labelers`、`reviewers`，都写 URL。买的驱动要 bank、logistics、至少一个 escrow；卖实物要 escrow 和 logistics；escrow 要 bank，要接实物的单还必须写 logistics：它只认写在这里的承运方，没写就只接信息商品。logistics 写上 escrows，就只给钱在这些托管方手里的单发货，并自己去登记交付。
 

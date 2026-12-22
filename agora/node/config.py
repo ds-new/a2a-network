@@ -164,6 +164,7 @@ class TlsConfig:
 class LimitsConfig:
     body_kb: int = 1024
     response_kb: int = 16_384
+    answer_seconds: float = 60.0     # by when an answer has to be there, all of it
     requests_per_minute: float = 600.0
     burst: int = 120
     concurrent: int = 200
@@ -544,6 +545,7 @@ def parse_config(data: dict, *, base_dir: Path | None = None, source: Path | Non
     if (t := root.sub("limits")) is not None:
         cfg.limits = LimitsConfig(
             body_kb=t.num("body_kb", 1024, lo=16, integer=True), response_kb=t.num("response_kb", 16_384, lo=64, integer=True),
+            answer_seconds=t.num("answer_seconds", 60.0, lo=5.0, hi=600.0),
             requests_per_minute=t.num("requests_per_minute", 600.0, lo=1.0), burst=t.num("burst", 120, lo=1, integer=True),
             concurrent=t.num("concurrent", 200, lo=1, integer=True), peers_per_host=t.num("peers_per_host", 4, lo=1, integer=True),
             connections_per_address=t.num("connections_per_address", 24, lo=1, integer=True),

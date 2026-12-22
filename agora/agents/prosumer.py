@@ -86,6 +86,8 @@ class ProsumerAgent(AgoraAgent):
             self.seller.on_shortage = self._on_shortage
         if self.buyer is not None:
             self.buyer.on_purchase = self._on_purchase
+            if self.seller is not None:
+                self.buyer.on_input = self.seller.input_arrived
         if self.seller is not None and self.buyer is not None:
             self.handlers["agora.query"] = self.on_query
             self.handlers["agora.interest.share"] = self.on_interest_share
@@ -219,15 +221,8 @@ class ProsumerAgent(AgoraAgent):
         return n
 
     async def _on_purchase(self, candidate, outcome: dict, need: Need) -> None:
-        if (need.purpose == "input" and outcome["status"] == "completed" and self.seller is not None
-                and need.category in self.inputs_cfg):
-            units = 1 if need.kind == INFORMATION else int(outcome.get("quantity", 1))
-            self.seller.stock[need.category] += units
-            paid, old = float(outcome["unitPrice"]), self.seller.input_cost.get(need.category)
-            # a moving average, so one cheap or dear lot does not make the price of the goods jump
-            self.seller.input_cost[need.category] = paid if old is None else round(0.5 * old + 0.5 * paid, 2)
-            self.note("inputs", {"stock": dict(self.seller.stock), "cost": dict(self.seller.input_cost)})
-            self.metrics.inc("inputs_bought", units)
+        if need.purpose == "input" and outcome["status"] == "completed":      # (it is in stock already: see input_arrived)
+            self.metrics.inc("inputs_bought", 1 if need.kind == INFORMATION else int(outcome.get("quantity", 1)))
         if self.purchase_hook is not None:
             res = self.purchase_hook(self, candidate, outcome, need)
             if asyncio.iscoroutine(res):

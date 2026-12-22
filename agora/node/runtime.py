@@ -331,11 +331,12 @@ class Node:
         if cfg.tls.ca is not None:
             trust.load_verify_locations(cafile=str(cfg.tls.ca))
         self.egress: egress.Egress | None = None
+        self.http_own: httpx.AsyncClient | None = None       # for those this node's owner named, so that no stranger can be in the way
         if http is not None:
             self.http = http
         elif cfg.is_local:      # a network on one machine: everybody is at an address of this machine
-            self.http = httpx.AsyncClient(timeout=30, trust_env=False, verify=trust, follow_redirects=False,
-                                          limits=httpx.Limits(max_connections=64, max_keepalive_connections=16))
+            self.http, self.http_own = (httpx.AsyncClient(timeout=30, trust_env=False, verify=trust, follow_redirects=False,
+                                                          limits=httpx.Limits(max_connections=n, max_keepalive_connections=16)) for n in (64, 32))
         else:
             private = cfg.limits.private_peers
             if private is None:
@@ -344,6 +345,7 @@ class Node:
                 except ValueError:      # a name, not an address
                     private = False
             self.http, self.egress = egress.client(trust, named=cfg.named, private=private)
+            self.http_own, _ = egress.client(trust, named=cfg.named, private=private, connections=32)
         self.state_dir = st.ensure_dir(cfg.state_dir)
         self.agent: AgoraAgent | None = None
         self.principal_key: KeyPair | None = None
@@ -417,6 +419,9 @@ class Node:
         # (docs/NODE.md, limits): whoever runs the node is the principal.
         self.principal_key = KeyPair.from_seed(identity["principal_seed"]) if identity.get("principal_seed") else None
         agent.client.max_response = cfg.limits.response_kb * 1024
+        agent.client.deadline_s = cfg.limits.answer_seconds
+        if self.http_own is not None:
+            agent.client.keep_for(cfg.named, self.http_own)
         if not cfg.is_local:
             agent.max_peers_per_host = cfg.limits.peers_per_host   # names are free, machines are not
         if (b := buy_face(agent)) is not None:
@@ -675,6 +680,7 @@ class Node:
         self._servers.clear()
         if self._own_http:
             await self.http.aclose()
+            await self.http_own.aclose()
         self.tenancy.leave()
 
     # ------------------------------------------------------------ the principal's side
