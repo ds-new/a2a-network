@@ -22,6 +22,7 @@ from ..protocol.mandates import (
     VCT_OPEN_PAYMENT,
     MandateError,
     mandate_id,
+    mandate_term,
     open_mandate_parties,
     verify_checkout_chain,
     verify_payment_chain,
@@ -65,7 +66,8 @@ class BankAgent(AgoraAgent):
         super().__init__(*a, **kw)
         self.currency = currency   # one ledger, one currency: an amount in any other is not this bank's to move
         self.balances: dict[str, float] = defaultdict(float)
-        self.spent: dict[str, float] = defaultdict(float)  # per open payment mandate
+        # what each agent paid from its principal's account, and when: "payer|agent" -> [(when, how much), ...]
+        self.spent: dict[str, list[tuple[float, float]]] = {}
         # what was carried out, by who ordered it and the reference they gave: asked again (the answer got lost,
         # one side was restarted), the bank shows the receipt again and moves nothing
         self.done: dict[str, dict] = {}
@@ -105,7 +107,7 @@ class BankAgent(AgoraAgent):
                 raise ProtocolError("insufficient funds")
         now = clock.now()
         moves = [{"payer": o["payer"], "payee": o["payee"], "amount": round(o["amount"], 2), "reference": o["reference"],
-                  "mandate": o.get("mandate"), "at": now,
+                  "mandate": o.get("mandate"), "agent": o.get("agent"), "at": now,
                   "receipt": make_payment_receipt(self.key, transaction_id=ids.new_id(), payer=o["payer"], payee=o["payee"],
                                                   amount=o["amount"], currency=self.currency, reference=o["reference"])}
                  for o in orders]
@@ -119,8 +121,8 @@ class BankAgent(AgoraAgent):
         for m in moves:
             self.balances[m["payer"]] = round(self.balances[m["payer"]] - m["amount"], 2)
             self.balances[m["payee"]] = round(self.balances[m["payee"]] + m["amount"], 2)
-            if m["mandate"] is not None:
-                self.spent[m["mandate"]] += m["amount"]
+            if m.get("agent"):
+                self.spent.setdefault(f"{m['payer']}|{m['agent']}", []).append((m["at"], m["amount"]))
             self.done[f"{m['payer']}|{m['reference']}"] = m
 
     def _already(self, payer: str, reference: str, payee: str, amount: float) -> str | None:
@@ -138,10 +140,15 @@ class BankAgent(AgoraAgent):
     async def on_pay(self, ctx, data, handle):
         """A payment under the principal's mandates. Once per reference: sent again, it gets the same receipt."""
         op_token, pm_token = data["openPaymentMandate"], data["paymentMandate"]
-        mid = mandate_id(op_token)
-        payer = str(jws_decode_unverified(op_token)[1].get("iss"))
+        payer, agent = open_mandate_parties(op_token, VCT_OPEN_PAYMENT)
+        # The budget is for the time the mandate is made out for, and it slides: what counts is all that this agent has
+        # paid for this principal in so many days up to now, under this mandate or the ones before it. Signing a
+        # new one (a changed limit, a restart, a renewal) does not start it again.
+        since = clock.now() - mandate_term(op_token)
+        spent = self.spent_since(payer, agent, since)
         before = self.done.get(f"{payer}|{data.get('reference')}")   # paid already: it does not count twice
-        spent = self.spent.get(mid, 0.0) - (before["amount"] if before and before.get("mandate") == mid else 0.0)
+        if before and before.get("agent") == agent and before["at"] >= since:
+            spent -= before["amount"]
         principal, pm = verify_payment_chain(op_token, pm_token, spent=spent)
         if pm["transaction_id"] != data.get("reference"):
             raise MandateError("payment reference does not match the mandate's transaction_id")
@@ -151,7 +158,8 @@ class BankAgent(AgoraAgent):
         receipt = self._already(principal, pm["transaction_id"], payee, amount)
         if receipt is None:
             (receipt,) = self.execute_payments([{"payer": principal, "payee": payee, "amount": amount,
-                                                 "reference": pm["transaction_id"], "mandate": mid}])
+                                                 "reference": pm["transaction_id"], "mandate": mandate_id(op_token),
+                                                 "agent": agent}])
             self.metrics.inc("payments")
             self.metrics.inc("payment_volume", amount)
         return reply({"type": "agora.payment.receipt", "receipt": receipt})
@@ -173,6 +181,9 @@ class BankAgent(AgoraAgent):
             self.note("never", {"payer": payer, "reference": ref})
             self.call_off(payer, ref, clock.now())
         return reply({"type": "agora.payment.none", "reference": ref})
+
+    def spent_since(self, payer: str, agent: str, since: float) -> float:
+        return round(sum(x for t, x in self.spent.get(f"{payer}|{agent}", ()) if t >= since), 2)
 
     def call_off(self, payer: str, reference: str, at: float) -> None:
         self.done[f"{payer}|{reference}"] = {"payer": payer, "reference": reference, "never": True, "at": at}
@@ -205,6 +216,10 @@ class BankAgent(AgoraAgent):
         old = clock.now() - self.keep_receipts_s     # long after any mandate or order of the time has expired
         for key in [k for k, d in self.done.items() if d["at"] < old]:
             del self.done[key]
+        for key in [k for k, v in self.spent.items() if v[0][0] < old]:
+            self.spent[key] = [(t, x) for t, x in self.spent[key] if t >= old]
+            if not self.spent[key]:
+                del self.spent[key]
 
     async def on_balance(self, ctx, data, handle):
         """An account holder reads its own balance; the request is signed, so nobody can read someone else's."""

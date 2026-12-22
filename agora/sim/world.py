@@ -125,6 +125,7 @@ DATA_VENDORS = [("tickstream", ["ai", "markets", "science", "sports"]),
                 ("signalbase", ["ai", "markets", "cooking"]), ("openfield", ["science", "sports", "travel"])]
 REVIEWERS = [("bench-lab", "SG"), ("trail-tested", "US"), ("fair-test", "SG"), ("north-bench", "US")]
 SERVICE_AGENTS = 6   # bank, carrier, two escrows, two labelers
+AVERAGE_Q = 0.62     # how good things are on average, honest makers' and all (nobody can tell before they have one)
 BAD_ACTORS = 3       # the counterfeit seller, the bait-and-switch author, the reviewer in league with the first
 SCAM_SELLER = ("brandz-outlet", ["electronics", "apparel"])
 SCAM_INFO = ("alpha-leaks", ["markets", "ai"])
@@ -261,8 +262,8 @@ class Principal:
         rest = sorted((c for c in ALL_CATS if c not in self.favorites), key=lambda c: self.affinity[c])
         prof = UserProfile(
             likes={c: 0.8 for c in self.favorites}, dislikes=set(rest[:2]), stated_likes=set(self.favorites),
-            price_max={c: round(PHYSICAL_CATS[c][0] * self.wtp * 1.1, 2) for c in self.favorites if c in PHYSICAL_CATS},
-            info_price_max=round(self.info_budget, 2), attention_per_tick=rng.randint(4, 7),
+            price_max={c: round(self.worth_about(PHYSICAL, c), 2) for c in self.favorites if c in PHYSICAL_CATS},
+            info_price_max=round(max(self.worth_about(INFORMATION, c) for c in self.favorites if c in INFO_CATS), 2), attention_per_tick=rng.randint(4, 7),
             disclosure=rng.choices(["public", "subscribers", "private"], weights=[0.5, 0.35, 0.15])[0],
             region=rng.choice(["SG", "US"]))
         return prof
@@ -325,6 +326,16 @@ class Principal:
             return ref * self.wtp * (0.85 + 0.4 * a) * (0.45 + 0.6 * q) * want
         return self.info_budget * (0.6 + 0.6 * a) * (0.4 + 0.6 * q) * want
 
+    def worth_about(self, kind: str, cat: str) -> float:
+        """What a thing of this kind would be worth to this person now if it is as good as such things are on average.
+        That is all they can go by before they have it, so it is the limit they give their agent. (With a limit above
+        it, who pays the full limit loses on average, and any arrangement without bargaining looks worse than it is.)"""
+        a, want = self.affinity.get(cat, 0.0), self.appetite(kind, cat)
+        if kind == PHYSICAL:
+            ref = PHYSICAL_CATS[cat][0] * self.wtp
+            return ref * (0.85 + 0.4 * a) * (0.45 + 0.6 * AVERAGE_Q) * want if self.world.cfg.budgets else ref * 1.1
+        return self.info_budget * ((0.6 + 0.6 * a) * (0.4 + 0.6 * AVERAGE_Q) * want if self.world.cfg.budgets else 1.0)
+
     # ------------------------------------------------------------ reactions
     def react(self, offer: dict, visibility: str) -> Reaction:
         """What this person makes of something their agent shows them. They see a listing: what they do about it can
@@ -364,12 +375,11 @@ class Principal:
                 r.actions.add(act)
         price = offer["price"]["amount"]
         if offer["kind"] == PHYSICAL:
-            ref = PHYSICAL_CATS[offer["category"]][0]
-            r.reservation = round(min(left, ref * self.wtp * (0.85 + 0.4 * a) * want), 2)
+            r.reservation = round(min(left, self.worth_about(PHYSICAL, offer["category"])), 2)
             z = 5 * a + 1.5 * (look - 0.5) - 2.5 * max(0.0, price / max(0.01, r.reservation) - 1) - 3.3
             r.wants_buy = rng.random() < 0.4 * want * sigmoid(z) and r.reservation > 1.0
         elif price > 0:
-            r.reservation = min(left, self.info_budget)
+            r.reservation = round(min(left, self.worth_about(INFORMATION, offer["category"])), 2)
             r.wants_buy = price <= r.reservation and rng.random() < 0.5 * want * sigmoid(5 * a + 2 * (look - 0.5) - 3.0)
         return r
 
@@ -409,12 +419,12 @@ class Principal:
             if want < 0.55 or left < 0.8 * ref:   # has just got some, or cannot afford it this week: not a need
                 return None
             return {"text": f"need {self.rng.choice(items)} ({cat})", "kind": PHYSICAL, "category": cat,
-                    "max_price": round(min(left, ref * self.wtp * 1.1 * want), 2)}
+                    "max_price": round(min(left, self.worth_about(PHYSICAL, cat)), 2)}
         items, _ = INFO_CATS[cat]
         if left < 1.0:
             return None
         return {"text": f"need a good read on {self.rng.choice(items)} ({cat})", "kind": INFORMATION,
-                "category": cat, "max_price": round(min(left, self.info_budget), 2)}
+                "category": cat, "max_price": round(min(left, self.worth_about(INFORMATION, cat)), 2)}
 
     # ------------------------------------------------------------ people
     def meet_person(self, card: dict, note: str, match: float, shared: list[str]) -> bool:
@@ -1238,8 +1248,7 @@ class World:
                 "platform_income": round(sum(sp["amount"] for s in released for sp in s["splits"]
                                              if self.platform is not None and sp["to"] == self.platform.did), 2),
                 # what honest agents lost to bad actors; money one bad actor passes to another is listed apart
-                "paid_out_to_bad_actors": round(sum(sp["amount"] for s in released if s["buyer"] not in bad
-                                                    for sp in s["splits"] if sp["to"] in bad), 2),
+                "paid_out_to_bad_actors": round(sum(s["amount"] for s in released if s["buyer"] not in bad and s["merchant"] in bad), 2),
                 "passed_between_bad_actors": round(sum(sp["amount"] for s in released if s["buyer"] in bad
                                                        for sp in s["splits"] if sp["to"] in bad), 2),
                 "money_conserved": abs(sum(self.bank.balances.values()) - self.initial_money) < 1e-6,
@@ -1279,8 +1288,8 @@ class World:
         mine = [d for d in self.deals if d["buyer_role"] == "person"]
         fakes = [d for d in mine if not d["honest"] and d["kind"] == PHYSICAL]
         kept = [d for d in fakes if d["status"] == "completed"]
-        paid = sum(sp["amount"] for s in settlements.values() if s["status"] == "released" and s["buyer"] not in bad
-                   for sp in s["splits"] if sp["to"] in bad)
+        # (all that honest buyers paid for what bad actors sold them, the shares of referrers and of a platform included)
+        paid = sum(s["amount"] for s in settlements.values() if s["status"] == "released" and s["buyer"] not in bad and s["merchant"] in bad)
         spent = sum(d["amount"] for d in mine if d["status"] == "completed")
         hon = [m for m in self.sellers if self.meta[m.did]["honest"]]
         returned = [d for d in mine if d["honest"] and d["status"] == "refunded"]

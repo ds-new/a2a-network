@@ -168,7 +168,7 @@ class LimitsConfig:
     concurrent: int = 200
     connections_per_address: int = 24
     peers_per_host: int = 4
-    trust_forwarded_for: bool = False
+    trust_forwarded_for: bool | None = None   # default: if it listens on this machine only and has a public address
     private_peers: bool | None = None    # call others at private addresses (10.x, 192.168.x)? Default: if it has one itself
 
 
@@ -304,7 +304,7 @@ class _Table:
             raise ConfigError(self._p(key), f"expected {what}{bounds}, got {v!r}")
         return int(v) if integer else float(v)
 
-    def bool(self, key: str, default: bool) -> bool:
+    def bool(self, key: str, default: bool | None) -> bool | None:
         v = self.raw(key, None)
         if v is None:
             return default
@@ -501,8 +501,9 @@ def _input(t: _Table) -> InputConfig:
     return i
 
 
-def parse_config(data: dict, *, base_dir: Path | None = None, source: Path | None = None) -> NodeConfig:
-    """Validate a parsed TOML document. Relative ``state_dir`` is resolved against ``base_dir``."""
+def parse_config(data: dict, *, base_dir: Path | None = None, source: Path | None = None, files: bool = True) -> NodeConfig:
+    """Validate a parsed TOML document. Relative ``state_dir`` is resolved against ``base_dir``. ``files``: the files it
+    names have to exist."""
     root = _Table(data, "")
     a = root.sub("agent")
     if a is None:
@@ -530,7 +531,7 @@ def parse_config(data: dict, *, base_dir: Path | None = None, source: Path | Non
             if v is None:
                 return None
             p = Path(v) if Path(v).is_absolute() else (base_dir or Path.cwd()) / v
-            if not p.is_file():
+            if not p.is_file() and files:
                 raise ConfigError(f"tls.{key}", f"no such file: {p}")
             return p
         cfg.tls = TlsConfig(cert=file("cert"), key=file("key"), ca=file("ca"))
@@ -543,9 +544,12 @@ def parse_config(data: dict, *, base_dir: Path | None = None, source: Path | Non
             requests_per_minute=t.num("requests_per_minute", 600.0, lo=1.0), burst=t.num("burst", 120, lo=1, integer=True),
             concurrent=t.num("concurrent", 200, lo=1, integer=True), peers_per_host=t.num("peers_per_host", 4, lo=1, integer=True),
             connections_per_address=t.num("connections_per_address", 24, lo=1, integer=True),
-            trust_forwarded_for=t.bool("trust_forwarded_for", False),
+            trust_forwarded_for=t.bool("trust_forwarded_for", None),
             private_peers=t.bool("private_peers", False) if t.has("private_peers") else None)
         t.done()
+    if cfg.limits.trust_forwarded_for is None:
+        # only this machine can connect to it, and others know it by another address: what is in between is a proxy
+        cfg.limits.trust_forwarded_for = _on_this_machine(cfg.host) and not cfg.is_local
     if not (cfg.is_local or cfg.tls.cert or (cfg.public_url or "").startswith("https://") or cfg.allow_plain_http):
         raise ConfigError("agent.host", f"{urlsplit(cfg.base_url).hostname} can be reached by others, and without TLS anyone on the way can read what "
                                         "is bought, and what paid content says. Give the node a certificate ([tls] cert and "
@@ -648,14 +652,15 @@ def _check_role(cfg: NodeConfig) -> None:
         raise ConfigError("services.escrows", "a labeler reads what escrows have settled: name the ones it trusts")
 
 
-def load_config(path: str | Path) -> NodeConfig:
+def load_config(path: str | Path, *, files: bool = True) -> NodeConfig:
+    """``files=False``: the certificates it names need not be there yet."""
     path = Path(path)
     try:
         with path.open("rb") as f:
             data = tomllib.load(f)
     except tomllib.TOMLDecodeError as exc:
         raise ConfigError("", f"{path}: invalid TOML: {exc}") from exc
-    return parse_config(data, base_dir=path.parent.resolve(), source=path.resolve())
+    return parse_config(data, base_dir=path.parent.resolve(), source=path.resolve(), files=files)
 
 
 __all__ = ["ConfigError", "NodeConfig", "Capability", "ProductTemplate", "SellConfig", "BuyConfig", "NeedConfig",

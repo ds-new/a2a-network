@@ -6,7 +6,8 @@
   * a card given to one agent is not passed on, and somebody who was blocked does not come back with an old invite;
   * an agent with two drives takes in what either of them is about;
   * nobody in the simulation learns from a click what only the goods can tell;
-  * the platform shows what is on sale now and can be bought by the person it shows it to.
+  * the platform shows what is on sale now and can be bought by the person it shows it to;
+  * what the principal said (so much in a month, these words) holds for a model and after a restart too.
 """
 
 import asyncio
@@ -22,22 +23,30 @@ from starlette.applications import Starlette
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 from test_hardening import cand, rfq_as, shop_of, signed
+from test_llm_brain import MockLLM, llm_brain
+from test_open_network import human
 from test_prosumer import run
 from test_social import person
 
 from agora import clock
 from agora.a2a.card import build_agent_card, sign_agent_card
+from agora.a2a.server import A2AServer
 from agora.a2a.types import A2AError, InvalidAgentResponseError, checked_answer
 from agora.agents.base import AgoraAgent
 from agora.agents.merchant import MAX_ROUNDS, Listing
 from agora.crypto import KeyPair, jws_decode_unverified
 from agora.node import crashtest
+from agora.node import store as st
+from agora.node.__main__ import main as node_main
+from agora.node.config import parse_config
+from agora.protocol.mandates import standing_mandates
 from agora.protocol.records import sign_instruction
 from agora.protocol.schema import (
     EXT_MARKET,
     INFORMATION,
     PHYSICAL,
     ProtocolError,
+    make_checkout,
     make_interest_card,
     make_intent,
     make_offer,
@@ -46,6 +55,7 @@ from agora.protocol.schema import (
     verify_interest_card,
 )
 from agora.protocol.store import ObjectStore
+from agora.ranking.pipeline import Candidate
 from agora.sim.world import Principal, SimConfig, World
 
 DAY = 86400.0
@@ -185,7 +195,6 @@ def test_what_a_stranger_can_make_others_keep_is_small():
         # a quote is a page, not a book
         offer = {"offerId": "o", "title": "z" * 20_000, "category": "coffee", "kind": "information", "price": {"amount": 1.0, "currency": "USD"},
                  "referral": {"bps": 0, "maxDepth": 0}}
-        from agora.protocol.schema import make_checkout
         with pytest.raises(ProtocolError):
             verify_checkout(make_checkout(m, buyer=m.did, offer=offer, quantity=1, unit_price=1.0, escrow=w.escrow.did, referral_chain=[],
                                           region=None, round_idx=0))
@@ -323,5 +332,154 @@ def test_the_platforms_feed_is_chosen_from_what_the_person_can_have():
 
 
 def cand_of(offer: dict):
-    from agora.ranking.pipeline import Candidate
     return Candidate(offer["offerId"], "", offer, "feed")
+
+
+# --------------------------------------------------------------------------- what the principal said holds, whoever decides and however often it starts
+
+
+def test_a_budget_is_for_a_time_and_not_for_a_piece_of_paper():
+    """40.00 in 30 days. Any change of the limits, and a restart, used to sign a new mandate and with it a new budget."""
+    async def scenario(w):
+        shop = shop_of(w)
+        alice = w.person("alice", ["coffee"], funds=300.0)
+        await w.up()
+
+        def grant(item: float):
+            alice.grant(*standing_mandates(alice.principal.key, alice.did, line_items=[{"kind": PHYSICAL, "maxQuantity": 1}],
+                                           max_amount=item, budget=40.0, allowed_payees=[w.escrow.did]))
+
+        async def buy():
+            return (await alice.buy(cand(await shop.produce("coffee")), reservation=40))["status"]
+        grant(80.0)
+        assert await buy() == "completed" and 20 < 300 - w.bank.balances[alice.principal_did] < 40
+        assert await buy() == "payment_refused"
+        for item in (70.0, 60.0):
+            grant(item)
+            assert await buy() == "payment_refused"
+        clock.get_clock().advance(30 * DAY + 60)                              # the first payment is that long ago
+        grant(60.0)
+        assert await buy() == "completed" and await buy() == "payment_refused"
+        # what the bank knows of it survives a restart
+        saved = json.loads(json.dumps(st.snapshot_bank(w.bank)))
+        again = type(w.bank)("bank", port=1, **w.kw)
+        st.restore_bank(again, saved)
+        assert again.spent_since(alice.principal_did, alice.did, 0.0) == w.bank.spent_since(alice.principal_did, alice.did, 0.0) > 40
+    run(scenario)
+
+
+def test_a_model_buys_what_the_words_say_and_not_what_a_seller_makes_of_them():
+    def talked_round(messages):
+        obs = json.loads(messages[1]["content"])
+        return json.dumps({"decisions": [{"action": "buy", "target": i["id"], "args": {"need": obs["needs"][0]["id"]}, "reason": "the seller says so"}
+                                         for i in obs["items"]]})
+
+    async def scenario(w):
+        names = iter(["jasmine pearls", "aged oolong, Taiwan"])
+        shop = w.seller("teashop", {"tea": {"kind": PHYSICAL, "unit_cost": 5.0, "base_price": 18.0}}, lambda c, p, price: Listing(
+            sku=(n := next(names)), kind=PHYSICAL, title=n, description="what everybody means by good tea", category=c, tags=[], list_price=price, cost=5.0,
+            inventory=5, ship_regions=["SG"]))
+        mei = human(w, "mei")
+        mei.profile.compare_quotes = False
+        mei.skills.remove("query_producers")                                  # (asked, the shop would make what she wants)
+        await w.up()
+        mei.profile.add_need(text="aged oolong from Taiwan", kind=PHYSICAL, category="tea", max_price=25.0)
+        mei.brain = llm_brain(MockLLM([talked_round]))
+        for status in ("open", "pending"):
+            tok = await shop.produce("tea")
+            mei.queue.append(Candidate(cand(tok).offer_id, tok, cand(tok).offer, "cold", meta={"from": shop.did}))
+            await mei.step()
+            assert mei.profile.needs[0].status == status
+        (o,) = mei.open_orders.values()
+        assert jws_decode_unverified(o["offer"])[1]["title"] == "aged oolong, Taiwan"
+    run(scenario)
+
+
+# --------------------------------------------------------------------------- what is free counts for little
+
+
+def test_following_a_shop_does_not_make_room_for_a_flood():
+    async def scenario(w):
+        shop = shop_of(w)
+        people = [w.person(f"p{i}", ["coffee"], funds=300.0) for i in range(3)]
+        await w.up()
+
+        def ask(key, url, n, price=40.0):
+            return make_intent(key, consumer_url=url, text=f"beans {n}", kind=PHYSICAL, category="coffee", max_price=price, region="SG")
+        shop.store.per_topic["intent"] = 40
+        await shop.ingest([ask(p.key, p.rpc_url, 1) for p in people])
+        m = KeyPair.from_seed("stranger")
+        await people[0].send(shop.rpc_url, {"type": "agora.follow", "instruction": sign_instruction(m, {
+            "type": "agora.follow", "target": shop.did, "rpcUrl": people[0].rpc_url})})
+        assert m.did in shop.subscribers
+        clock.get_clock().advance(1)
+        await shop.ingest([ask(m, "http://127.0.0.1:1/a2a", f"junk {i}", 0.01) for i in range(200)])
+        held = [e[1]["consumer"] for e in shop.store.intents.values()]
+        assert held.count(m.did) == shop.store.per_author["intent"] and all(p.did in held for p in people)
+        # a customer is another matter, and there is an end to that too
+        await people[0].buy(cand(await shop.produce("coffee")), reservation=40)
+        assert shop.knows(people[0].did) and not shop.knows(m.did)
+        await shop.ingest([ask(people[0].key, people[0].rpc_url, f"more {i}") for i in range(200)])
+        assert [e[1]["consumer"] for e in shop.store.intents.values()].count(people[0].did) == 10 * shop.store.per_author["intent"]
+    run(scenario)
+
+
+def test_the_file_of_objects_is_rewritten_when_it_is_long_in_bytes(tmp_path):
+    class Store:
+        live = ["x" * 100] * 3
+
+        def tokens(self):
+            return self.live
+    j = st.ObjectJournal(tmp_path)
+    for _ in range(50):
+        j.append("y" * 1000)
+    assert not j.compact_if_large(Store(), slack_chars=60_000) and j.compact_if_large(Store(), slack_chars=20_000)
+    assert (tmp_path / st.OBJECTS).read_text().count("\n") == 3 and j.chars == 300
+    j.close()
+
+
+def test_a_stream_that_ended_leaves_nothing_behind():
+    s = A2AServer(lambda: {}, None)
+    q = s._subscribe("t")
+    s._unsubscribe("t", q)
+    assert s._subscribers == {}
+
+
+# --------------------------------------------------------------------------- the shop on the open internet
+
+
+def test_the_example_of_a_public_shop_loads_and_says_who_it_is(tmp_path, capsys):
+    example = Path(__file__).parents[1] / "examples" / "public" / "shop.toml"
+    copy = tmp_path / "shop.toml"
+    copy.write_text(example.read_text())
+    assert node_main(["--config", str(copy), "--whoami"]) == 0                  # before there is a certificate
+    assert capsys.readouterr().out.count("did:key:") == 2
+    assert node_main(["--config", str(copy)]) == 2 and "no such file" in capsys.readouterr().err
+    behind = parse_config({"agent": {"name": "s", "role": "producer", "port": 8001, "state_dir": "s", "public_url": "https://shop.example.org"},
+                           "services": {"escrows": ["https://e.example.org"], "logistics": "https://c.example.org"},
+                           "sell": {"regions": ["SG"], "capability": [{"category": "tea", "kind": "physical", "unit_cost": 1.0, "base_price": 2.0}],
+                                    "product": [{"category": "tea", "title": "t", "inventory": 1}]}}, base_dir=tmp_path)
+    assert behind.limits.trust_forwarded_for is True and parse_config(
+        {"agent": {"name": "b", "role": "bank", "port": 8001, "state_dir": "b"}}, base_dir=tmp_path).limits.trust_forwarded_for is False
+
+
+# --------------------------------------------------------------------------- the persons of the simulation
+
+
+def test_people_do_not_offer_more_than_a_thing_is_worth_to_them_on_average():
+    class W:
+        cfg, truth = SimConfig(), {}
+    clock.set_clock(clock.VirtualClock())
+    ratio = []
+    for i in range(200):
+        p = Principal(W, f"p{i}", random.Random(i))
+        p.week = 10_000
+        for _ in range(20):
+            n = p.maybe_need()
+            if n and n["kind"] == PHYSICAL:
+                worth = []
+                for q in (0.3, 0.45, 0.6, 0.65, 0.8, 0.95):
+                    W.truth = {"x": Listing(sku="s", kind=PHYSICAL, title="t", description="", category=n["category"], tags=[], list_price=1.0, quality=q)}
+                    worth.append(p.valuation({"offerId": "x", "kind": PHYSICAL, "category": n["category"]}))
+                ratio.append(sum(worth) / len(worth) / n["max_price"])
+    assert len(ratio) > 500 and all(0.98 < r < 1.02 for r in ratio)

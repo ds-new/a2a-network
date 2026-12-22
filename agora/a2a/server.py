@@ -261,6 +261,8 @@ class A2AServer:
         subs = self._subscribers.get(task_id, [])
         if q in subs:
             subs.remove(q)
+        if not subs:
+            self._subscribers.pop(task_id, None)
 
     # ------------------------------------------------------------- endpoints
     async def _agent_card(self, request: Request) -> Response:

@@ -71,7 +71,7 @@ def test_the_bank_carries_out_each_order_once_and_a_batch_as_a_whole():
         again, asked = await pay("o-1", 30.0), await paid("o-1")
         assert (await paid("o-1", who=shop.key))["type"] == "agora.error"                    # not a question of others
         assert first["receipt"] == again["receipt"] == asked["receipt"]                     # the same payment, not another
-        assert bank.balances[alice.principal_did] == 270.0 and sum(bank.spent.values()) == 30.0
+        assert bank.balances[alice.principal_did] == 270.0 and bank.spent_since(alice.principal_did, alice.did, 0.0) == 30.0
         other = await pay("o-1", 31.0)                                                       # that reference is taken
         assert other["type"] == "agora.error" and "another payment" in other["error"]
         assert verify_payment_receipt(first["receipt"], bank=bank.did)["reference"] == "o-1"

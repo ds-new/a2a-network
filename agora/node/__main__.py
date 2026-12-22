@@ -32,7 +32,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.log_level != "debug":   # one line per HTTP request is noise at info level
         logging.getLogger("httpx").setLevel(logging.WARNING)
     try:
-        cfg = load_config(args.config)
+        cfg = load_config(args.config, files=not (args.whoami or args.page))
     except (ConfigError, OSError) as exc:
         print(f"config error: {exc}", file=sys.stderr)
         return 2

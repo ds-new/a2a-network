@@ -42,7 +42,7 @@ from ..a2a.card import skill
 from ..a2a.types import data_part, make_artifact
 from ..crypto import jws_decode_unverified
 from ..mind.brain import Decision, LLMBrain
-from ..mind.memory import Memory
+from ..mind.memory import Memory, Recent
 from ..mind.producer_brain import ProducerRuleBrain
 from ..mind.skills import SkillRegistry
 from ..protocol.mandates import verify_checkout_chain
@@ -118,6 +118,7 @@ class MerchantAgent(AgoraAgent):
                  max_open_per_buyer: int = 4, max_open_total: int = 400, max_made_to_order_per_day: int = 6, **kw):
         super().__init__(*a, **kw)
         self.store.per_topic = dict(DEMAND_SIDE)   # a seller has more use for who wants what than for what others sell
+        self.customers = Recent(20_000)            # those we have filled an order for
         self.payout = payout                       # account that receives sales (default: this agent's own)
         self.max_open_per_buyer = max_open_per_buyer   # open negotiations one buyer may hold with us
         self.max_open_total = max_open_total           # ... and all buyers together
@@ -201,7 +202,9 @@ class MerchantAgent(AgoraAgent):
         return CORE_KINDS | (EVIDENCE_KINDS if self.skills.has("x_audience") else frozenset())
 
     def knows(self, did: str) -> bool:
-        return super().knows(did) or did in self.subscribers
+        """Customers. (Not everyone who follows us: that is free, and somebody with a thousand names could then have us
+        keep a thousand times what we keep for anybody.)"""
+        return super().knows(did) or did in self.customers
 
     def housekeeping(self, keep_listings_s: float = 14 * 86400.0) -> None:
         """What was offered long ago, to whom, and what they said to it, is forgotten; what is on the shelf,
@@ -771,6 +774,7 @@ class MerchantAgent(AgoraAgent):
     def order_filled(self, eid: str, fulfil: dict) -> None:
         order = self._orders[eid]
         order["fulfil"] = fulfil
+        self.customers.add(order["buyer"])
         self.unsettled[eid] = {"escrow": order["escrow"], "proof": fulfil.get("delivery") or fulfil.get("content"),
                                "claimableAt": None}
         co = jws_decode_unverified(order["checkout"])[1]

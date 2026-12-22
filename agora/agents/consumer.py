@@ -1178,6 +1178,9 @@ class ConsumerAgent(AgoraAgent):
                         or (n.only_producer and it.producer != n.only_producer)
                         or it.offer.get("minQuantity", 1) > n.quantity):
                     continue
+                if need_fit(self, it, n) < ConsumerRuleBrain().need_fit_min:
+                    veto(d, "not-what-was-asked-for")     # close is not enough, whatever the seller's text says
+                    continue
                 d.args["reservation"] = n.max_price
                 d.args.pop("alternatives", None)  # which other sellers to ask is decided in code, not by the model
                 d.args.pop("worth", None)

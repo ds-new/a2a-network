@@ -171,5 +171,11 @@ def verify_payment_chain(open_token: str, closed_token: str, *, spent: float = 0
     return op["iss"], pp
 
 
+def mandate_term(token: str, most: float = 60 * 86400.0) -> float:
+    """For how long an open mandate is made out, in seconds: the time its budget is for."""
+    p = jws_decode_unverified(token)[1]
+    return min(most, p["exp"] - p["iat"]) if is_amount(p.get("exp")) and is_amount(p.get("iat")) else most
+
+
 def mandate_id(token: str) -> str:
     return text_hash(token)

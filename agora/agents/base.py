@@ -133,7 +133,7 @@ class AgoraAgent:
         self.carry: set[str] | None | str = "auto"   # topics to carry: worked out from what the agent does, or set by hand
         self.max_peers_per_host: int | None = None   # a node on the open network sets this: many names, one machine
         self.keep_tasks_s = 86400.0                  # how long a finished task can still be read
-        self.store.known = self.knows
+        self.store.known, self.store.owner = self.knows, self.did
         self.rng = random.Random(rng_seed)
         self.net_rng = random.Random(f"{rng_seed}/net")   # whom to gossip with: must not shift the draws decisions are made with
         self.metrics = Metrics()

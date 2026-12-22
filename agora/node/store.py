@@ -222,7 +222,7 @@ class ObjectJournal:
     def __init__(self, state_dir: Path):
         self.path = ensure_dir(state_dir) / OBJECTS
         self._f = None
-        self.lines = 0
+        self.lines = self.chars = 0
 
     def replay(self, store) -> tuple[int, int]:
         """Re-add every saved token through ``store.add`` (signatures are verified again).
@@ -252,17 +252,19 @@ class ObjectJournal:
                 else:
                     dropped += 1
         atomic_write(self.path, "".join(json.dumps(t) + "\n" for t in kept))
-        self.lines = len(kept)
+        self.lines, self.chars = len(kept), sum(map(len, kept))
         return len(kept), dropped
 
-    def compact_if_large(self, store, slack: int = 5_000) -> bool:
+    def compact_if_large(self, store, slack: int = 5_000, slack_chars: int = 32_000_000) -> bool:
         """Rewrite the file with what the store still holds, once most of it is about things that are gone."""
+        if self.lines <= slack and self.chars <= slack_chars:
+            return False
         live = store.tokens()
-        if self.lines <= 3 * len(live) + slack:
+        if self.lines <= 3 * len(live) + slack and self.chars <= 3 * sum(map(len, live)) + slack_chars:
             return False
         self.close()
         atomic_write(self.path, "".join(json.dumps(t) + "\n" for t in live))
-        self.lines = len(live)
+        self.lines, self.chars = len(live), sum(map(len, live))
         return True
 
     def append(self, token: str) -> None:
@@ -272,6 +274,7 @@ class ObjectJournal:
         self._f.write(json.dumps(token) + "\n")
         self._f.flush()
         self.lines += 1
+        self.chars += len(token)
 
     def close(self) -> None:
         if self._f is not None:
@@ -541,6 +544,7 @@ def restore_seller(m, s: dict) -> None:
         m.feedback_stats[k].update(v)
     m.unsettled.update(s.get("unsettled", {}))
     m._orders.update(s.get("orders", {}))
+    m.customers.update(o["buyer"] for o in m._orders.values() if o.get("fulfil"))
     m._filled_quotes.update(s.get("filled_quotes", {}))
     for did, cat, v in s.get("consumer_stats", []):
         m.consumer_stats[(did, cat)].update(v)
@@ -582,12 +586,13 @@ def seller_catches_up(m, e: dict) -> None:
 
 def snapshot_bank(bank) -> dict:
     return {"balances": {k: round(v, 6) for k, v in bank.balances.items()},
-            "spent": {k: round(v, 6) for k, v in bank.spent.items() if v}, "done": dict(bank.done)}
+            "spent": {k: list(v) for k, v in bank.spent.items()}, "done": dict(bank.done)}
 
 
 def restore_bank(bank, s: dict) -> None:
     bank.balances = defaultdict(float, {k: float(v) for k, v in s.get("balances", {}).items()})
-    bank.spent = defaultdict(float, {k: float(v) for k, v in s.get("spent", {}).items()})
+    # (v0.3 kept one sum per mandate, without dates: those start anew)
+    bank.spent = {k: [(float(t), float(x)) for t, x in v] for k, v in s.get("spent", {}).items() if isinstance(v, list)}
     bank.done.update(s.get("done", {}))
 
 

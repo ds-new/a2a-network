@@ -182,6 +182,7 @@ class ObjectStore:
         self.capability_cards: dict[str, tuple[str, dict]] = {}  # agent DID -> its latest capability card
         self.records: dict[str, dict[str, dict]] = {}            # seller DID -> escrow DID -> what that escrow says of it
         self.known: Callable[[str], bool] = lambda did: False    # authors this agent has a reason to keep (set by the agent)
+        self.owner: str | None = None                            # whose store this is: its own objects are not counted
         self.per_author, self.per_kind, self.per_topic = dict(PER_AUTHOR), dict(PER_KIND), dict(PER_TOPIC)
         self.version = 0
         self.refused = 0             # tokens that were not valid objects
@@ -289,8 +290,8 @@ class ObjectStore:
         return (o.kind, o.key) in self._objects   # (older than everything kept on a full topic, it went straight out again)
 
     def _keep_within_limits(self, newest: Parsed) -> None:
-        mine = self._by_author[(newest.kind, newest.author)]
-        if len(mine) > self.per_author[newest.kind] and not self.known(newest.author):
+        mine, most = self._by_author[(newest.kind, newest.author)], self.per_author[newest.kind]
+        if len(mine) > most and newest.author != self.owner and (len(mine) > 10 * most or not self.known(newest.author)):
             self._remove(min((self._objects[(newest.kind, k)] for k in mine), key=lambda o: o.issued))
         cls = newest.cls
         for t in newest.topics:
