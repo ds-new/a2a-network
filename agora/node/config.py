@@ -167,6 +167,7 @@ class LimitsConfig:
     concurrent: int = 200
     peers_per_host: int = 4
     trust_forwarded_for: bool = False
+    private_peers: bool | None = None    # call others at private addresses (10.x, 192.168.x)? Default: if it has one itself
 
 
 @dataclass
@@ -242,8 +243,14 @@ class NodeConfig:
 
     @property
     def is_local(self) -> bool:
-        """Can only this machine reach it?"""
-        return _on_this_machine(self.host)
+        """Is it for this machine alone? (Behind a proxy with a public address it is not, whatever it listens on.)"""
+        return _on_this_machine(self.host) and _on_this_machine(urlsplit(self.base_url).hostname)
+
+    @property
+    def named(self) -> list[str]:
+        """The addresses its owner wrote down."""
+        sv = self.services
+        return [u for u in (*self.bootstrap, sv.bank, sv.logistics, *sv.escrows, *sv.labelers, *sv.reviewers) if u]
 
 
 # --------------------------------------------------------------------------- field readers
@@ -533,10 +540,11 @@ def parse_config(data: dict, *, base_dir: Path | None = None, source: Path | Non
             body_kb=t.num("body_kb", 1024, lo=16, integer=True), response_kb=t.num("response_kb", 16_384, lo=64, integer=True),
             requests_per_minute=t.num("requests_per_minute", 600.0, lo=1.0), burst=t.num("burst", 120, lo=1, integer=True),
             concurrent=t.num("concurrent", 200, lo=1, integer=True), peers_per_host=t.num("peers_per_host", 4, lo=1, integer=True),
-            trust_forwarded_for=t.bool("trust_forwarded_for", False))
+            trust_forwarded_for=t.bool("trust_forwarded_for", False),
+            private_peers=t.bool("private_peers", False) if t.has("private_peers") else None)
         t.done()
     if not (cfg.is_local or cfg.tls.cert or (cfg.public_url or "").startswith("https://") or cfg.allow_plain_http):
-        raise ConfigError("agent.host", f"{cfg.host} can be reached by others, and without TLS anyone on the way can read what "
+        raise ConfigError("agent.host", f"{urlsplit(cfg.base_url).hostname} can be reached by others, and without TLS anyone on the way can read what "
                                         "is bought, and what paid content says. Give the node a certificate ([tls] cert and "
                                         "key), or put a proxy with one in front of it (agent.public_url = \"https://...\"), or "
                                         "set agent.allow_plain_http = true")

@@ -25,6 +25,8 @@ requests_per_minute = 600
 burst = 120
 concurrent = 200             # more than this many at a time are told to come back later
 peers_per_host = 4           # names are free and machines are not: no more agents than this from one of them
+# private_peers = true       # agents may be at 10.x or 192.168.x (a network inside an organisation). Otherwise a node
+                             # with a public address calls no such address, except those written in this file
 
 [services]
 escrows = ["https://escrow.example.org:8443"]

@@ -28,6 +28,7 @@ from collections import Counter, deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 try:
     import httpx  # type: ignore
@@ -37,6 +38,7 @@ except ImportError:  # pragma: no cover
 import uvicorn
 
 from .. import clock
+from ..a2a import egress
 from ..a2a.limits import Limits
 from ..agents.base import AgoraAgent, Peer
 from ..agents.consumer import ConsumerAgent
@@ -325,8 +327,20 @@ class Node:
         trust = ssl.create_default_context()   # what the system trusts, and the network's own CA if it has one
         if cfg.tls.ca is not None:
             trust.load_verify_locations(cafile=str(cfg.tls.ca))
-        self.http = http or httpx.AsyncClient(timeout=30, trust_env=False, verify=trust, follow_redirects=False,
-                                              limits=httpx.Limits(max_connections=64, max_keepalive_connections=16))
+        self.egress: egress.Egress | None = None
+        if http is not None:
+            self.http = http
+        elif cfg.is_local:      # a network on one machine: everybody is at an address of this machine
+            self.http = httpx.AsyncClient(timeout=30, trust_env=False, verify=trust, follow_redirects=False,
+                                          limits=httpx.Limits(max_connections=64, max_keepalive_connections=16))
+        else:
+            private = cfg.limits.private_peers
+            if private is None:
+                try:
+                    private = egress.reach(urlsplit(cfg.base_url).hostname or "") == "private"
+                except ValueError:      # a name, not an address
+                    private = False
+            self.http, self.egress = egress.client(trust, named=cfg.named, private=private)
         self.state_dir = st.ensure_dir(cfg.state_dir)
         self.agent: AgoraAgent | None = None
         self.principal_key: KeyPair | None = None
@@ -660,6 +674,7 @@ class Node:
             "tickErrors": self.tick_errors, "uptime": round(time.time() - self.started_at, 1),
             "peers": len(a.peers), "objects": {k: a.store.count(k) for k in GOSSIP_KINDS},
             "balance": await self.balance(), "turnedAwayAtTheDoor": dict(self.gate.refused) if self.gate else {},
+            "addressesNotCalled": self.egress.refused if self.egress else 0,
             "counters": {name: {k: round(v, 2) for k, v in m.counters.items()}
                          for name, m in zip(self._ledger_names(), a.ledgers())},
             "lastTick": self.last_tick,

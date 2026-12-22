@@ -1,6 +1,7 @@
 """A node that others can reach, and that works for a person who has to be asked.
 
   * limits at the door: size, time, how many from one address; nothing of it for this machine itself;
+  * whom it calls: nobody inside its own network because somebody outside says so;
   * HTTPS with the node's own certificate; no plain HTTP on a public address unless it was asked for;
   * a full table of negotiations is cleared of strangers first;
   * a human principal: what was let through waits, goods that arrived wait with the money in escrow;
@@ -13,11 +14,14 @@ import datetime
 import ipaddress
 import json
 import re
+import ssl
 
 import httpx
 import pytest
 
 from agora import clock
+from agora.a2a.egress import Egress, reach
+from agora.a2a.egress import client as guarded_client
 from agora.a2a.limits import Limits
 from agora.agents.consumer import Reaction
 from agora.crypto import KeyPair
@@ -102,6 +106,117 @@ def test_the_door_counts_by_address_and_turns_away_what_is_too_large_or_too_slow
     asyncio.run(scenario())
 
 
+# --------------------------------------------------------------------------- whom it calls
+
+
+def test_what_kind_of_address_it_is():
+    for kind, addresses in {
+        "public": ["8.8.8.8", "93.184.216.34", "2606:4700::1111", "::ffff:8.8.8.8", "64:ff9b::808:808"],
+        "private": ["10.1.2.3", "172.16.0.9", "192.168.1.1", "100.64.3.4", "fd12:3456::1", "::ffff:10.0.0.1", "2002:a00:1::"],
+        "none": ["127.0.0.1", "127.8.8.8", "0.0.0.0", "169.254.169.254", "224.0.0.1", "255.255.255.255", "240.0.0.1", "192.0.2.7", "::1", "::",
+                 "fe80::1", "fe80::1%eth0", "ff02::1", "::ffff:127.0.0.1", "64:ff9b::7f00:1", "2002:7f00:1::", "2001:db8::1"]}.items():
+        assert {a: reach(a) for a in addresses} == dict.fromkeys(addresses, kind)
+
+
+def test_a_public_node_calls_nobody_inside_its_network_because_somebody_says_so(monkeypatch):
+    import httpcore  # noqa: PLC0415
+
+    class Wire:
+        def __init__(self):
+            self.called = []
+
+        async def connect_tcp(self, host, port, **kw):
+            self.called.append((host, port))
+            if host == "198.41.0.4":
+                raise httpcore.ConnectError("nobody there")
+            return "connected"
+
+    async def scenario():
+        dns = {"evil.example": ["127.0.0.1"], "both.example": ["10.0.0.5", "93.184.216.34"], "lan.example": ["10.0.0.5"],
+               "meta.example": ["169.254.169.254"], "first-down.example": ["198.41.0.4", "93.184.216.34"], "bank.internal": ["10.0.0.9"]}
+        asked = []
+
+        async def lookup(host, port, **kw):
+            asked.append(host)
+            if host not in dns and not host[0].isdigit():
+                raise OSError("unknown name")
+            return [(2, 1, 6, "", (a, port)) for a in dns.get(host, [host])]
+        monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", lookup, raising=False)
+        wire = Wire()
+        guard = Egress(wire, named=["https://bank.internal:8443/", "http://127.0.0.1:9001"])
+        for host in ("evil.example", "lan.example", "meta.example", "127.0.0.1", "169.254.169.254", "10.0.0.5", "nowhere.example"):
+            with pytest.raises(httpcore.ConnectError):
+                await guard.connect_tcp(host, 80)
+        assert wire.called == [] and guard.refused == 6
+        assert await guard.connect_tcp("both.example", 443) == "connected" and wire.called == [("93.184.216.34", 443)]
+        # looked up once, and called at the address that was checked: the name is not asked again by anybody
+        assert asked.count("both.example") == 1
+        assert await guard.connect_tcp("first-down.example", 443) == "connected" and wire.called[-2:] == [("198.41.0.4", 443), ("93.184.216.34", 443)]
+        # what the owner wrote down is called wherever it is, at that port
+        assert await guard.connect_tcp("bank.internal", 8443) == "connected" and await guard.connect_tcp("127.0.0.1", 9001) == "connected"
+        with pytest.raises(httpcore.ConnectError):
+            await guard.connect_tcp("127.0.0.1", 9002)
+        inside = Egress(wire, private=True)                 # a network inside an organisation
+        assert await inside.connect_tcp("lan.example", 80) == "connected"
+        for host in ("evil.example", "meta.example"):
+            with pytest.raises(httpcore.ConnectError):
+                await inside.connect_tcp(host, 80)
+    asyncio.run(scenario())
+
+
+def test_a_certificate_is_checked_against_the_name_although_the_address_is_called(tmp_path, monkeypatch):
+    certificates(tmp_path)
+
+    async def scenario():
+        server, task, port = await serve_app(hello, "127.0.0.1", 0, cert=tmp_path / "cert.pem", key=tmp_path / "key.pem")
+
+        async def lookup(host, port, **kw):
+            return [(2, 1, 6, "", ("127.0.0.1", port))]
+        monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", lookup, raising=False)
+        c, guard = guarded_client(ssl.create_default_context(cafile=str(tmp_path / "ca.pem")), named=[])
+        guard.may.add("none")                               # (the only addresses a test can have)
+        try:
+            assert (await c.get(f"https://shop.example:{port}/")).status_code == 200
+            with pytest.raises(httpx.ConnectError, match="(?i)certificate"):
+                await c.get(f"https://other.example:{port}/")
+        finally:
+            await c.aclose()
+            server.should_exit = True
+            await task
+    asyncio.run(scenario())
+
+
+def test_the_guard_is_in_place_in_a_node_that_others_can_reach(tmp_path):
+    async def scenario():
+        hits = []
+
+        async def inner(scope, receive, send):              # something on this machine that is nobody's business
+            hits.append(scope["path"])
+            await hello(scope, receive, send)
+        server, task, port = await serve_app(inner, "127.0.0.1", 0)
+        bank_port, shop_port = free_ports(2)
+        bank = Node(parse_config({"agent": {"name": "bank", "role": "bank", "port": bank_port, "state_dir": "bank"}}, base_dir=tmp_path))
+        shop = Node(parse_config({"agent": {"name": "shop", "role": "escrow", "port": shop_port, "state_dir": "shop", "tick_seconds": 0,
+                                            "public_url": "https://escrow.example.org"},
+                                  "services": {"bank": f"http://127.0.0.1:{bank_port}"}}, base_dir=tmp_path))
+        try:
+            await bank.start()
+            await shop.start()                              # its own bank is on this machine, and it says so in the configuration
+            assert shop.services.bank.did == bank.agent.did and not shop.cfg.is_local and bank.cfg.is_local
+            for url in (f"http://127.0.0.1:{port}", f"http://localhost:{port}"):
+                assert await shop.agent.discover(url) is None
+            with pytest.raises(httpx.HTTPError):
+                await shop.agent.send(f"http://127.0.0.1:{port}/containers/create", {"type": "agora.hello"})
+            assert hits == [] and (await shop.state_view())["addressesNotCalled"] == 3
+            assert await bank.agent.discover(f"http://127.0.0.1:{port}") is None and hits      # a network on one machine calls anybody on it
+        finally:
+            await shop.close()
+            await bank.close()
+            server.should_exit = True
+            await task
+    asyncio.run(scenario())
+
+
 def test_a_flood_of_strangers_does_not_push_a_customer_out_of_the_table():
     async def scenario(w):
         shop = shop_of(w)
@@ -126,7 +241,7 @@ def test_a_flood_of_strangers_does_not_push_a_customer_out_of_the_table():
 
 
 def certificates(tmp):
-    """A small CA and a certificate for 127.0.0.1."""
+    """A small CA and a certificate for 127.0.0.1 and shop.example."""
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes, serialization
     from cryptography.hazmat.primitives.asymmetric import ec
@@ -151,7 +266,8 @@ def certificates(tmp):
     (tmp / "ca.pem").write_bytes(build(name, name, ca_key.public_key(), ca_key, True))
     host = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "node")])
     (tmp / "cert.pem").write_bytes(build(host, name, key.public_key(), ca_key, False,
-                                         x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1"))])))
+                                         x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1")),
+                                                                      x509.DNSName("shop.example")])))
     (tmp / "key.pem").write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
                                                     serialization.NoEncryption()))
 
@@ -191,10 +307,13 @@ def test_a_public_address_needs_tls_or_a_proxy_or_a_decision(tmp_path):
     assert parse_config({"agent": {**base, "host": "10.0.0.5", "allow_plain_http": True}}).base_url == "http://10.0.0.5:9001"
     with pytest.raises(ConfigError, match=r"agent\.public_url: is required"):      # nobody can be told to call 0.0.0.0
         parse_config({"agent": {**base, "host": "0.0.0.0", "allow_plain_http": True}})
-    with pytest.raises(ConfigError, match=r"agent\.host: 0\.0\.0\.0 can be reached by others"):
+    with pytest.raises(ConfigError, match=r"agent\.host: shop\.example\.org can be reached by others"):
         parse_config({"agent": {**base, "host": "0.0.0.0", "public_url": "http://shop.example.org"}})
     cfg = parse_config({"agent": {**base, "host": "0.0.0.0", "public_url": "https://shop.example.org/"}})
     assert cfg.base_url == "https://shop.example.org" and not cfg.is_local
+    with pytest.raises(ConfigError, match=r"shop\.example\.org can be reached by others"):     # a proxy, and no TLS there either
+        parse_config({"agent": {**base, "public_url": "http://shop.example.org"}})
+    assert not parse_config({"agent": {**base, "public_url": "https://shop.example.org"}}).is_local
     with pytest.raises(ConfigError, match=r"tls\.key: a certificate and its key go together"):
         (tmp_path / "c.pem").write_text("x")
         parse_config({"agent": base, "tls": {"cert": "c.pem"}}, base_dir=tmp_path)
