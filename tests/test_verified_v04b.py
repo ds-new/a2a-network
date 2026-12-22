@@ -510,3 +510,40 @@ def test_a_carrier_takes_what_is_paid_for_and_remembers_nothing_else():
         w.carrier.housekeeping()
         assert w.carrier.shipped == {}
     run(scenario)
+
+
+def test_a_node_renews_the_authority_of_its_agent_in_time(tmp_path):
+    """It used to be signed once, at the start, for 30 days: on day 31 the agent could not buy any more."""
+    async def scenario():
+        clock.set_clock(clock.VirtualClock())
+        m = crashtest.Market(tmp_path)
+        for h in m.hosts.values():
+            await h.boot()
+        node = m.hosts["alice"].node
+        first = node.agent.open_payment
+        for _ in range(5):
+            clock.get_clock().advance(7 * DAY)
+            await node.tick()
+        assert node.agent.open_payment != first and node.agent.mandates_until() > clock.now() + 20 * DAY
+    asyncio.run(scenario())
+
+
+def test_what_is_lost_to_counterfeits_is_what_the_buyers_paid():
+    """On a platform the counterfeiter gets the price less a commission. Its victims have paid all of it."""
+    async def scenario():
+        w = World(SimConfig.scaled(56, seed=8, platform=True))
+        await w.setup()
+        try:
+            for r in range(w.cfg.rounds):
+                await w.run_round(r)
+            rep = w.report()
+            bad = w.bad | {d for d, m in w.meta.items() if not m["honest"]}     # (a dishonest reviewer buys from it too)
+            sold = [c for e in w.escrows for c in e.contracts.values()
+                    if c["status"] == "released" and c["co"]["merchant"] in bad and c["co"]["buyer"] not in bad]
+            paid = sum(c["co"]["total"]["amount"] for c in sold)
+            got = sum(s["amount"] for c in sold for s in jws_decode_unverified(c["settlement"])[1]["splits"] if s["role"] == "merchant")
+            assert paid > 0 and rep["safety"]["paid_to_bad_actors"] == pytest.approx(paid, abs=0.01)
+            assert got < 0.86 * rep["safety"]["paid_to_bad_actors"]
+        finally:
+            await w.close()
+    asyncio.run(scenario())
