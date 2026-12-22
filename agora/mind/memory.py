@@ -11,6 +11,39 @@ def _counter() -> defaultdict:
     return defaultdict(float)
 
 
+class Recent:
+    """A set that remembers its most recent members only. What an agent has decided about an offer matters
+    while the offer can still turn up; an agent that runs for months must not remember every offer it ever saw."""
+
+    def __init__(self, limit: int = 20_000):
+        self.limit = limit
+        self._items: dict = {}
+
+    def add(self, x) -> None:
+        self._items.pop(x, None)
+        self._items[x] = None
+        if len(self._items) > self.limit:
+            for old in list(self._items)[: max(1, self.limit // 10)]:
+                del self._items[old]
+
+    def update(self, items) -> None:
+        for x in items:
+            self.add(x)
+
+    def __ior__(self, items) -> "Recent":
+        self.update(items)
+        return self
+
+    def __contains__(self, x) -> bool:
+        return x in self._items
+
+    def __iter__(self):
+        return iter(self._items)
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+
 class Memory:
     def __init__(self, maxlen: int = 400):
         self.events: deque = deque(maxlen=maxlen)
@@ -18,9 +51,21 @@ class Memory:
         self.friends: dict[str, defaultdict] = defaultdict(_counter)     # recommended/accepted/positive
         self.categories: dict[str, defaultdict] = defaultdict(_counter)  # shown/positive
         self.labs: dict[str, defaultdict] = defaultdict(_counter)        # n/err: how far a reviewer's scores were from our own experience
-        self.decided: set[str] = set()   # offers already shown or turned down (not re-shown)
-        self.bought: set[str] = set()    # offers already bought (never bought twice)
-        self.unsafe: set[str] = set()    # offers turned down as unsafe/blocked/untrusted (never reconsidered)
+        self.decided = Recent()   # offers already shown or turned down (not re-shown)
+        self.bought = Recent()    # offers already bought (never bought twice)
+        self.unsafe = Recent()    # offers turned down as unsafe/blocked/untrusted (never reconsidered)
+
+    def forget_strangers(self, keep, most: int = 3000) -> None:
+        """Beyond ``most`` producers, those nothing ever came of are forgotten, the oldest first. ``keep(did)``
+        says which must stay (someone we follow or have an order with)."""
+        if len(self.producers) <= most:
+            return
+        for did in list(self.producers):
+            c = self.producers[did]
+            if not (c["bought_ok"] or c["refunded"] or c["positive"] or c["negative"] or keep(did)):
+                del self.producers[did]
+                if len(self.producers) <= 0.8 * most:
+                    return
 
     def record(self, kind: str, **data) -> None:
         self.events.append({"t": clock.now(), "kind": kind, **data})

@@ -184,7 +184,7 @@ def test_object_store_survives_restart(tmp_path):
         sv = fake_services()
         agent = build_agent(parse_config(doc("prosumer"), base_dir=tmp_path), identity=IDENT, services=sv)
         journal = st.ObjectJournal(tmp_path)
-        st.journal_ingest(agent, journal)
+        agent.on_stored = journal.append
         agent.seller.stock["raw:coffee"] = 30
         for _ in range(2):
             assert await agent.seller.produce("coffee") is not None    # publish goes through the drive's ingest
@@ -366,7 +366,7 @@ def test_nodes_trade_over_http_in_one_process(tmp_path):
         again._restore(st.read_json(again.state_dir / st.STATE))
         assert again.agent.did == maker_did and again.ticks == 5
         assert [d["category"] for d in again.deals if d["status"] == "completed"] == ["raw:coffee"]
-        assert again.agent.seller.listings and again.agent.store.settlements
+        assert again.agent.seller.listings and again.agent.store.offers and again.agent.buyer.memory.bought
         await http.aclose()
     clock.set_clock(clock.Clock())
     asyncio.run(scenario())

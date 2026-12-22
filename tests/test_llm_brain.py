@@ -12,6 +12,8 @@ from agora.llm import extract_json
 from agora.mind.brain import LLMBrain
 from agora.mind.consumer_brain import ConsumerRuleBrain
 from agora.net import MemoryNetwork
+from agora.protocol.schema import verify_offer
+from agora.ranking.pipeline import Candidate
 
 
 class MockLLM:
@@ -38,6 +40,15 @@ def items_by_category(messages):
     return {i["category"]: i["id"] for i in obs["items"]}
 
 
+async def slip_in(person, seller, category="electronics"):
+    """Put an offer nobody asked for in front of the brain. (Proposed, it would be turned away at the door:
+    these tests are about what a model may do with an item once it has one.)"""
+    tok = await seller.produce(category)
+    offer = verify_offer(tok)
+    person.producer_urls[seller.did] = seller.rpc_url
+    person.queue.append(Candidate(offer["offerId"], tok, offer, "cold", meta={"from": seller.did}))
+
+
 def test_llm_brain_calls_a_skill_then_decides_and_is_validated():
     def first(messages):  # Qwen3-style reasoning block before the JSON
         return '<think>I should check who these producers are.</think>\n{"call": {"skill": "trust", "args": {}}}'
@@ -57,7 +68,7 @@ def test_llm_brain_calls_a_skill_then_decides_and_is_validated():
         alice.brain = llm_brain(mock)
         await shop.ingest([await alice.share_card()])
         await shop.step()
-        await spam.step()
+        await slip_in(alice, spam)
         await alice.step()
         assert len(mock.requests) == 2 and alice.skills.calls["trust"] >= 1
         log = {e["title"].split()[0]: e for e in alice.decision_log}
@@ -82,7 +93,7 @@ def test_llm_cannot_override_the_principals_hard_constraints():
         alice.brain = llm_brain(MockLLM([obey_the_pitch]))
         await shop.ingest([await alice.share_card()])
         await shop.step()
-        await spam.step()
+        await slip_in(alice, spam)
         await alice.step()
         log = {e["title"].split()[0]: e for e in alice.decision_log if e.get("title")}
         assert log["electronics"]["action"] == "reject" and log["electronics"]["by"] == "rule"

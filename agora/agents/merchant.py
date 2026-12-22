@@ -32,21 +32,22 @@ from __future__ import annotations
 
 import asyncio
 import math
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, field
 from typing import Callable
 
 from .. import clock
 from ..a2a.card import skill
-from ..a2a.types import TaskState, data_part, make_artifact
-from ..crypto import jws_decode_unverified, text_hash
+from ..a2a.types import data_part, make_artifact
+from ..crypto import jws_decode_unverified
 from ..mind.brain import Decision, LLMBrain
 from ..mind.memory import Memory
 from ..mind.producer_brain import ProducerRuleBrain
 from ..mind.skills import SkillRegistry
 from ..protocol.mandates import verify_checkout_chain
 from ..protocol.negotiation import SellerPolicy
-from ..protocol.records import make_content, sign_instruction, verify_checkout_signature, verify_instruction
+from ..protocol.records import (make_content, sign_instruction, verify_checkout_signature, verify_instruction,
+                                verify_settlement)
 from ..protocol.schema import (
     INFORMATION,
     PHYSICAL,
@@ -62,6 +63,7 @@ from ..protocol.schema import (
     verify_interest_card,
     verify_offer,
 )
+from ..protocol.store import CORE_KINDS, DEMAND_SIDE, EVIDENCE_KINDS, topic
 from ..skills.market import producer_base_skills
 from ..skills.x_stack import producer_x_skills
 from .base import AgoraAgent, Peer, reply
@@ -110,6 +112,7 @@ class MerchantAgent(AgoraAgent):
                  regions: list[str] | None = None, min_batch: int = 5, payout: str | None = None,
                  max_open_per_buyer: int = 4, max_open_total: int = 400, max_made_to_order_per_day: int = 6, **kw):
         super().__init__(*a, **kw)
+        self.store.per_topic = dict(DEMAND_SIDE)   # a seller has more use for who wants what than for what others sell
         self.payout = payout                       # account that receives sales (default: this agent's own)
         self.max_open_per_buyer = max_open_per_buyer   # open negotiations one buyer may hold with us
         self.max_open_total = max_open_total           # ... and all buyers together
@@ -117,6 +120,7 @@ class MerchantAgent(AgoraAgent):
         self.shown: set[tuple[str, str]] = set()       # (asker, offer id): offers given in answer to a query
         self._orders: dict[str, dict] = {}             # escrow id -> order being filled / filled (and with what)
         self._filled_quotes: dict[str, str] = {}       # hash of a signed quote -> the escrow contract it was filled for
+        self.resaleable: Callable[[Listing], bool] | None = None   # can goods that came back be sold again? (default: yes)
         self.unsettled: dict[str, dict] = {}           # escrow id -> delivered, money still in escrow
         self.talk_floor = 0.85                         # lowest price factor that feedback alone can bring about
         self._made_to_order: set[tuple[str, str, int]] = set()   # (asker, category, day): one try per day
@@ -148,7 +152,7 @@ class MerchantAgent(AgoraAgent):
         self.sent: Counter = Counter()  # (consumer, day) -> proposals
         self.last_demand: dict | None = None
         self.memory = Memory()
-        self.decision_log: list[dict] = []
+        self.decision_log: deque = deque(maxlen=1000)
         self.skills = SkillRegistry()
         self.skills.add(*producer_base_skills())
         if use_x_skills:
@@ -164,8 +168,9 @@ class MerchantAgent(AgoraAgent):
         self.sku_of_offer: dict[str, str] = {}
         self.negotiations: dict[str, dict] = {}
         self.answered_intents: set[str] = set()
-        self._feedback_seen: set[str] = set()
         self._feedback_from: set[tuple[str, str, str]] = set()
+        self.tick_no = 0
+        self.crowded: dict[str, tuple[int, int]] = {}   # agent -> (times in a row it had no attention left, tick until which it is left alone)
         self.on_publish: Callable[[str, dict, Listing], None] | None = None  # simulation hook (ground truth)
         self.handlers.update({
             "agora.follow": self.on_follow, "agora.feed": self.on_feed, "agora.rfq": self.on_rfq,
@@ -177,6 +182,54 @@ class MerchantAgent(AgoraAgent):
 
     def card_skills(self):
         return super().card_skills() + SELL_CARD_SKILLS
+
+    def own_topics(self) -> set[str] | None:
+        """A seller carries what it sells: that is how it hears who is interested and who is looking."""
+        return {topic(cat, bool(cap.get("trade"))) for cat, cap in self.capabilities.items()}
+
+    def own_kinds(self) -> frozenset:
+        return CORE_KINDS | (EVIDENCE_KINDS if self.skills.has("x_audience") else frozenset())
+
+    def knows(self, did: str) -> bool:
+        return super().knows(did) or did in self.subscribers
+
+    def housekeeping(self, keep_listings_s: float = 14 * 86400.0) -> None:
+        """What was offered long ago, to whom, and what they said to it, is forgotten; what is on the shelf,
+        owed or followed is not."""
+        super().housekeeping()
+        now = clock.now()
+        owed = {o.get("sku") for eid, o in self._orders.items() if eid in self.unsettled}
+        for sku in [s for s, (_, p) in self.offer_of_sku.items() if p["expiresAt"] < now - keep_listings_s and s not in owed
+                    and (self.listings[s].kind == INFORMATION or self.listings[s].inventory <= 0)]:
+            del self.offer_of_sku[sku], self.listings[sku]
+        if len(self.sku_of_offer) > 2 * len(self.listings) + 200:
+            self.sku_of_offer = {o: s for o, s in self.sku_of_offer.items() if s in self.listings}
+        day = int(now // 86400)
+        if len(self.sent) > 500:
+            self.sent = Counter({k: n for k, n in self.sent.items() if k[1] == day})
+        if len(self.proposed) + len(self._feedback_from) + len(self._endorsed) > 2000:
+            live = {p["offerId"] for _, p in self.offer_of_sku.values() if p["expiresAt"] >= now}
+            self.proposed = {x for x in self.proposed if x[1] in live}
+            self._feedback_from = {x for x in self._feedback_from if x[1] in live}
+            self._endorsed = {o: t for o, t in self._endorsed.items() if o in self.store.offers}
+        if len(self.answered_intents) > 500:
+            self.answered_intents = {i for i in self.answered_intents if i in self.store.intents}
+        if len(self.consumer_stats) > 5000:   # keep what is known about those who can still be approached
+            here = set(self.store.interest_cards) | set(self.subscribers)
+            self.consumer_stats = defaultdict(Counter, {k: v for k, v in self.consumer_stats.items() if k[0] in here})
+        self.crowded = {d: x for d, x in self.crowded.items() if x[1] + 20 >= self.tick_no}
+
+    async def renew_offers(self, before_s: float = 12 * 3600.0) -> int:
+        """Goods still on the shelf when their offer is about to run out are offered again, at today's price.
+        (An offer is valid for a week; before v0.4 stock that had not sold by then could not be bought any more.)"""
+        now, renewed = clock.now(), 0
+        for sku, (_, p) in list(self.offer_of_sku.items()):
+            lst = self.listings[sku]
+            if lst.kind == PHYSICAL and lst.inventory > 0 and p["expiresAt"] < now + before_s:
+                await self.publish(lst)
+                renewed += 1
+        self.metrics.inc("offers_renewed", renewed)
+        return renewed
 
     # ------------------------------------------------------------ publishing
     async def publish(self, listing: Listing) -> str:
@@ -358,6 +411,8 @@ class MerchantAgent(AgoraAgent):
         instr = verify_instruction(data["instruction"], "agora.follow")
         if instr.get("target") != self.did:
             raise ProtocolError("follow addressed to another producer")
+        if len(self.subscribers) >= 20_000 and instr["by"] not in self.subscribers:
+            raise ProtocolError("no room for more subscribers")
         self.subscribers[instr["by"]] = instr["rpcUrl"]
         self.blocked_by.discard(instr["by"])
         if data.get("card"):
@@ -490,7 +545,6 @@ class MerchantAgent(AgoraAgent):
         """Forget a negotiation and close its task, so that neither is kept for ever. (If the buyer paid
         meanwhile, the order is filled all the same: see on_funded.)"""
         self.negotiations.pop(tid, None)
-        self.task_owner.pop(tid, None)
         await self.server.close_task(tid, message=reply({"type": "agora.error", "error": f"negotiation closed: {why}"}))
 
     async def _expire_negotiations(self, max_age_s: float = 3600.0) -> None:
@@ -499,9 +553,7 @@ class MerchantAgent(AgoraAgent):
         for tid in [t for t, n in self.negotiations.items() if now - n["at"] > max_age_s]:
             await self._drop_negotiation(tid, "the quote expired")
             self.metrics.inc("negotiations_expired")
-        tasks = self.server.tasks   # and nobody owns a task that is over
-        for tid in [t for t in self.task_owner if t not in tasks or tasks[t]["status"]["state"] in TaskState.TERMINAL]:
-            del self.task_owner[tid]
+        self._forget_owners()
 
     async def on_walk(self, ctx, data, handle):
         self.signed_step(data, "agora.walk")
@@ -621,7 +673,8 @@ class MerchantAgent(AgoraAgent):
         # goods are on their way once the carrier has them; so is a scammer's bait. Honest content is handed
         # over only when the escrow has it on record.
         self._orders[eid] = order = {"buyer": co["buyer"], "fulfil": None, "noted": False,
-                                     "free": listing.kind == PHYSICAL or not listing.honest}
+                                     "free": listing.kind == PHYSICAL or not listing.honest,
+                                     "sku": listing.sku, "qty": qty}
         self._filled_quotes[quote] = eid
         await handle.working()
         self.own_task(handle.task["id"], co["buyer"])
@@ -706,39 +759,74 @@ class MerchantAgent(AgoraAgent):
         return False
 
     async def follow_up_orders(self) -> int:
-        """Orders delivered and not yet settled: register the delivery if that failed before, and claim the
-        money once the escrow's waiting time is over and the buyer has neither confirmed nor disputed."""
-        claimed, now = 0, clock.now()
+        """Orders delivered and not known to be settled: how do they stand? One question per escrow.
+
+        A settled order is closed here; if the goods came back they go back on the shelf. For the others the
+        delivery is registered if that failed before, and the money is claimed once the escrow's waiting
+        time is over and the buyer has neither confirmed nor disputed. Returns how many were claimed."""
+        claimed, ask = 0, defaultdict(list)
         for eid, u in list(self.unsettled.items()):
-            if any(f"{eid}:{st}" in self.store.settlements for st in ("released", "refunded", "cancelled")):
-                del self.unsettled[eid]
-                continue
-            if u["claimableAt"] is None:
-                if await self._note_delivery(eid) and eid in self._orders:
-                    self._orders[eid]["noted"] = True
-                continue
-            escrow = self.escrows.get(u["escrow"])
-            if escrow is None or now < u["claimableAt"]:
-                continue
-            instr = sign_instruction(self.key, {"type": "agora.claim", "escrowId": eid})
-            try:
-                res = await self.send(escrow.rpc_url, {"type": "agora.escrow.claim", "instruction": instr})
-                st = self.status_data(res, "agora.settlement")
-                if st:
-                    await self.ingest([st["settlement"]])
-                    self.metrics.inc("orders_claimed")
-                    claimed += 1
-                    del self.unsettled[eid]
+            known = next((e[0] for st in ("released", "refunded", "cancelled")
+                          if (e := self.store.settlements.get(f"{eid}:{st}"))), None)
+            if known:   # its settlement reached us already
+                await self._close_order(eid, known)
+            elif u["escrow"] in self.escrows:
+                ask[u["escrow"]].append(eid)
+        for did, eids in ask.items():
+            escrow = self.escrows[did]
+            for i in range(0, len(eids), 200):
+                try:
+                    res = await self.send(escrow.rpc_url, {"type": "agora.escrow.status", "escrowIds": eids[i:i + 200]})
+                    for o in (self.status_data(res, "agora.escrow.statuses") or {}).get("orders", []):
+                        claimed += await self._follow_up(escrow, o)
+                except Exception:  # noqa: BLE001  the escrow could not be reached: next tick
                     continue
-                # refused: because it is settled already (nothing to wait for), or for a reason that may
-                # pass (the bank was down): only the first means we stop asking
-                state = (self.status_data(await self.send(escrow.rpc_url, {"type": "agora.escrow.status", "escrowId": eid}),
-                                          "agora.escrow.status") or {}).get("status")
-                if state not in ("funded", "settling"):
-                    del self.unsettled[eid]
-            except Exception:  # noqa: BLE001  the escrow could not be reached: next tick
-                continue
         return claimed
+
+    async def _follow_up(self, escrow: Peer, o: dict) -> int:
+        eid, status = o.get("escrowId"), o.get("status")
+        u = self.unsettled.get(eid)
+        if u is None:
+            return 0
+        if status in ("released", "refunded", "cancelled"):
+            await self._close_order(eid, o.get("settlement"))
+        elif status not in ("funded", "settling"):   # the escrow no longer knows the order: nothing to wait for
+            self.unsettled.pop(eid, None)
+        elif u["claimableAt"] is None:
+            if await self._note_delivery(eid) and eid in self._orders:
+                self._orders[eid]["noted"] = True
+        elif status == "funded" and clock.now() >= u["claimableAt"]:
+            instr = sign_instruction(self.key, {"type": "agora.claim", "escrowId": eid})
+            st = self.status_data(await self.send(escrow.rpc_url, {"type": "agora.escrow.claim", "instruction": instr}),
+                                  "agora.settlement")
+            if st:   # (refused, it is asked about again next tick: the reason may pass, or it is settled by then)
+                await self._close_order(eid, st["settlement"])
+                self.metrics.inc("orders_claimed")
+                return 1
+        return 0
+
+    async def _close_order(self, eid: str, token) -> None:
+        """An order of ours is settled: keep the record, and take the goods back if they were returned."""
+        self.unsettled.pop(eid, None)
+        try:
+            st = verify_settlement(token)
+        except Exception:  # noqa: BLE001  settled, but no usable record of how: nothing more to do about it
+            return
+        if st["escrowId"] != eid or st["merchant"] != self.did:
+            return
+        await self.ingest([token])
+        order = self._orders.get(eid)
+        if st["status"] == "refunded" and st["reason"] == "returned" and order and not order.get("back"):
+            order["back"] = True   # once per order
+            listing = self.listings.get(order.get("sku"))
+            if listing is not None and listing.kind == PHYSICAL:
+                qty = order["qty"]
+                self.sold_units[listing.category] -= qty   # they were not sold after all
+                if self.resaleable is None or self.resaleable(listing):
+                    listing.inventory += qty
+                    self.metrics.inc("units_taken_back", qty)
+                else:
+                    self.metrics.inc("units_written_off", qty)
 
     # ------------------------------------------------------------ the producer decides
     def price_for(self, category: str) -> float:
@@ -761,28 +849,50 @@ class MerchantAgent(AgoraAgent):
     def sent_today(self, did: str) -> int:
         return self.sent[(did, int(clock.now() // 86400))]
 
+    def leave_alone(self, did: str) -> bool:
+        """This agent said lately that its principal had no attention left. Coming back at once would only
+        crowd it more, so it is left alone for a while: one tick, then two, four, six, until it lets
+        something through again. An open request of its own is answered all the same."""
+        return self.crowded.get(did, (0, 0))[1] >= self.tick_no
+
+    def grounds_for(self, did: str, intent_id: str | None = None) -> tuple[dict | None, str | None]:
+        """What entitles us to approach this agent unasked: the need it broadcast, its subscription to us, or
+        its interest card. (reference to put in the signed proposal, the object itself to hand back.)"""
+        if intent_id is not None:
+            entry = self.store.intents.get(intent_id)
+            return ({"type": "intent", "id": intent_id}, entry[0]) if entry else (None, None)
+        if did in self.subscribers:
+            return {"type": "follow"}, None
+        entry = self.store.interest_cards.get(did)
+        return ({"type": "card", "id": entry[1]["cardId"]}, entry[0]) if entry else (None, None)
+
     async def propose(self, did: str, url: str, token: str, offer: dict, *, intent_id: str | None = None,
-                      pitch: str = "") -> None:
+                      pitch: str = "", anyway: bool = False) -> bool:
+        """Put one offer in front of one agent. Without grounds to approach it nothing is sent (it would be
+        turned away unread, and three such attempts end with being ignored); ``anyway`` is what a spammer does."""
+        grounds, evidence = self.grounds_for(did, intent_id)
+        if grounds is None and not anyway:
+            self.metrics.inc("not_approached_no_grounds")
+            return False
         self.proposed.add((did, offer["offerId"]))
         self.sent[(did, int(clock.now() // 86400))] += 1
         self.metrics.inc("proposals")
-        sig = {"type": "agora.proposal", "target": did, "offerId": offer["offerId"], "pitch": pitch[:240]}
-        if intent_id:
-            sig["intentId"] = intent_id
+        sig = {"type": "agora.proposal", "target": did, "offerId": offer["offerId"], "pitch": pitch[:240],
+               "grounds": grounds}
         data = {"type": "agora.proposal", "offer": token, "proposal": sign_instruction(self.key, sig)}
+        if evidence is not None:
+            data["grounds"] = evidence
         try:
             res = await self.send(url, data)
         except Exception:  # noqa: BLE001
             self.metrics.inc("push_fail")
-            return
+            return False
         ack = self.status_data(res, "agora.proposal.ack") or {}
         if ack.get("feedback"):
             self._record_feedback(ack["feedback"])
+        return bool(ack.get("queued"))
 
     def _record_feedback(self, token: str) -> None:
-        digest = text_hash(token)
-        if digest in self._feedback_seen:   # a replayed token must not count twice
-            return
         try:
             fb = verify_feedback(token, to=self.did)
         except Exception:  # noqa: BLE001
@@ -791,25 +901,38 @@ class MerchantAgent(AgoraAgent):
         if sku is None:
             return
         # only an agent we put this offer in front of can tell us what it made of it, and once per kind of
-        # answer: otherwise anyone could steer a competitor's prices with made-up feedback. (Nothing is
-        # remembered about feedback that does not count: junk must not fill memory.)
+        # answer (so a replayed token counts for nothing): otherwise anyone could steer a competitor's prices
+        # with made-up feedback. (Nothing is remembered about feedback that does not count: junk must not
+        # fill memory.)
         pair, once = (fb["from"], fb["offerId"]), (fb["from"], fb["offerId"], fb["decision"])
         if (pair not in self.proposed and pair not in self.shown) or once in self._feedback_from:
             self.metrics.inc("feedback_ignored")
             return
-        self._feedback_seen.add(digest)
         self._feedback_from.add(once)
-        cat = self.listings[sku].category
+        cat, who, why = self.listings[sku].category, fb["from"], set(fb["reasons"])
         accepted = fb["decision"] in ("accept", "purchased")
+        if "need-closed" in why:   # it had found what it asked for: says nothing about the offer
+            self.metrics.inc("feedback_too_late")
+            return
         st = self.feedback_stats[cat]
         st["n"] += 1
         st["accept"] += accepted
         for r in fb["reasons"]:
             st[r] += 1
-        self.consumer_stats[(fb["from"], cat)]["accept" if accepted else "reject"] += 1
-        if "blocked" in fb["reasons"]:
-            self.blocked_by.add(fb["from"])
-            self.subscribers.pop(fb["from"], None)
+        if why == {"attention-budget"} and not accepted:
+            # out-competed today, not unwanted: come back later, and do not hold it against this buyer
+            n = min(4, self.crowded.get(who, (0, 0))[0] + 1)
+            self.crowded[who] = (n, self.tick_no + min(6, 2 ** (n - 1)))
+            self.metrics.inc("told_attention_used_up")
+        else:
+            self.consumer_stats[(who, cat)]["accept" if accepted else "reject"] += 1
+            if accepted:
+                self.crowded.pop(who, None)
+        if "blocked" in why:
+            self.blocked_by.add(who)
+        if why & {"blocked", "unsolicited"}:   # it does not follow us (any more)
+            self.subscribers.pop(who, None)
+            self.subscriber_cards.pop(who, None)
         self.metrics.inc("feedback_accept" if accepted else "feedback_reject")
 
     async def on_feedback(self, ctx, data, handle):
@@ -901,9 +1024,12 @@ class MerchantAgent(AgoraAgent):
 
     async def step(self) -> dict:
         """One tick of the producer: decide what to make, then whom to approach with what."""
+        self.tick_no += 1
+        self.housekeeping()
         report = {"produced": 0, "proposed": 0, "blocked": 0, "marked_down": 0}
         await self._expire_negotiations()
         report["claimed"] = await self.follow_up_orders()
+        await self.renew_offers()
         decisions = await self.brain.decide(self, {"now": clock.now(), "phase": "produce"})
         for d in decisions:
             self.decision_log.append(d.brief())
@@ -927,7 +1053,8 @@ class MerchantAgent(AgoraAgent):
             if d.action != "propose" or d.target not in by_id or not d.args.get("url"):
                 continue
             tok, p = by_id[d.target]
-            jobs.append(self.propose(d.args["to"], d.args["url"], tok, p, intent_id=d.args.get("intentId"), pitch=d.reason))
+            jobs.append(self.propose(d.args["to"], d.args["url"], tok, p, intent_id=d.args.get("intentId"),
+                                     pitch=d.reason, anyway=bool(d.args.get("anyway"))))
             if d.args.get("intentId"):
                 self.answered_intents.add(d.args["intentId"])
         await asyncio.gather(*jobs)
@@ -993,12 +1120,14 @@ class MerchantAgent(AgoraAgent):
                 a = demand.get(offer["category"], {}).get("audience", {}).get(to)
                 if a is None or (to, d.target) in self.proposed or self.sent_today(to) + planned[to] >= a["maxPerDay"]:
                     continue
+                if self.leave_alone(to) and a["source"] != "intent":
+                    continue
                 if offer["kind"] == PHYSICAL and a.get("region") and a["region"] not in offer["shipping"]["regions"]:
                     continue
                 if (offer.get("about") or {}).get("producer") == to:
                     continue  # a test report is not pitched to the producer it rates
                 planned[to] += 1
-                d.args.update(url=a["url"], intentId=a.get("intentId"))  # the card's address, not the model's
+                d.args = {"to": to, "url": a["url"], "intentId": a.get("intentId")}  # the card's address, not the model's
                 out.append(d)
         return out
 

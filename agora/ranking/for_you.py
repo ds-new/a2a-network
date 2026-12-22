@@ -24,7 +24,6 @@ from collections import defaultdict
 
 import numpy as np
 
-from ..crypto import jws_decode_unverified
 from . import visibility
 from .dpp import dpp_order
 from .pipeline import (
@@ -76,7 +75,7 @@ def reputation_scores(store, viewer: str, following: set[str]) -> dict[str, floa
     reward whoever sells the most, not whoever serves buyers best."""
     rating_of: dict[str, int] = {}
     for _, r in store.reviews.values():  # reviews were fully verified on intake
-        rating_of[jws_decode_unverified(r["settlement"])[1]["escrowId"]] = r["rating"]
+        rating_of[r["escrowId"]] = r["rating"]
     edges: list[tuple[str, str, float]] = []
     spend: dict[str, float] = defaultdict(float)
     for key, (_, s) in store.settlements.items():
@@ -86,9 +85,7 @@ def reputation_scores(store, viewer: str, following: set[str]) -> dict[str, floa
             edges.append((s["buyer"], s["merchant"], math.log1p(s["amount"]) * (0.1 + 0.9 * satisfaction)))
             spend[s["buyer"]] += s["amount"]
     for _, e in store.endorsements.values():
-        producer = store.offers.get(e["offerId"], (None, {}))[1].get("producer")
-        if producer:
-            edges.append((e["endorser"], producer, 0.3))
+        edges.append((e["endorser"], e["producer"], 0.3))
     edges += [(viewer, f, 0.2) for f in following]
     for did in store.offers_by_producer:
         edges.append((did, did, 0.0))  # make every known producer a node
@@ -105,9 +102,7 @@ def engagement_graph(store) -> dict[str, dict[str, float]]:
         if store._trusted(s) and s["status"] == "released":
             eng[s["buyer"]][s["merchant"]] += 2.0
     for _, e in store.endorsements.values():
-        producer = store.offers.get(e["offerId"], (None, {}))[1].get("producer")
-        if producer:
-            eng[e["endorser"]][producer] += 1.0
+        eng[e["endorser"]][e["producer"]] += 1.0
     return eng
 
 
@@ -172,7 +167,7 @@ class ThunderSource(Source):
 
     async def source(self, q):
         a, out = q["agent"], []
-        for item in reversed(a.inbox[-300:]):
+        for item in list(reversed(a.inbox))[:300]:
             if item.offer_id in q["seen"] or item.source == "intent":
                 continue
             followed_leaf = item.endorsers and item.endorsers[-1] in q["following"]
@@ -190,7 +185,7 @@ class IntentResponseSource(Source):
 
     async def source(self, q):
         a = q["agent"]
-        return [Candidate(i.offer_id, i.token, i.offer, "intent") for i in a.inbox[-100:]
+        return [Candidate(i.offer_id, i.token, i.offer, "intent") for i in list(a.inbox)[-100:]
                 if i.source == "intent" and i.offer_id not in q["seen"]]
 
 

@@ -59,13 +59,14 @@ def peer(a):
     return Peer(a.did, a.base_url, a.rpc_url, a.roles(), a.name)
 
 
-def goods(category, *, inventory=20, min_quantity=1, regions=("SG",)):
+def goods(category, *, inventory=20, min_quantity=1, regions=("SG",), cost=None):
     n = iter(range(10_000))
 
     def make(cat, paid, price):
         i = next(n)
         return Listing(sku=f"{cat}-{i}", kind=PHYSICAL, title=f"{cat} item {i}", description=f"good {cat}",
-                       category=cat, tags=[cat], list_price=price, cost=price * 0.5, inventory=inventory,
+                       category=cat, tags=[cat], list_price=price, cost=price * 0.5 if cost is None else cost,
+                       inventory=inventory,
                        ship_regions=list(regions), min_quantity=min_quantity)
     return make
 
@@ -200,6 +201,7 @@ def test_one_identity_sells_and_buys_and_never_deals_with_itself():
         deal = await alice.buy(Candidate(offer["offerId"], tok, offer, "search"), reservation=40)
         assert deal["status"] == "completed"
         lot = await farm.produce(RAW)
+        await farm.ingest([await roaster.buyer.share_card()])
         await farm.propose(roaster.did, roaster.rpc_url, lot, verify_offer(lot), pitch="beans")
         assert [c.offer["category"] for c in roaster.buyer.queue] == [RAW]
 
@@ -288,9 +290,8 @@ def test_wholesale_lots_are_neither_sold_nor_pitched_to_someone_who_buys_one():
         audience = (await farm.skills.call(farm, "demand_scan"))[RAW]["audience"]
         assert set(audience) == {roaster.did}
         # and if a lot is pushed at her anyway, her agent turns it down with a reason the seller can read
-        await farm.propose(alice.did, alice.rpc_url, lot, offer)
-        report = await alice.step()
-        assert report["reasons"]["min-quantity"] == 1 and farm.feedback_stats[RAW]["min-quantity"] == 1
+        assert not await farm.propose(alice.did, alice.rpc_url, lot, offer)
+        assert alice.queue == [] and farm.feedback_stats[RAW]["min-quantity"] == 1
     run(scenario)
 
 
@@ -311,8 +312,8 @@ def test_production_inputs_are_not_shown_to_someone_who_buys_for_their_own_use()
         alice.profile.likes["data:markets"] = 0.9   # even if she listed the category, her card says she is not in the trade
         await vendor.ingest([await alice.share_card()])
         assert (await vendor.skills.call(vendor, "demand_scan"))["data:markets"]["audience"] == {}
-        await vendor.propose(alice.did, alice.rpc_url, tok, verify_offer(tok))
-        assert (await alice.step())["reasons"]["off-topic"] == 1
+        assert not await vendor.propose(alice.did, alice.rpc_url, tok, verify_offer(tok))
+        assert vendor.feedback_stats["data:markets"]["unsolicited"] == 1 and (await alice.step())["received"] == 0
         # but if she asks for exactly that, she can have it
         alice.profile.add_need(text="markets tick data", kind=INFORMATION, category="data:markets", max_price=3.0)
         assert (await alice.step())["purchases"][0]["status"] == "completed"
@@ -446,8 +447,8 @@ def test_staged_self_written_and_unproven_reports_are_not_evidence():
 
 def test_the_buyer_asks_several_sellers_and_takes_the_better_deal():
     async def scenario(w):
-        dear = w.seller("dear", {"coffee": {"kind": PHYSICAL, "unit_cost": 26.0, "base_price": 36.0}}, goods("coffee"))
-        cheap = w.seller("cheap", {"coffee": {"kind": PHYSICAL, "unit_cost": 12.0, "base_price": 36.0}}, goods("coffee"))
+        dear = w.seller("dear", {"coffee": {"kind": PHYSICAL, "unit_cost": 26.0, "base_price": 36.0}}, goods("coffee", cost=26.0))
+        cheap = w.seller("cheap", {"coffee": {"kind": PHYSICAL, "unit_cost": 12.0, "base_price": 36.0}}, goods("coffee", cost=12.0))
         alice = w.person("alice", ["coffee"], use_evidence=False)
         await w.up()
         offers = {}

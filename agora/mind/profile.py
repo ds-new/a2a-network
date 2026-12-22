@@ -132,7 +132,8 @@ class UserProfile:
                                   avoid=sorted(self.dislikes),
                                   price_max={c: self.price_ceiling(PHYSICAL, c) for c in cats},
                                   max_per_day=self.max_per_producer_per_day, region=self.region,
-                                  disclosure=self.disclosure, max_quantity=self.max_quantity, trade=self.trade)
+                                  disclosure=self.disclosure, max_quantity=self.max_quantity, trade=self.trade,
+                                  info_price_max=self.info_price_max)
 
     # ------------------------------------------------------------ from words
     @classmethod

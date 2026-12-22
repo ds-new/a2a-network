@@ -15,7 +15,7 @@ from agora.mind.producer_brain import ProducerRuleBrain, SpamBrain
 from agora.mind.profile import UserProfile
 from agora.net import MemoryNetwork
 from agora.protocol.records import sign_instruction
-from agora.protocol.schema import INFORMATION, PHYSICAL, verify_offer
+from agora.protocol.schema import INFORMATION, PHYSICAL, verify_interest_card, verify_offer
 from agora.ranking.pipeline import Candidate
 from agora.skills.market import signed_query
 
@@ -121,20 +121,18 @@ def test_producer_targets_by_interest_card_and_learns_from_feedback():
         await shop.step()                                # decide what to make, then whom to approach
         assert [c.offer["category"] for c in alice.queue] == ["coffee"] and bob.queue == []
         await spam.step()                                # the spammer blasts everyone it can reach
-        assert bob.queue == [] and bob.metrics.counters["rejected_on_arrival_unsolicited"] >= 1
+        for c in (alice, bob):                           # nobody asked it for anything: it gets no further than the door
+            assert c.metrics.counters["rejected_on_arrival_unsolicited"] == 1
+            assert c.memory.producers[spam.did]["proposed"] == 0
+        assert [c.offer["category"] for c in alice.queue] == ["coffee"] and bob.queue == []
         report = await alice.step()
-        assert report["decisions"]["accept"] == 1 and report["reasons"]["off-topic"] == 1
+        assert report["decisions"] == {"accept": 1} and spam.feedback_stats["electronics"]["unsolicited"] >= 2
         assert shop.feedback_stats["coffee"]["accept"] == 1               # signed feedback reached the producer
-        assert spam.feedback_stats["electronics"]["off-topic"] == 1
         assert alice.profile.evidence["coffee"][1] == 1                   # and alice learned from the reaction
-        for _ in range(3):  # precision = (1 + accepted) / (2 + proposed) must drop below 0.2: 4 misses
-            clock.get_clock().advance(86400)
+        for _ in range(4):                               # after three attempts its messages are not even read
             await spam.step()
-            await alice.step()
-        assert spam.did in alice.blocked                                  # ... and gets blocked by alice's agent
-        clock.get_clock().advance(86400)
-        await spam.step()
-        assert alice.did in spam.blocked_by                               # it is told so, with a signed reason
+        assert alice.metrics.counters["rejected_on_arrival_unsolicited"] == 3
+        assert alice.metrics.counters["proposals_unread"] == 2
     run(scenario)
 
 
@@ -168,7 +166,7 @@ def test_need_driven_purchase_and_bait_and_switch_refund():
 def test_friend_forwarding_carries_referral_to_the_friend():
     async def scenario(w):
         bank, shop, alice, carol = w["bank"], w["shop"], w["alice"], w["carol"]
-        assert await alice.befriend(carol.did, carol.rpc_url) and await carol.befriend(alice.did, alice.rpc_url)
+        assert await carol.accept_invite(alice.invite()) and carol.did in alice.friends and alice.did in carol.friends
         await carol.share_card()                     # carol's card goes to her friends, alice included
         await shop.ingest([await alice.share_card()])
         await shop.step()
@@ -207,9 +205,13 @@ def test_pushes_must_be_signed_by_the_sender_and_addressed_to_the_receiver():
         tok = await shop.publish(shop.make_listing("coffee", False, 30.0))
         oid = verify_offer(tok)["offerId"]
 
+        cards = {c.did: await c.share_card() for c in (alice, carol)}
+
         def proposal(signer, target):
-            return {"type": "agora.proposal", "offer": tok, "proposal": sign_instruction(
-                signer.key, {"type": "agora.proposal", "target": target.did, "offerId": oid})}
+            card = cards[target.did]
+            return {"type": "agora.proposal", "offer": tok, "grounds": card, "proposal": sign_instruction(
+                signer.key, {"type": "agora.proposal", "target": target.did, "offerId": oid,
+                             "grounds": {"type": "card", "id": verify_interest_card(card)["cardId"]}})}
 
         async def push(sender, to, data):
             return sender.status_data(await sender.send(to.rpc_url, data))
@@ -225,7 +227,7 @@ def test_pushes_must_be_signed_by_the_sender_and_addressed_to_the_receiver():
         await alice.step()                                                       # alice's principal likes it
 
         # what alice liked is told only to agents that prove (by signature) they are her friends
-        assert await alice.befriend(carol.did, carol.rpc_url) and await carol.befriend(alice.did, alice.rpc_url)
+        assert await carol.accept_invite(alice.invite()) and carol.did in alice.friends and alice.did in carol.friends
         need = carol.profile.add_need(text="need coffee", kind=PHYSICAL, category="coffee", max_price=40.0)
         asked = signed_query(carol, alice.did, need)
         assert len((await push(carol, alice, asked))["items"]) == 1

@@ -125,15 +125,16 @@ def load_or_create_token(state_dir: Path) -> str:
 
 
 class ObjectJournal:
-    """Append-only log of accepted signed objects.
+    """Append-only log of accepted signed objects: the kernel calls ``on_stored`` for each one (see
+    ``AgoraAgent.on_stored``), and the token is appended.
 
-    Installed by wrapping the agent's ``ingest`` (and, for a ProsumerAgent, both drives' ``ingest``,
-    which the kernel points at the node's): every token the store accepted is appended. Nothing in the
-    kernel changes; see docs/NODE.md for the hook the kernel could offer instead."""
+    What expires leaves the store and stays in the file, so the file is rewritten from the store when it has
+    grown to several times what is still held (``compact_if_large``), and at every start."""
 
     def __init__(self, state_dir: Path):
         self.path = ensure_dir(state_dir) / OBJECTS
         self._f = None
+        self.lines = 0
 
     def replay(self, store) -> tuple[int, int]:
         """Re-add every saved token through ``store.add`` (signatures are verified again).
@@ -163,7 +164,18 @@ class ObjectJournal:
                 else:
                     dropped += 1
         atomic_write(self.path, "".join(json.dumps(t) + "\n" for t in kept))
+        self.lines = len(kept)
         return len(kept), dropped
+
+    def compact_if_large(self, store, slack: int = 5_000) -> bool:
+        """Rewrite the file with what the store still holds, once most of it is about things that are gone."""
+        live = store.tokens()
+        if self.lines <= 3 * len(live) + slack:
+            return False
+        self.close()
+        atomic_write(self.path, "".join(json.dumps(t) + "\n" for t in live))
+        self.lines = len(live)
+        return True
 
     def append(self, token: str) -> None:
         if self._f is None:
@@ -171,29 +183,12 @@ class ObjectJournal:
             self._f = os.fdopen(fd, "a", encoding="utf-8")
         self._f.write(json.dumps(token) + "\n")
         self._f.flush()
+        self.lines += 1
 
     def close(self) -> None:
         if self._f is not None:
             self._f.close()
             self._f = None
-
-
-def journal_ingest(agent, journal: ObjectJournal) -> None:
-    """Route every intake of ``agent`` (and of its drives) through the journal."""
-    original = agent.ingest
-
-    async def ingest(tokens: list[str]) -> int:
-        new = 0
-        for t in tokens:
-            n = await original([t])
-            if n:
-                journal.append(t)
-                new += n
-        return new
-
-    agent.ingest = ingest
-    for face in getattr(agent, "faces", lambda: [])():
-        face.ingest = ingest
 
 
 # --------------------------------------------------------------------------- runtime snapshot
@@ -211,7 +206,7 @@ def snapshot_buyer(b) -> dict:
         "evidence": {k: list(v) for k, v in prof.evidence.items()},
         "decided": sorted(b.memory.decided), "bought": sorted(b.memory.bought), "unsafe": sorted(b.memory.unsafe),
         "blocked": sorted(b.blocked), "subscriptions": dict(b.subscriptions), "producer_urls": dict(b.producer_urls),
-        "friends": dict(b.friends), "my_intents": sorted(b.my_intents),
+        "friends": dict(b.friends),
         "producers": {k: dict(v) for k, v in b.memory.producers.items()},
         "mandates": {"checkout": b.open_checkout, "payment": b.open_payment},
         # orders paid into escrow and not settled yet: without these a restart would forget money that is owed back
@@ -243,7 +238,6 @@ def restore_buyer(b, s: dict) -> None:
     b.subscriptions.update(s.get("subscriptions", {}))
     b.producer_urls.update(s.get("producer_urls", {}))
     b.friends.update(s.get("friends", {}))
-    b.my_intents |= set(s.get("my_intents", []))
     for did, c in s.get("producers", {}).items():
         b.memory.producers[did].update(c)
     b.open_orders.update(s.get("open_orders", {}))
@@ -359,6 +353,6 @@ def restore_ledgers(agent, saved: list[dict]) -> None:
 
 
 __all__ = ["atomic_write", "write_json", "read_json", "ensure_dir", "load_or_create_identity", "load_or_create_token",
-           "ObjectJournal", "journal_ingest", "snapshot_buyer", "restore_buyer", "snapshot_seller", "restore_seller",
+           "ObjectJournal", "snapshot_buyer", "restore_buyer", "snapshot_seller", "restore_seller",
            "snapshot_bank", "restore_bank", "snapshot_escrow", "restore_escrow", "IDENTITY", "TOKEN", "OBJECTS",
            "STATE", "LOCAL"]

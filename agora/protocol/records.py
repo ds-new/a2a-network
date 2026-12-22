@@ -6,7 +6,8 @@ from __future__ import annotations
 
 from .. import clock, ids
 from ..crypto import KeyPair, text_hash
-from .schema import ProtocolError, check_checkout, make_signed, verify_checkout, verify_signed
+from .schema import (ProtocolError, _refuse_unless, _validity_ok, check_checkout, is_amount, is_count, is_text,
+                     make_signed, verify_checkout, verify_signed)
 
 # -------------------------------------------------------------- instructions
 
@@ -108,6 +109,15 @@ def verify_settlement(token: str) -> dict:
     if p["escrow"] != co["escrow"]:
         # the seller's checkout names the escrow that holds the money; nobody else can settle that order
         raise ProtocolError("settlement is not signed by the escrow the checkout names")
+    items = co["lineItems"]
+    _refuse_unless("settlement", lambda: (
+        is_text(p["escrowId"], 100) and p["status"] in ("released", "refunded", "cancelled") and is_text(p["reason"], 200)
+        and is_amount(p["at"]) and p["at"] <= clock.now() + 300 and is_amount(p["escrowFee"])
+        and p["amount"] == co["total"]["amount"] and p["currency"] == co["total"]["currency"]
+        and p["offerIds"] == [i["offerId"] for i in items] and (p["kind"], p["category"]) == (items[0]["kind"], items[0]["category"])
+        and isinstance(p["splits"], list) and all(is_text(s["to"]) and is_amount(s["amount"]) and is_text(s["role"], 40)
+                                                  for s in p["splits"])
+        and sum(s["amount"] for s in p["splits"]) + p["escrowFee"] <= p["amount"] + 0.02))   # it cannot pay out more than came in
     return p
 
 
@@ -126,6 +136,8 @@ def make_review(buyer: KeyPair, *, settlement_token: str, rating: int, text: str
 
 def verify_review(token: str) -> dict:
     p = verify_signed("review", token, "reviewer", "reviewId")
+    _refuse_unless("review", lambda: (is_count(p["rating"]) and p["rating"] <= 5 and is_amount(p["at"])
+                                      and is_text(p.get("text", ""), 5000, empty=True)))
     s = verify_settlement(p["settlement"])
     if s["buyer"] != p["reviewer"] or s["merchant"] != p["subject"]:
         raise ProtocolError("review is not backed by the reviewer's own settlement")
@@ -145,4 +157,29 @@ def make_label(labeler: KeyPair, *, subject: str, subject_type: str, label: str,
 
 
 def verify_label(token: str) -> dict:
-    return verify_signed("label", token, "labeler", "labelId")
+    p = verify_signed("label", token, "labeler", "labelId")
+    _refuse_unless("label", lambda: (is_text(p["subject"]) and is_text(p["label"], 80) and is_amount(p["severity"])
+                                     and p["severity"] <= 1 and _validity_ok(p, "at", "exp", "label")))
+    return p
+
+
+# ------------------------------------------------------------------- records
+
+
+def make_record(escrow: KeyPair, sellers: dict[str, dict]) -> str:
+    """What this escrow has settled for each of these sellers, in numbers.
+
+    A buyer asks for it before it deals with a seller. The seller cannot leave out its refunds, and the
+    buyer does not have to store everybody's purchases to notice them. Only as good as the escrow that
+    signs it, which is an escrow the buyer already trusts with its money."""
+    return make_signed("record", {"type": "agora.record", "escrow": escrow.did, "sellers": sellers, "at": clock.now()},
+                       escrow)
+
+
+def verify_record(token: str) -> dict:
+    p = verify_signed("record", token, "escrow")
+    _refuse_unless("record", lambda: (
+        is_amount(p["at"]) and p["at"] <= clock.now() + 300 and isinstance(p["sellers"], dict) and len(p["sellers"]) <= 200
+        and all(is_text(d) and is_count(r["sales"], 0) and is_count(r["buyers"], 0) and is_count(r["refunds"], 0)
+                and r["buyers"] <= r["sales"] and is_amount(r["gmv"]) for d, r in p["sellers"].items())))
+    return p

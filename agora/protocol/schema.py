@@ -22,7 +22,7 @@ __all__ = [
     "ProtocolError", "make_offer", "verify_offer", "make_endorsement", "verify_endorsement",
     "endorsement_chain", "make_intent", "verify_intent", "make_checkout", "verify_checkout",
     "checkout_hash", "make_signed", "verify_signed", "referral_splits", "EXT_AGENTNET", "REASONS", "DISCLOSURE",
-    "make_interest_card", "verify_interest_card", "make_feedback", "verify_feedback",
+    "make_interest_card", "verify_interest_card", "card_price_cap", "GROUNDS", "make_feedback", "verify_feedback",
     "make_capability_card", "verify_capability_card", "ABOUT_FIELDS",
 ]
 
@@ -35,7 +35,13 @@ AGORA_EXTENSIONS = [EXT_MARKET, EXT_MANDATES, EXT_GOSSIP, EXT_AGENTNET]
 
 # Why an agent turned something down (sent back to the producer so it can target better)
 REASONS = ("need-match", "relevant", "off-topic", "disliked-category", "too-expensive", "low-trust", "unsafe",
-           "attention-budget", "duplicate", "rate-limit", "blocked", "not-shippable", "unsolicited", "min-quantity")
+           "attention-budget", "duplicate", "rate-limit", "blocked", "not-shippable", "unsolicited", "min-quantity",
+           "need-closed")
+# On what grounds a producer may approach an agent that did not ask it anything: something that agent signed
+# itself. "card": its interest card lists the category; "intent": it broadcast this need; "follow": it
+# subscribed to this producer. The producer hands the card or the intent back with the proposal, so the
+# receiver checks its own signature and needs to remember nothing.
+GROUNDS = ("card", "intent", "follow")
 DISCLOSURE = ("public", "subscribers", "private")
 
 PHYSICAL = "physical"
@@ -57,6 +63,9 @@ TYP = {
     "interest": "agora.interest+jws",        # what an agent is willing to receive, at a disclosure level it picks
     "feedback": "agora.feedback+jws",        # accept/reject decision on a proposal, with reasons
     "capability": "agora.capability+jws",    # what an agent can supply (standing supply; the mirror of an interest card)
+    "record": "agora.record+jws",            # an escrow's summary of what it settled for some sellers
+    "social": "agora.social+jws",            # what someone says about themselves to people they do not know (protocol/social.py)
+    "invite": "agora.invite+jws",            # a friendship offered to whoever presents this
 }
 
 MAX_ENDORSEMENT_DEPTH = 6
@@ -69,6 +78,9 @@ MAX_REFERRAL_BPS = 5000        # a seller can promise at most half the price to 
 MAX_CHECKOUT_TTL_S = 2 * 3600  # a quote is good for an hour; one that claims to be good for days is refused
 MAX_CLOCK_SKEW_S = 300
 MAX_QUANTITY = 1_000_000       # units in one order line; beyond this the arithmetic of a total stops being exact
+MAX_TTL_S = {"offer": 90 * 86400, "intent": 7 * 86400, "interest": 7 * 86400, "capability": 7 * 86400,
+             "label": 366 * 86400}   # nothing announced to the network stays valid for ever
+MAX_CARD_CATEGORIES = 24
 
 
 class ProtocolError(ValueError):
@@ -88,6 +100,32 @@ def is_count(x: Any, least: int = 1) -> bool:
     return isinstance(x, int) and not isinstance(x, bool) and x >= least
 
 
+def is_text(x: Any, most: int = 200, *, empty: bool = False) -> bool:
+    return isinstance(x, str) and len(x) <= most and (empty or bool(x))
+
+
+def is_texts(x: Any, most: int = 50, each: int = 200) -> bool:
+    return isinstance(x, list) and len(x) <= most and all(is_text(t, each) for t in x)
+
+
+def _validity_ok(p: dict, issued: str, expires: str, kind: str) -> bool:
+    """Dates are numbers, in order, not ahead of the clock and not further apart than this kind may live."""
+    a, b = p.get(issued), p.get(expires)
+    return (is_amount(a) and is_amount(b) and a <= b <= a + MAX_TTL_S[kind] + 1 and a <= clock.now() + MAX_CLOCK_SKEW_S)
+
+
+def _refuse_unless(kind: str, ok) -> None:
+    """Everything an agent reads was written by another one. A signature says who wrote it, not that it makes
+    sense, and one field of the wrong type used in a comparison would end the reader's whole tick, every
+    tick, for as long as the object lives. So every kind has its fields checked where it is verified."""
+    try:
+        good = bool(ok())
+    except (ArithmeticError, TypeError, KeyError, AttributeError, ValueError):
+        good = False
+    if not good:
+        raise ProtocolError(f"{kind}: a field is missing, of the wrong type or out of range")
+
+
 def _referral_ok(ref: Any, with_depth: bool) -> bool:
     return (isinstance(ref, dict) and is_count(ref.get("bps"), 0) and ref["bps"] <= MAX_REFERRAL_BPS
             and (not with_depth or (is_count(ref.get("maxDepth"), 0) and ref["maxDepth"] <= MAX_ENDORSEMENT_DEPTH)))
@@ -102,7 +140,14 @@ def check_offer(p: dict) -> dict:
                or p.get("kind") not in (PHYSICAL, INFORMATION)
                or (p["kind"] == PHYSICAL and not is_count(p.get("inventory"), 0))
                or ("minQuantity" in p and (not is_count(p["minQuantity"]) or p["minQuantity"] > MAX_QUANTITY))
-               or not is_amount(p.get("createdAt")) or not is_amount(p.get("expiresAt")) or p["expiresAt"] < p["createdAt"])
+               or not _validity_ok(p, "createdAt", "expiresAt", "offer")
+               or not is_text(p.get("producerUrl"), 500) or not is_text(p.get("category"), 80)
+               or not is_text(p.get("title"), 300) or not is_text(p.get("description"), 20_000, empty=True)
+               or not is_texts(p.get("tags"), 30, 80)
+               or (p["kind"] == PHYSICAL and not is_texts(p["shipping"]["regions"], 300, 80))
+               or (p["kind"] == INFORMATION and price["amount"] > 0 and not is_text(p.get("contentHash"), 100))
+               or ("about" in p and not (is_text(p["about"].get("producer")) and is_text(p["about"].get("category"), 80)
+                                         and is_amount(p["about"].get("score")) and p["about"]["score"] <= 1)))
     except (ArithmeticError, TypeError, KeyError, AttributeError):
         bad = True
     if bad:
@@ -321,16 +366,25 @@ def referral_splits(amount: float, offer: dict, chain: list[str], buyer: str) ->
 
 
 def make_intent(key: KeyPair, *, consumer_url: str, text: str, kind: str, category: str, max_price: float,
-                quantity: int = 1, region: str | None = None, ttl_hours: float = 24.0) -> str:
+                quantity: int = 1, region: str | None = None, ttl_hours: float = 24.0, trade: bool = False) -> str:
+    """``trade``: the buyer needs it for its own production; it travels among those who supply that trade."""
     t = clock.now()
     payload = {"type": "agora.intent", "consumer": key.did, "consumerUrl": consumer_url, "text": text,
                "kind": kind, "category": category, "maxPrice": round(float(max_price), 2), "quantity": quantity,
                "region": region, "createdAt": t, "expiresAt": t + ttl_hours * 3600}
+    if trade:
+        payload["trade"] = True
     return make_signed("intent", payload, key, "intentId")
 
 
 def verify_intent(token: str) -> dict:
-    return verify_signed("intent", token, "consumer", "intentId")
+    p = verify_signed("intent", token, "consumer", "intentId")
+    _refuse_unless("intent", lambda: (
+        is_text(p["consumerUrl"], 500) and is_text(p["text"], 2000) and p["kind"] in (PHYSICAL, INFORMATION)
+        and is_text(p["category"], 80) and is_amount(p["maxPrice"]) and is_count(p["quantity"])
+        and p["quantity"] <= MAX_QUANTITY and (p.get("region") is None or is_text(p["region"], 80))
+        and _validity_ok(p, "createdAt", "expiresAt", "intent")))
+    return p
 
 
 # --------------------------------------------------------------------------- #
@@ -386,7 +440,7 @@ def checkout_hash(token: str) -> str:
 def make_interest_card(key: KeyPair, *, agent_url: str, kinds: list[str], categories: dict[str, float],
                        avoid: list[str], price_max: dict[str, float], max_per_day: int, region: str | None,
                        disclosure: str = "public", ttl_hours: float = 72.0, max_quantity: int = 2,
-                       trade: bool = False) -> str:
+                       trade: bool = False, info_price_max: float | None = None) -> str:
     if disclosure not in DISCLOSURE:
         raise ProtocolError(f"unknown disclosure {disclosure!r}")
     t = clock.now()
@@ -397,11 +451,29 @@ def make_interest_card(key: KeyPair, *, agent_url: str, kinds: list[str], catego
                "maxQuantity": max(1, int(max_quantity)),  # units bought at once: tells wholesalers who is a business
                "trade": bool(trade),                      # buys inputs for its own production
                "issuedAt": t, "expiresAt": t + ttl_hours * 3600}
+    if info_price_max is not None:   # priceMax is about goods; this is the most a piece of information may cost
+        payload["infoPriceMax"] = round(float(info_price_max), 2)
     return make_signed("interest", payload, key, "cardId")
 
 
+def card_price_cap(card: dict, kind: str, category: str) -> float | None:
+    """The price ceiling an interest card states for this kind of thing in this category, if it states one."""
+    return card.get("infoPriceMax") if kind == INFORMATION else (card.get("priceMax") or {}).get(category)
+
+
 def verify_interest_card(token: str) -> dict:
-    return verify_signed("interest", token, "agent", "cardId")
+    p = verify_signed("interest", token, "agent", "cardId")
+    _refuse_unless("interest card", lambda: (
+        is_text(p["agentUrl"], 500) and isinstance(p["kinds"], list) and set(p["kinds"]) <= {PHYSICAL, INFORMATION}
+        and isinstance(p["categories"], dict) and len(p["categories"]) <= MAX_CARD_CATEGORIES
+        and all(is_text(c, 80) and is_amount(w) and w <= 1 for c, w in p["categories"].items())
+        and is_texts(p["avoid"], 100, 80) and isinstance(p["priceMax"], dict)
+        and all(is_text(c, 80) and is_amount(x) for c, x in p["priceMax"].items())
+        and is_count(p["maxPerDay"], 0) and p["disclosure"] in DISCLOSURE and is_count(p.get("maxQuantity", 1))
+        and (p.get("region") is None or is_text(p["region"], 80))
+        and (p.get("infoPriceMax") is None or is_amount(p["infoPriceMax"]))
+        and _validity_ok(p, "issuedAt", "expiresAt", "interest")))
+    return p
 
 
 # --------------------------------------------------------------------------- #
@@ -444,6 +516,11 @@ def verify_capability_card(token: str) -> dict:
     """A card claiming everything, or valid for ever, is refused: it would crowd out real producers
     in every buyer's search at no cost to its author."""
     p = verify_signed("capability", token, "agent", "capId")
+    _refuse_unless("capability card", lambda: (
+        is_text(p["agentUrl"], 500) and isinstance(p["categories"], dict) and is_texts(p["regions"], 300, 80)
+        and is_amount(p["issuedAt"]) and is_amount(p["expiresAt"]) and p["issuedAt"] <= p["expiresAt"]
+        and all(is_text(c, 80) and v["kind"] in (PHYSICAL, INFORMATION) and is_amount(v["priceFrom"])
+                and is_count(v["minQuantity"]) for c, v in p["categories"].items())))
     if len(p["categories"]) > MAX_CAPABILITY_CATEGORIES:
         raise ProtocolError("capability card lists too many categories")
     if p["expiresAt"] - p["issuedAt"] > MAX_CAPABILITY_TTL_S + 1:
@@ -474,4 +551,6 @@ def verify_feedback(token: str, to: str | None = None) -> dict:
     p = verify_signed("feedback", token, "from")
     if to is not None and p["to"] != to:
         raise ProtocolError("feedback addressed to someone else")
+    _refuse_unless("feedback", lambda: (is_text(p["offerId"], 100) and p["decision"] in ("accept", "reject", "purchased")
+                                        and is_texts(p["reasons"], 5, 40) and set(p["reasons"]) <= set(REASONS)))
     return p

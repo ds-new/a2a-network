@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from functools import lru_cache
 
 import numpy as np
 
@@ -30,7 +31,15 @@ def _bucket(word: str) -> int:
     return b
 
 
+@lru_cache(maxsize=20_000)
 def text_vector(text: str) -> np.ndarray:
+    """Read-only: the result is shared by everyone who asks for the same text."""
+    v = _text_vector(text)
+    v.setflags(write=False)
+    return v
+
+
+def _text_vector(text: str) -> np.ndarray:
     v = np.zeros(TEXT_DIM)
     words = _WORD.findall(text.lower())
     for w in words:

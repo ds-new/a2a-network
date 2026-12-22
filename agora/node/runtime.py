@@ -9,8 +9,8 @@ prosumer, so both drives share one identity); ``Node`` gives it a life outside t
     tick:   sell step -> gossip -> buy step            (labeler: analyze; bank/escrow/logistics: gossip)
     stop:   after --ticks N, or on SIGINT/SIGTERM; state is written on every tick and at exit.
 
-Nothing here changes the kernel. Persistence hooks into the agent by wrapping ``ingest`` (see
-store.journal_ingest) and by reading/writing public attributes of the drives.
+Nothing here changes the kernel. Persistence hooks into the agent through ``on_stored`` (every object that
+enters the store is appended to a journal) and by reading/writing public attributes of the drives.
 """
 
 from __future__ import annotations
@@ -310,6 +310,7 @@ class Node:
         self.principal_key = KeyPair.from_seed(identity["principal_seed"]) if identity.get("principal_seed") else None
         del identity
         for p in self.services.all():
+            p.pinned = True
             agent.peers.setdefault(p.did, p)
         kept, dropped = self.journal.replay(agent.store)
         state_path = self.state_dir / st.STATE
@@ -319,7 +320,7 @@ class Node:
         else:
             self._restore(st.read_json(state_path))
         self._apply_genesis()
-        st.journal_ingest(agent, self.journal)
+        agent.on_stored = self.journal.append   # every object that enters the store is written to disk
         server, task, _ = await serve_app(agent.app, cfg.host, cfg.port)
         self._servers.append((server, task))
         lserver, ltask, lport = await serve_app(self.local_app(), "127.0.0.1", cfg.local_port)
@@ -332,7 +333,7 @@ class Node:
         log.info("%s (%s) %s serving A2A at %s, local API at %s; %d objects reloaded (%d dropped), %s start",
                  cfg.name, cfg.role, agent.did, agent.base_url, self.local_url, kept, dropped,
                  "first" if fresh else "re")
-        await agent.bootstrap(cfg.bootstrap)
+        await agent.bootstrap(cfg.bootstrap, pinned=True)
         await self.announce(opening=True)
         self.snapshot()
 
@@ -419,7 +420,9 @@ class Node:
             report["sell"] = await a.sell_step()
         elif isinstance(a, MerchantAgent):
             report["sell"] = await a.step()
-        await a.learn_peers(cfg.bootstrap, limit=len(cfg.bootstrap))   # bootstrap peers that were down at start
+        missing = [u for u in cfg.bootstrap if u != a.base_url and all(p.base_url != u for p in a.peers.values())]
+        if missing:
+            await a.bootstrap(missing, pinned=True)   # bootstrap peers that were down at start
         await a.gossip_round(fanout=cfg.gossip_fanout)
         bought = None
         if isinstance(a, ProsumerAgent):
@@ -573,7 +576,7 @@ class Node:
             "name": self.cfg.name, "role": self.cfg.role, "did": a.did, "principalDid": key.did if key else None,
             "a2a": a.base_url, "roles": a.roles(), "ticks": self.ticks, "ticksDone": self.ticks_done,
             "tickErrors": self.tick_errors, "uptime": round(time.time() - self.started_at, 1),
-            "peers": len(a.peers), "objects": {k: len(a.store._table(k)) for k in GOSSIP_KINDS},
+            "peers": len(a.peers), "objects": {k: a.store.count(k) for k in GOSSIP_KINDS},
             "balance": await self.balance(),
             "counters": {name: {k: round(v, 2) for k, v in m.counters.items()}
                          for name, m in zip(self._ledger_names(), a.ledgers())},

@@ -1,21 +1,165 @@
 """Each agent's local, verified view of the network's signed objects.
 
-There is no shared database: agents learn objects from direct exchanges and
-gossip, verify every signature on intake, and derive their own statistics
-(popularity, sales, refund rates) from what they can verify.
+There is no shared database: agents learn objects from direct exchanges and gossip, verify every
+signature on intake, and derive their own statistics (popularity, sales, refund rates) from what they
+can verify.
+
+v0.4: a node keeps what is of use to it, and only as long as it is.
+
+* Every object belongs to one or more *topics*: the category it is about, ``trade/<category>`` for inputs
+  of someone's production, ``labels:<labeler>`` for moderation labels. Agents exchange objects topic by
+  topic (see agents/base.py), so what a node stores and verifies grows with what it is interested in, not
+  with the size of the network.
+* Objects go when they expire, when their author replaces them (cards), or when a limit is reached: per
+  author, per topic, and per kind. Nothing here grows for ever. A full topic keeps its newest objects, so
+  agents that carry the same topic end up holding much the same ones, and tell each other from which date on
+  they still take more (``floors``).
+* What an escrow says about a seller (``add_record``) can stand in for the settlements themselves: a buyer
+  asks for it when it is about to deal with that seller, instead of storing everyone's purchases.
 """
 
 from __future__ import annotations
 
+import hashlib
+import heapq
+import math
 from collections import defaultdict
+from dataclasses import dataclass
+from typing import Callable, Iterable
 
-from ..crypto import SignatureError, jws_decode_unverified, text_hash
-from .records import verify_label, verify_review, verify_settlement
+from .. import clock
+from ..crypto import SeenGood, SignatureError, jws_decode_unverified
+from .records import verify_label, verify_record, verify_review, verify_settlement
 from .schema import (TYP, ProtocolError, endorsement_chain, verify_capability_card, verify_intent,
                      verify_interest_card, verify_offer)
 
 _KIND_BY_TYP = {v: k for k, v in TYP.items()}
 GOSSIP_KINDS = ("offer", "endorsement", "settlement", "review", "label", "intent", "interest", "capability")
+CORE_KINDS = frozenset({"offer", "label", "intent", "interest", "capability"})   # what every node carries for its topics
+EVIDENCE_KINDS = frozenset({"endorsement", "settlement", "review"})              # ... and what graph-based reputation needs on top
+MAX_TOKEN = 256 * 1024                      # characters in one object
+KEEP_EVIDENCE_S = 90 * 86400.0              # settlements and reviews older than this no longer count
+# How many live objects of a kind one author can have in a store, and how many of a kind there can be.
+# An author over its limit loses its oldest one. A full table loses what comes from authors nobody here knows.
+PER_AUTHOR = {"offer": 16, "endorsement": 40, "settlement": 100_000, "review": 100, "label": 5_000, "intent": 12,
+              "interest": 1, "capability": 1}
+PER_KIND = {"offer": 12_000, "endorsement": 6_000, "settlement": 30_000, "review": 30_000, "label": 5_000,
+            "intent": 6_000, "interest": 12_000, "capability": 3_000}
+# How many objects of a class are kept on one topic. ("report": information about someone else's goods.)
+# Buyers care about supply and pass on supply; sellers care about demand and pass on demand (see DEMAND_SIDE).
+PER_TOPIC = {"offer": 240, "report": 100, "endorsement": 120, "settlement": 400, "review": 300, "label": 2_000,
+             "intent": 60, "interest": 60, "capability": 120}
+DEMAND_SIDE = {**PER_TOPIC, "offer": 60, "report": 30, "intent": 1_000, "interest": 4_000}
+
+
+def topic(category: str, trade: bool = False) -> str:
+    """The topic a category belongs to. Inputs for someone's production are a trade of their own."""
+    return f"trade/{category}" if trade else category
+
+
+def label_topic(labeler: str) -> str:
+    return f"labels:{labeler}"
+
+
+@dataclass(frozen=True)
+class Parsed:
+    """One verified object, as any node would read it. Shared between stores in one process: never changed."""
+    kind: str
+    key: str                 # what it is known by among its kind: its content id, or "<contract>:<outcome>"
+    token: str
+    payload: dict
+    author: str
+    topics: tuple[str, ...]
+    issued: float
+    expires: float
+    gid: bytes               # its name when two agents compare what they hold
+    embedded: tuple[str, ...] = ()   # the offer inside an endorsement, the settlement inside a review
+
+    @property
+    def cls(self) -> str:
+        return "report" if self.kind == "offer" and self.payload.get("about") else self.kind
+
+
+class _Shared:
+    """Objects already verified by some store in this process. One agent alone gains little from it; a
+    simulation of a thousand agents verifies, parses and stores every object once instead of a thousand
+    times. What is remembered depends on the token alone; anything that depends on who asks or when is
+    decided again by each store."""
+
+    def __init__(self, limit: int = 5_000):
+        self.limit = limit
+        self._items: dict[bytes, Parsed] = {}
+
+    def get(self, digest: bytes) -> Parsed | None:
+        return self._items.get(digest)
+
+    def put(self, digest: bytes, obj: Parsed) -> None:
+        if len(self._items) >= self.limit:
+            for old in list(self._items)[: max(1, self.limit // 4)]:
+                del self._items[old]
+        self._items[digest] = obj
+
+
+SHARED = _Shared()
+
+
+def _without(p: dict, *names: str) -> dict:
+    return {k: v for k, v in p.items() if k not in names}
+
+
+def parse(token: str, digest: bytes | None = None) -> Parsed | None:
+    """Verify one signed object and say what it is. None if it is not a valid object of a kind stores keep."""
+    digest = digest or SeenGood.digest(token)
+    hit = SHARED.get(digest)
+    if hit is not None:
+        return hit
+    try:
+        kind = _KIND_BY_TYP.get(jws_decode_unverified(token)[0].get("typ", ""))
+        embedded: tuple[str, ...] = ()
+        if kind == "offer":
+            p = verify_offer(token)
+            key, author, topics = p["offerId"], p["producer"], (topic(p["category"], bool(p.get("trade"))),)
+            issued, expires = p["createdAt"], p["expiresAt"]
+        elif kind == "endorsement":
+            chain, ep = endorsement_chain(token), jws_decode_unverified(token)[1]
+            offer = chain["offer"]
+            p = {**_without(ep, "offer", "parent"), "endorsers": chain["endorsers"], "producer": offer["producer"]}
+            key, author, topics = p["endorsementId"], p["endorser"], (topic(offer["category"], bool(offer.get("trade"))),)
+            issued, expires, embedded = p["at"], offer["expiresAt"], (chain["offerToken"],)
+        elif kind == "settlement":
+            p = _without(verify_settlement(token), "checkout")
+            key, author, topics = f"{p['escrowId']}:{p['status']}", p["escrow"], (p["category"], topic(p["category"], True))
+            issued, expires = p["at"], p["at"] + KEEP_EVIDENCE_S
+        elif kind == "review":
+            full = verify_review(token)
+            st = jws_decode_unverified(full["settlement"])[1]
+            p = {**_without(full, "settlement"), "escrowId": st["escrowId"], "category": st["category"]}
+            key, author, topics = p["reviewId"], p["reviewer"], (st["category"], topic(st["category"], True))
+            issued, expires, embedded = p["at"], p["at"] + KEEP_EVIDENCE_S, (full["settlement"],)
+        elif kind == "label":
+            p = verify_label(token)
+            key, author, topics, issued, expires = p["labelId"], p["labeler"], (label_topic(p["labeler"]),), p["at"], p["exp"]
+        elif kind == "intent":
+            p = verify_intent(token)
+            key, author, topics = p["intentId"], p["consumer"], (topic(p["category"], bool(p.get("trade"))),)
+            issued, expires = p["createdAt"], p["expiresAt"]
+        elif kind == "interest":
+            p = verify_interest_card(token)
+            key, author, topics = p["cardId"], p["agent"], tuple(topic(c, bool(p.get("trade"))) for c in p["categories"])
+            issued, expires = p["issuedAt"], p["expiresAt"]
+        elif kind == "capability":
+            p = verify_capability_card(token)
+            key, author = p["capId"], p["agent"]
+            topics = tuple(topic(c, bool(v.get("trade"))) for c, v in p["categories"].items())
+            issued, expires = p["issuedAt"], p["expiresAt"]
+        else:
+            return None
+    except (ProtocolError, SignatureError, KeyError, TypeError, ValueError, AttributeError, RecursionError):
+        return None
+    obj = Parsed(kind, key, token, p, author, topics, float(issued), float(expires),
+                 hashlib.blake2b(f"{kind}:{key}".encode(), digest_size=8).digest(), embedded)
+    SHARED.put(digest, obj)
+    return obj
 
 
 class ObjectStore:
@@ -26,118 +170,279 @@ class ObjectStore:
         self.endorsements: dict[str, tuple[str, dict]] = {}
         self.endorsements_by_offer: dict[str, list[str]] = defaultdict(list)
         self.settlements: dict[str, tuple[str, dict]] = {}
+        self.settlements_by_merchant: dict[str, list[str]] = defaultdict(list)
+        self.purchases_by_offer: dict[str, int] = defaultdict(int)
         self.reviews: dict[str, tuple[str, dict]] = {}
         self.reviews_by_subject: dict[str, list[str]] = defaultdict(list)
         self.labels: dict[str, tuple[str, dict]] = {}
         self.labels_by_subject: dict[str, list[str]] = defaultdict(list)
         self.intents: dict[str, tuple[str, dict]] = {}
-        self.interest_by_id: dict[str, tuple[str, dict]] = {}
-        self.interest_cards: dict[str, tuple[str, dict]] = {}  # agent DID -> its latest card
-        self.capability_by_id: dict[str, tuple[str, dict]] = {}
+        self.interest_cards: dict[str, tuple[str, dict]] = {}    # agent DID -> its latest card
         self.capability_cards: dict[str, tuple[str, dict]] = {}  # agent DID -> its latest capability card
-        self._log: dict[str, list[str]] = defaultdict(list)  # kind -> ids in arrival order
-        self._seen_tokens: set[str] = set()
+        self.records: dict[str, dict[str, dict]] = {}            # seller DID -> escrow DID -> what that escrow says of it
+        self.known: Callable[[str], bool] = lambda did: False    # authors this agent has a reason to keep (set by the agent)
+        self.per_author, self.per_kind, self.per_topic = dict(PER_AUTHOR), dict(PER_KIND), dict(PER_TOPIC)
         self.version = 0
+        self.refused = 0             # tokens that were not valid objects
+        self._objects: dict[tuple[str, str], Parsed] = {}                       # (kind, key) -> object
+        self._topics: dict[str, dict[bytes, Parsed]] = defaultdict(dict)        # topic -> gossip id -> object
+        self._ages: dict[tuple[str, str], list[tuple[float, bytes]]] = defaultdict(list)   # (topic, class) -> heap, oldest first
+        self._held: dict[tuple[str, str], int] = defaultdict(int)               # (topic, class) -> how many
+        self.floors: dict[tuple[str, str], float] = {}   # full (topic, class) -> objects issued before this are not taken
+        self._by_author: dict[tuple[str, str], dict[str, None]] = defaultdict(dict)   # (kind, author) -> keys, oldest first
+        self._count: dict[str, int] = defaultdict(int)
+        self._expiry: list[tuple[float, str, str]] = []
+        self._seen: dict[bytes, None] = {}   # digests of tokens looked at lately, good or bad: not looked at twice
+        self._max_seen = 60_000
 
     # ------------------------------------------------------------------ intake
-    def add(self, token: str) -> tuple[str, dict] | None:
-        """Verify and insert; returns (kind, payload) if it was new, else None."""
-        if not isinstance(token, str):
+    def add(self, token: str, wanted: Callable[[str, tuple[str, ...]], bool] | None = None) -> tuple[str, dict] | None:
+        """Verify and insert; returns (kind, payload) if it was new, else None. ``wanted(kind, topics)``: take
+        it only if this says so (used for what other agents send along without being asked)."""
+        if not isinstance(token, str) or len(token) > MAX_TOKEN:
             return None
-        h = text_hash(token)
-        if h in self._seen_tokens:
+        digest = SeenGood.digest(token)
+        if digest in self._seen:
             return None
-        self._seen_tokens.add(h)
-        try:
-            header, _ = jws_decode_unverified(token)
-            kind = _KIND_BY_TYP.get(header.get("typ", ""))
-            if kind == "offer":
-                p = verify_offer(token)
-                key = p["offerId"]
-                if key in self.offers:
-                    return None
-                self.offers[key] = (token, p)
-                self.offers_by_producer[p["producer"]].append(key)
-            elif kind == "endorsement":
-                chain = endorsement_chain(token)
-                _, ep = jws_decode_unverified(token)
-                key = ep["endorsementId"]
-                if key in self.endorsements:
-                    return None
-                p = {**ep, "endorsers": chain["endorsers"]}
-                self.endorsements[key] = (token, p)
-                self.endorsements_by_offer[p["offerId"]].append(key)
-                self.add(chain["offerToken"])
-            elif kind == "settlement":
-                p = verify_settlement(token)
-                key = f"{p['escrowId']}:{p['status']}"
-                if key in self.settlements:
-                    return None
-                self.settlements[key] = (token, p)
-            elif kind == "review":
-                p = verify_review(token)
-                key = p["reviewId"]
-                if key in self.reviews:
-                    return None
-                self.reviews[key] = (token, p)
-                self.reviews_by_subject[p["subject"]].append(key)
-                self.add(p["settlement"])
-            elif kind == "label":
-                p = verify_label(token)
-                key = p["labelId"]
-                if key in self.labels:
-                    return None
-                self.labels[key] = (token, p)
-                self.labels_by_subject[p["subject"]].append(key)
-            elif kind == "interest":
-                p = verify_interest_card(token)
-                key = p["cardId"]
-                cur = self.interest_cards.get(p["agent"])
-                if key in self.interest_by_id or (cur and cur[1]["issuedAt"] >= p["issuedAt"]):
-                    return None
-                self.interest_by_id[key] = (token, p)
-                self.interest_cards[p["agent"]] = (token, p)
-            elif kind == "intent":
-                p = verify_intent(token)
-                key = p["intentId"]
-                if key in self.intents:
-                    return None
-                self.intents[key] = (token, p)
-            elif kind == "capability":
-                p = verify_capability_card(token)
-                key = p["capId"]
-                cur = self.capability_cards.get(p["agent"])
-                if key in self.capability_by_id or (cur and cur[1]["issuedAt"] >= p["issuedAt"]):
-                    return None
-                self.capability_by_id[key] = (token, p)
-                self.capability_cards[p["agent"]] = (token, p)
-            else:
-                return None
-        except (ProtocolError, SignatureError, KeyError, TypeError, ValueError):
+        obj = parse(token, digest)
+        if obj is None:
+            self.refused += 1
+            self._remember(digest)
             return None
-        self._log[kind].append(key)
-        self.version += 1
-        return kind, p
+        if wanted is not None and not wanted(obj.kind, obj.topics):
+            return None
+        self._remember(digest)
+        return (obj.kind, obj.payload) if self._insert(obj) else None
 
-    def add_many(self, tokens: list[str]) -> int:
+    def add_many(self, tokens: Iterable[str]) -> int:
         return sum(1 for t in tokens if self.add(t) is not None)
 
-    def _table(self, kind: str) -> dict:
-        return {"offer": self.offers, "endorsement": self.endorsements, "settlement": self.settlements,
-                "review": self.reviews, "label": self.labels, "intent": self.intents,
-                "interest": self.interest_by_id, "capability": self.capability_by_id}[kind]
+    def _remember(self, digest: bytes) -> None:
+        if len(self._seen) >= self._max_seen:
+            for old in list(self._seen)[: self._max_seen // 2]:
+                del self._seen[old]
+        self._seen[digest] = None
 
-    def _shareable(self, kind: str, entry: tuple[str, dict]) -> bool:
+    def _insert(self, o: Parsed) -> bool:
+        now = clock.now()
+        if o.expires < now or o.issued > now + 300 or (o.kind, o.key) in self._objects:
+            return False
+        if o.kind == "settlement" and self.trusted_escrows and o.author not in self.trusted_escrows:
+            return False   # the word of an escrow this agent does not trust proves nothing to it
+        if o.kind in ("interest", "capability"):   # one card per agent: the newest
+            mine = self._by_author.get((o.kind, o.author))
+            if mine:
+                cur = self._objects[(o.kind, next(iter(mine)))]
+                if cur.issued >= o.issued:
+                    return False
+                self._remove(cur)
+        mine = self.known(o.author)
+        cls = o.cls
+        topics = [t for t in o.topics if mine or o.issued > self.floors.get((t, cls), 0.0)]
+        if not topics:   # older than anything still kept on its topics
+            return False
+        entry, p = (o.token, o.payload), o.payload
+        if o.kind == "offer":
+            self.offers[o.key] = entry
+            self.offers_by_producer[o.author].append(o.key)
+        elif o.kind == "endorsement":
+            self.endorsements[o.key] = entry
+            self.endorsements_by_offer[p["offerId"]].append(o.key)
+        elif o.kind == "settlement":
+            self.settlements[o.key] = entry
+            self.settlements_by_merchant[p["merchant"]].append(o.key)
+            if p["status"] == "released":
+                for oid in p["offerIds"]:
+                    self.purchases_by_offer[oid] += 1
+        elif o.kind == "review":
+            self.reviews[o.key] = entry
+            self.reviews_by_subject[p["subject"]].append(o.key)
+        elif o.kind == "label":
+            self.labels[o.key] = entry
+            self.labels_by_subject[p["subject"]].append(o.key)
+        elif o.kind == "intent":
+            self.intents[o.key] = entry
+        elif o.kind == "interest":
+            self.interest_cards[o.author] = entry
+        elif o.kind == "capability":
+            self.capability_cards[o.author] = entry
+        self._objects[(o.kind, o.key)] = o
+        for t in topics:
+            self._topics[t][o.gid] = o
+            self._held[(t, cls)] += 1
+            heapq.heappush(self._ages[(t, cls)], (o.issued, o.gid))
+        self._by_author[(o.kind, o.author)][o.key] = None
+        self._count[o.kind] += 1
+        if math.isfinite(o.expires):
+            heapq.heappush(self._expiry, (o.expires, o.kind, o.key))
+        self.version += 1
+        for token in o.embedded:
+            self.add(token)
+        self._keep_within_limits(o)
+        return (o.kind, o.key) in self._objects   # (older than everything kept on a full topic, it went straight out again)
+
+    def _keep_within_limits(self, newest: Parsed) -> None:
+        mine = self._by_author[(newest.kind, newest.author)]
+        if len(mine) > self.per_author[newest.kind] and not self.known(newest.author):
+            self._remove(min((self._objects[(newest.kind, k)] for k in mine), key=lambda o: o.issued))
+        cls = newest.cls
+        for t in newest.topics:
+            while self._held[(t, cls)] > self.per_topic[cls] and self._ages[(t, cls)]:
+                issued, gid = heapq.heappop(self._ages[(t, cls)])
+                o = self._topics.get(t, {}).get(gid)
+                if o is None or self.known(o.author):   # gone already, or someone this agent deals with: stays
+                    if o is not None:
+                        self._held[(t, cls)] -= 1       # does not count towards the limit any more
+                    continue
+                self.floors[(t, cls)] = max(self.floors.get((t, cls), 0.0), issued)
+                self._drop_from_topic(o, t)
+        if self._count[newest.kind] > self.per_kind[newest.kind]:
+            # full: out goes the oldest object of an author this agent has no reason to keep. A flood from
+            # invented identities pushes out the flood, not the sellers this agent deals with.
+            of_kind = [o for (k, _), o in self._objects.items() if k == newest.kind]
+            drop = max(1, len(of_kind) // 20)     # some room at once, so this is not done for every object
+            strangers = [o for o in of_kind if not self.known(o.author)]
+            for o in (strangers or of_kind)[:drop]:
+                self._remove(o)
+
+    def _remove(self, o: Parsed) -> None:
+        if self._objects.pop((o.kind, o.key), None) is None:
+            return
+        p = o.payload
+
+        def unlist(index: dict[str, list[str]], at: str) -> None:
+            keys = index.get(at)
+            if keys and o.key in keys:
+                keys.remove(o.key)
+                if not keys:
+                    del index[at]
+
+        if o.kind == "offer":
+            self.offers.pop(o.key, None)
+            unlist(self.offers_by_producer, o.author)
+        elif o.kind == "endorsement":
+            self.endorsements.pop(o.key, None)
+            unlist(self.endorsements_by_offer, p["offerId"])
+        elif o.kind == "settlement":
+            self.settlements.pop(o.key, None)
+            unlist(self.settlements_by_merchant, p["merchant"])
+            if p["status"] == "released":
+                for oid in p["offerIds"]:
+                    self.purchases_by_offer[oid] -= 1
+                    if self.purchases_by_offer[oid] <= 0:
+                        del self.purchases_by_offer[oid]
+        elif o.kind == "review":
+            self.reviews.pop(o.key, None)
+            unlist(self.reviews_by_subject, p["subject"])
+        elif o.kind == "label":
+            self.labels.pop(o.key, None)
+            unlist(self.labels_by_subject, p["subject"])
+        elif o.kind == "intent":
+            self.intents.pop(o.key, None)
+        elif o.kind == "interest":
+            self.interest_cards.pop(o.author, None)
+        elif o.kind == "capability":
+            self.capability_cards.pop(o.author, None)
+        for t in o.topics:
+            self._drop_from_topic(o, t, whole=True)
+        mine = self._by_author.get((o.kind, o.author))
+        if mine is not None:
+            mine.pop(o.key, None)
+            if not mine:
+                del self._by_author[(o.kind, o.author)]
+        self._count[o.kind] -= 1
+        self.version += 1
+
+    def _drop_from_topic(self, o: Parsed, t: str, whole: bool = False) -> None:
+        """An object leaves one of its topics; when it has left the last one it leaves the store."""
+        held = self._topics.get(t)
+        if held is None or held.pop(o.gid, None) is None:
+            return
+        self._held[(t, o.cls)] = max(0, self._held[(t, o.cls)] - 1)
+        if self._held[(t, o.cls)] < 0.8 * self.per_topic[o.cls]:
+            self.floors.pop((t, o.cls), None)   # room again: take older ones too
+        if not held:
+            del self._topics[t]
+        if not whole and not any(o.gid in self._topics.get(x, ()) for x in o.topics):
+            self._remove(o)
+
+    def gc(self, now: float | None = None) -> int:
+        """Forget what has expired. Cheap: only expired objects are touched. Returns how many went."""
+        now, gone = clock.now() if now is None else now, 0
+        while self._expiry and self._expiry[0][0] < now:
+            _, kind, key = heapq.heappop(self._expiry)
+            o = self._objects.get((kind, key))
+            if o is not None and o.expires < now:
+                self._remove(o)
+                gone += 1
+        for did in [d for d, by in self.records.items() if all(r["at"] < now - KEEP_EVIDENCE_S for r in by.values())]:
+            del self.records[did]
+        for at in [k for k in self._ages if not self._held.get(k)]:
+            del self._ages[at]
+            self._held.pop(at, None)
+        for at, heap in self._ages.items():
+            if len(heap) > 2 * self._held[at] + 200:   # mostly entries of objects that are gone
+                live = self._topics.get(at[0], {})
+                self._ages[at] = [e for e in heap if e[1] in live]
+                heapq.heapify(self._ages[at])
+        return gone
+
+    # ------------------------------------------------------------- comparing what two agents hold
+    def _shareable(self, o: Parsed) -> bool:
         # an interest card travels further only if its owner chose "public" disclosure
-        return kind != "interest" or entry[1].get("disclosure") == "public"
+        return o.kind != "interest" or o.payload.get("disclosure") == "public"
+
+    def _of(self, topics: Iterable[str] | None, kinds: Iterable[str]) -> Iterable[Parsed]:
+        kinds = set(kinds)
+        names = list(self._topics) if topics is None else [t for t in topics if t in self._topics]
+        seen: set[bytes] = set()
+        for t in names:
+            for gid, o in self._topics[t].items():
+                if o.kind in kinds and gid not in seen:
+                    seen.add(gid)
+                    yield o
+
+    def holdings(self, topics: Iterable[str] | None, kinds: Iterable[str], limit: int = 20_000) -> bytes:
+        """Names (8 bytes each) of the objects held on these topics, for the other side to leave out."""
+        return b"".join([o.gid for o in self._of(topics, kinds)][-limit:])
+
+    def missing_from(self, holdings: bytes, topics: Iterable[str] | None, kinds: Iterable[str], *,
+                     limit: int = 150, max_chars: int = 400_000,
+                     floors: dict[tuple[str, str], float] | None = None) -> list[str]:
+        """What the other side asked for and does not hold, newest first, within a size limit. ``floors``: from
+        which date on it still takes objects of a class on a topic (see ``floors``)."""
+        theirs = {holdings[i:i + 8] for i in range(0, len(holdings) - 7, 8)}
+        now = clock.now()
+        new = [o for o in self._of(topics, kinds) if o.gid not in theirs and o.expires >= now and self._shareable(o)
+               and (not floors or any(o.issued > floors.get((t, o.cls), 0.0) for t in o.topics
+                                      if topics is None or t in topics))]
+        # an endorsement carries its offer and a review its settlement: neither is sent a second time by itself
+        offers = {o.payload["offerId"] for o in new if o.kind == "endorsement"}
+        deals = {o.payload["escrowId"] for o in new if o.kind == "review"}
+        if offers or deals:
+            new = [o for o in new if not (o.kind == "offer" and o.key in offers)
+                   and not (o.kind == "settlement" and o.payload["escrowId"] in deals)]
+        new.sort(key=lambda o: -o.issued)
+        out, chars = [], 0
+        for o in new[:limit]:
+            chars += len(o.token)
+            if chars > max_chars and out:
+                break
+            out.append(o.token)
+        return out
+
+    def topics(self) -> list[str]:
+        return list(self._topics)
+
+    def count(self, kind: str) -> int:
+        return self._count[kind]
+
+    def tokens(self) -> list[str]:
+        """Every object held, oldest first (what a node writes to disk)."""
+        return [o.token for o in self._objects.values()]
 
     def recent_tokens(self, kind: str, limit: int) -> list[str]:
-        table = self._table(kind)
-        return [table[k][0] for k in self._log[kind][-limit:] if self._shareable(kind, table[k])]
-
-    def recent_tokens_range(self, kind: str, start: int, end: int) -> list[str]:
-        table = self._table(kind)
-        return [table[k][0] for k in self._log[kind][start:end] if self._shareable(kind, table[k])]
+        return [o.token for (k, _), o in self._objects.items() if k == kind and self._shareable(o)][-limit:]
 
     def cards(self, now: float) -> list[dict]:
         """Latest unexpired interest card of every agent we know."""
@@ -147,41 +452,72 @@ class ObjectStore:
         """Latest unexpired capability card of every agent we know."""
         return [p for _, p in self.capability_cards.values() if p["expiresAt"] >= now]
 
-    # ------------------------------------------------------------- derived stats
+    # ------------------------------------------------------------- what is known about a seller
     def _trusted(self, p: dict) -> bool:
         return not self.trusted_escrows or p["escrow"] in self.trusted_escrows
 
+    def add_record(self, token: str, escrow: str | None = None) -> bool:
+        """An escrow's signed summary of what it settled for some sellers. Taken from trusted escrows only."""
+        try:
+            r = verify_record(token)
+        except (ProtocolError, SignatureError, KeyError, TypeError, ValueError):
+            return False
+        if (escrow is not None and r["escrow"] != escrow) or not self._trusted(r):
+            return False
+        for did, row in r["sellers"].items():
+            cur = self.records.setdefault(did, {}).get(r["escrow"])
+            if cur is None or cur["at"] <= r["at"]:
+                self.records[did][r["escrow"]] = {**row, "at": r["at"]}
+        self.version += 1
+        return True
+
+    def record_age(self, did: str, escrow: str, now: float) -> float:
+        r = (self.records.get(did) or {}).get(escrow)
+        return math.inf if r is None else now - r["at"]
+
     def settlements_for_merchant(self, did: str) -> list[dict]:
-        return [p for _, p in self.settlements.values() if p["merchant"] == did and self._trusted(p)]
+        return [self.settlements[k][1] for k in self.settlements_by_merchant.get(did, ())]
 
     def merchant_stats(self, did: str) -> dict:
-        released = refunded = 0
-        gmv = 0.0
-        buyers: set[str] = set()
+        """Sales, distinct buyers and refunds of a seller: per escrow, that escrow's own summary if we have
+        one, otherwise what its settlements in this store add up to."""
+        by_escrow: dict[str, dict] = {}
         for p in self.settlements_for_merchant(did):
+            if not self._trusted(p):
+                continue
+            row = by_escrow.setdefault(p["escrow"], {"sales": 0, "refunds": 0, "gmv": 0.0, "who": set()})
             if p["status"] == "released":
-                released += 1
-                gmv += p["amount"]
-                buyers.add(p["buyer"])
+                row["sales"] += 1
+                row["gmv"] += p["amount"]
+                row["who"].add(p["buyer"])
             elif p["status"] == "refunded":
-                refunded += 1
-        ratings = [self.reviews[k][1]["rating"] for k in self.reviews_by_subject.get(did, [])]
+                row["refunds"] += 1
+        sales = refunds = buyers = 0
+        gmv = 0.0
+        told = self.records.get(did) or {}
+        for esc in set(by_escrow) | set(told):
+            here, says = by_escrow.get(esc), told.get(esc)
+            if says is not None and (here is None or says["sales"] + says["refunds"] >= here["sales"] + here["refunds"]):
+                sales, refunds = sales + says["sales"], refunds + says["refunds"]
+                buyers, gmv = buyers + says["buyers"], gmv + says["gmv"]
+            elif here is not None:
+                sales, refunds = sales + here["sales"], refunds + here["refunds"]
+                buyers, gmv = buyers + len(here["who"]), gmv + here["gmv"]
+        ratings = [self.reviews[k][1]["rating"] for k in self.reviews_by_subject.get(did, ())]
         # "buyers": distinct paying buyers. Trust is built on this, not on "sales": one partner buying
         # again and again (or a second identity of the seller) must not look like a crowd.
-        return {"sales": released, "buyers": len(buyers), "refunds": refunded, "gmv": round(gmv, 2),
-                "refund_rate": refunded / max(1, released + refunded),
+        return {"sales": sales, "buyers": buyers, "refunds": refunds, "gmv": round(gmv, 2),
+                "refund_rate": refunds / max(1, sales + refunds),
                 "rating": sum(ratings) / len(ratings) if ratings else None, "n_ratings": len(ratings)}
 
     def offer_popularity(self, offer_id: str) -> dict:
-        purchases = sum(1 for _, p in self.settlements.values()
-                        if p["status"] == "released" and offer_id in p["offerIds"] and self._trusted(p))
-        return {"endorsements": len(self.endorsements_by_offer.get(offer_id, [])), "purchases": purchases}
+        return {"endorsements": len(self.endorsements_by_offer.get(offer_id, ())),
+                "purchases": self.purchases_by_offer.get(offer_id, 0)}
 
     def labels_for(self, subject: str, labelers: set[str] | None, now: float) -> list[dict]:
         out = []
-        for k in self.labels_by_subject.get(subject, []):
+        for k in self.labels_by_subject.get(subject, ()):
             p = self.labels[k][1]
             if p["exp"] >= now and (labelers is None or p["labeler"] in labelers):
                 out.append(p)
         return out
-

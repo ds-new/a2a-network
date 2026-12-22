@@ -75,6 +75,11 @@ class ProsumerAgent(AgoraAgent):
             self.seller = MerchantAgent(name, **sell, **kw)
             if self.buyer is not None:   # two drives, two streams of chance: not the same draws twice
                 self.seller.rng = random.Random(f"{kw.get('rng_seed', 0)}/sell")
+        if self.seller is not None and self.buyer is not None:   # both sides: as much of each as either needs
+            self.store.per_topic = {k: max(self.seller.store.per_topic[k], self.buyer.store.per_topic[k])
+                                    for k in self.store.per_topic}
+        elif self.seller is not None:
+            self.store.per_topic = self.seller.store.per_topic
         for face in self.faces():
             self._adopt(face)
         if self.seller is not None:
@@ -94,6 +99,7 @@ class ProsumerAgent(AgoraAgent):
             raise ValueError("a drive must share the agent's identity and endpoint")
         face.store = self.store                  # one verified view of the network
         face.peers = self.peers                  # one peer table
+        face.known_topics = self.known_topics
         face.client = self.client
         face.fresh_nonce = self.fresh_nonce      # one replay guard: a signed request is accepted once per identity
         face.server = self.server                # one endpoint: the tasks a drive opens and closes are the agent's
@@ -116,12 +122,32 @@ class ProsumerAgent(AgoraAgent):
     def ledgers(self) -> list[Metrics]:
         return [self.metrics] + [f.metrics for f in self.faces()]
 
+    # ------------------------------------------------------------ what this agent carries: what its drives do
+    def own_topics(self) -> set[str] | None:
+        out: set[str] = set()
+        for face in self.faces():
+            topics = face.topics()
+            if topics is None:
+                return None
+            out |= topics
+        return out
+
+    def own_kinds(self) -> frozenset:
+        return frozenset().union(*(f.own_kinds() for f in self.faces()))
+
+    def knows(self, did: str) -> bool:
+        return any(f.knows(did) for f in self.faces())
+
     @property
     def decision_log(self) -> list[dict]:
         out = []
         for f in self.faces():
             out += [{**e, "drive": "sell" if f is self.seller else "buy"} for e in f.decision_log]
         return out
+
+    def housekeeping(self) -> None:
+        for f in self.faces():
+            f.housekeeping()
 
     async def on_new_object(self, kind: str, payload: dict) -> None:
         for face in self.faces():

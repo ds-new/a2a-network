@@ -12,6 +12,7 @@ use many banks or an on-chain rail behind the same AP2 mandate checks.
 
 from __future__ import annotations
 
+import bisect
 from collections import defaultdict
 
 from .. import clock, ids
@@ -22,6 +23,7 @@ from ..protocol.records import (
     make_delivery,
     make_label,
     make_payment_receipt,
+    make_record,
     make_settlement,
     sign_instruction,
     verify_checkout_signature,
@@ -31,6 +33,7 @@ from ..protocol.records import (
     verify_payment_receipt,
 )
 from ..protocol.schema import ProtocolError, checkout_hash, is_amount, referral_splits, verify_checkout
+from ..protocol.store import label_topic
 from .base import AgoraAgent, reply
 
 # --------------------------------------------------------------------------- #
@@ -137,13 +140,17 @@ class EscrowAgent(AgoraAgent):
         self._unpaid: dict[str, None] = {}       # contracts opened and not paid yet, oldest first
         self.max_unpaid = 20_000                 # opening one costs nothing, so there is a limit to how many are kept
         self._swept_at = 0.0
+        self.books: dict[str, dict] = {}         # seller -> what was settled for it here (see on_record)
+        self._closed: list[tuple[int, str]] = [] # (running number, contract), in the order contracts were closed
+        self._seq = 0
         self._receipts: set[str] = set()   # bank receipts already acted on (each one funds or bounces once)
         self.handlers.update({"agora.escrow.open": self.on_open, "agora.escrow.fund": self.on_fund,
                               "agora.escrow.status": self.on_status, "agora.escrow.release": self.on_release,
                               "agora.escrow.dispute": self.on_dispute, "agora.escrow.cancel": self.on_cancel,
                               "agora.escrow.delivered": self.on_delivered, "agora.escrow.collect": self.on_collect,
                               "agora.escrow.reclaim": self.on_reclaim, "agora.escrow.claim": self.on_claim,
-                              "agora.escrow.lock": self.on_lock})
+                              "agora.escrow.lock": self.on_lock, "agora.record": self.on_record,
+                              "agora.escrow.closed": self.on_closed})
 
     def roles(self):
         return ["escrow"]
@@ -152,6 +159,8 @@ class EscrowAgent(AgoraAgent):
         return super().card_skills() + [
             skill("agora.escrow", "Escrow", "Open, fund, release or dispute an escrow for a signed checkout",
                   ["escrow", "payments", "trust"]),
+            skill("agora.record", "Seller records", "What this escrow settled for a seller: sales, distinct buyers, "
+                  "refunds. Signed.", ["trust", "reputation"]),
         ]
 
     async def on_open(self, ctx, data, handle):
@@ -211,6 +220,7 @@ class EscrowAgent(AgoraAgent):
                         if c["status"] in ("released", "refunded", "cancelled")
                         and now - c.get("settled_at", now) > keep_settled_s]:
                 self._drop(eid)
+            self._closed = [(n, e) for n, e in self._closed if e in self.contracts]
 
     async def on_fund(self, ctx, data, handle):
         """A bank receipt for money paid to this escrow either funds the order it names or goes straight back.
@@ -238,7 +248,7 @@ class EscrowAgent(AgoraAgent):
             why = "the payment is not from the principal who authorized the order"
         if why is not None:
             try:
-                await self._pay([(r["payer"], r["amount"], "bounce")], r["reference"])
+                await self._pay([(r["payer"], r["amount"], "bounce")], r["reference"], r["currency"])
             except Exception:
                 self._receipts.discard(r["transactionId"])   # not returned yet: the receipt can be shown again
                 raise
@@ -250,17 +260,28 @@ class EscrowAgent(AgoraAgent):
         return reply({"type": "agora.escrow.funded", "escrowId": r["reference"],
                       "reclaimableAt": c["funded_at"] + self.reclaim_after_s})
 
-    async def on_status(self, ctx, data, handle):
-        c = self.contracts.get(data["escrowId"])
+    def _state_of(self, eid: str) -> dict:
+        """How an order stands. For a closed one the signed settlement comes along: it is a public record."""
+        c = self.contracts.get(eid)
         if c is None:
-            return reply({"type": "agora.escrow.status", "status": "unknown"})
-        return reply({"type": "agora.escrow.status", "escrowId": data["escrowId"], "status": c["status"],
-                      "checkoutHash": checkout_hash(c["checkout"]), "amount": c["co"]["total"]["amount"],
-                      "delivered": c.get("delivered_at") is not None})
+            return {"escrowId": eid, "status": "unknown"}
+        out = {"escrowId": eid, "status": c["status"], "checkoutHash": checkout_hash(c["checkout"]),
+               "amount": c["co"]["total"]["amount"], "delivered": c.get("delivered_at") is not None}
+        if c.get("settlement"):
+            out["settlement"] = c["settlement"]
+        return out
 
-    async def _pay(self, orders: list[tuple[str, float, str]], reference: str) -> None:
+    async def on_status(self, ctx, data, handle):
+        """How one order stands (``escrowId``), or up to 200 at once (``escrowIds``): a seller asks about all
+        its open orders in one message."""
+        several = data.get("escrowIds")
+        if isinstance(several, list):
+            return reply({"type": "agora.escrow.statuses", "orders": [self._state_of(str(e)) for e in several[:200]]})
+        return reply({"type": "agora.escrow.status", **self._state_of(data["escrowId"])})
+
+    async def _pay(self, orders: list[tuple[str, float, str]], reference: str, currency: str) -> None:
         tokens = [sign_instruction(self.key, {"type": "agora.transfer-order", "to": to, "amount": round(amt, 2),
-                                              "currency": "USD", "reference": f"{reference}:{role}"})
+                                              "currency": currency, "reference": f"{reference}:{role}"})
                   for to, amt, role in orders if amt > 0]
         if tokens:
             res = await self.send(self.bank.rpc_url, {"type": "agora.transfer", "orders": tokens})
@@ -274,11 +295,53 @@ class EscrowAgent(AgoraAgent):
         before = c["status"]
         c["status"] = "settling"
         try:
-            await self._pay(orders, reference)
+            await self._pay(orders, reference, c["co"]["total"]["currency"])
         except Exception:
             c["status"] = before
             raise
         c.update(status=final, proof=None, settled_at=clock.now())   # nothing is kept for a closed order but its record
+        self._enter_in_books(reference)
+
+    # ---- the escrow's word on a seller
+    def _enter_in_books(self, eid: str) -> None:
+        c = self.contracts[eid]
+        self._seq += 1
+        c["seq"] = self._seq
+        self._closed.append((self._seq, eid))
+        self._count_in(c)
+
+    def _count_in(self, c: dict) -> None:
+        co = c["co"]
+        row = self.books.setdefault(co["merchant"], {"sales": 0, "refunds": 0, "cancelled": 0, "gmv": 0.0, "buyers": {}})
+        if c["status"] == "released":
+            row["sales"] += 1
+            row["gmv"] = round(row["gmv"] + co["total"]["amount"], 2)
+            row["buyers"][co["buyer"]] = None
+        elif c["status"] == "refunded":
+            row["refunds"] += 1
+        else:
+            row["cancelled"] += 1
+
+    async def on_record(self, ctx, data, handle):
+        """What did this escrow settle for these sellers? Anyone may ask: the settlements are public. The
+        answer is one signed document. A seller this escrow never settled anything for has zeros, which is
+        an answer too."""
+        sellers = {}
+        for did in [d for d in data.get("sellers", []) if isinstance(d, str)][:100]:
+            row = self.books.get(did) or {"sales": 0, "refunds": 0, "cancelled": 0, "gmv": 0.0, "buyers": {}}
+            sellers[did] = {**row, "buyers": len(row["buyers"])}
+        self.metrics.inc("records_given", len(sellers))
+        return reply({"type": "agora.records", "record": make_record(self.key, sellers)})
+
+    async def on_closed(self, ctx, data, handle):
+        """The settlements after running number ``after``, at most 200 at once: how a labeler (or anyone who
+        studies the market) follows what happened without every agent having to pass every purchase around."""
+        after = int(data.get("after") or 0)
+        at = bisect.bisect_right(self._closed, (after, "\uffff"))
+        page = self._closed[at: at + 200]
+        tokens = [c["settlement"] for _, eid in page if (c := self.contracts.get(eid)) and c.get("settlement")]
+        return reply({"type": "agora.escrow.closed", "settlements": tokens, "next": page[-1][0] if page else after,
+                      "more": at + 200 < len(self._closed)})
 
     async def _pay_out(self, eid: str, reason: str) -> dict:
         """Release a funded contract to the seller: its share, the referrers' shares, the escrow's fee."""
@@ -528,30 +591,61 @@ class LabelerAgent(AgoraAgent):
     def __init__(self, *a, min_refunds: int = 2, refund_rate: float = 0.3, **kw):
         super().__init__(*a, **kw)
         self.min_refunds, self.refund_rate = min_refunds, refund_rate
-        self._issued: set[tuple[str, str]] = set()
+        self._issued: dict[tuple[str, str], float] = {}   # (seller, label) -> when it was last issued
+        self._read_upto: dict[str, int] = {}              # escrow -> running number of the last settlement read
+        self.relabel_after_s = 20 * 86400.0               # a label lives a month; it is renewed while its reasons last
         self.handlers.update({"agora.labels.query": self.on_query})
 
     def card_skills(self):
         return super().card_skills() + [skill("agora.labels", "Labels", "Signed moderation labels with evidence",
                                          ["moderation", "trust"])]
 
+    def own_topics(self) -> set[str] | None:
+        return {label_topic(self.did)}
+
+    async def collect(self) -> int:
+        """Read what the escrows this labeler trusts have settled since the last time."""
+        new = 0
+        for p in [p for p in list(self.peers.values()) if "escrow" in p.roles
+                  and (not self.store.trusted_escrows or p.did in self.store.trusted_escrows)]:
+            for _ in range(50):   # at most ten thousand at a time
+                try:
+                    d = self.status_data(await self.send(p.rpc_url, {"type": "agora.escrow.closed",
+                                                                     "after": self._read_upto.get(p.did, 0)}),
+                                         "agora.escrow.closed") or {}
+                except Exception:  # noqa: BLE001  not reachable just now
+                    break
+                new += await self.ingest([t for t in d.get("settlements", []) if isinstance(t, str)])
+                self._read_upto[p.did] = int(d.get("next") or self._read_upto.get(p.did, 0))
+                if not d.get("more"):
+                    break
+        return new
+
     async def analyze(self) -> list[str]:
+        """One round of moderation: read the new settlements, label the sellers they speak against."""
+        self.housekeeping()
+        await self.collect()
         new: list[str] = []
+        now = clock.now()
+
+        def due(merchant: str, label: str) -> bool:
+            if now - self._issued.get((merchant, label), float("-inf")) < self.relabel_after_s:
+                return False
+            self._issued[(merchant, label)] = now
+            return True
         by_merchant: dict[str, list[tuple[str, dict]]] = defaultdict(list)
         for token, s in self.store.settlements.values():
             by_merchant[s["merchant"]].append((token, s))
         for merchant, items in by_merchant.items():
             fraud = [t for t, s in items if s["status"] == "refunded" and s["reason"] == "hash-mismatch"]
-            if fraud and (merchant, "fraud") not in self._issued:
+            if fraud and due(merchant, "fraud"):
                 new.append(make_label(self.key, subject=merchant, subject_type="agent", label="fraud",
                                       severity=0.9, evidence=fraud))
-                self._issued.add((merchant, "fraud"))
             refunds = [t for t, s in items if s["status"] == "refunded"]
             rate = len(refunds) / len(items)
-            if len(refunds) >= self.min_refunds and rate >= self.refund_rate and (merchant, "scam-risk") not in self._issued:
+            if len(refunds) >= self.min_refunds and rate >= self.refund_rate and due(merchant, "scam-risk"):
                 new.append(make_label(self.key, subject=merchant, subject_type="agent", label="scam-risk",
                                       severity=min(1.0, rate + 0.3), evidence=refunds))
-                self._issued.add((merchant, "scam-risk"))
         await self.ingest(new)
         self.metrics.inc("labels", len(new))
         return new

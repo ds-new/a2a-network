@@ -25,6 +25,7 @@ def build_agent_card(
     provider: dict | None = None,
     input_modes: tuple[str, ...] = ("application/json", "text/plain"),
     output_modes: tuple[str, ...] = ("application/json", "text/plain"),
+    security_schemes: dict[str, dict] | None = None,
 ) -> dict:
     card: dict = {
         "name": name,
@@ -45,6 +46,8 @@ def build_agent_card(
     }
     if provider:
         card["provider"] = provider
+    if security_schemes:
+        card["securitySchemes"] = security_schemes
     return card
 
 

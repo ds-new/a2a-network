@@ -31,7 +31,7 @@ import statistics
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass
 
-from .. import clock, ids
+from .. import clock, crypto, ids
 from ..agents.base import AgoraAgent, Peer
 from ..agents.consumer import ConsumerAgent, Reaction, make_consumer_brain
 from ..agents.infra import BankAgent, EscrowAgent, LabelerAgent, LogisticsAgent
@@ -41,6 +41,7 @@ from ..crypto import KeyPair
 from ..mind.producer_brain import ProducerRuleBrain, SpamBrain
 from ..mind.profile import PRIOR, UserProfile
 from ..net import HttpServerGroup, MemoryNetwork, free_port
+from ..protocol import store as object_store
 from ..protocol.schema import INFORMATION, PHYSICAL
 from ..ranking.for_you import reputation_scores
 from ..ranking.visibility import INTERSTITIAL, NOTICE
@@ -118,6 +119,13 @@ TOUCH = {"cold": "seller-push", "subscribed": "seller-push", "search": "buyer-pu
          "producer-query": "buyer-pull", "intent": "buyer-pull", "friend": "friend", "review": "reviewer"}
 
 
+def roster(names: list[tuple], n: int) -> list[tuple]:
+    """The first ``n`` agents of a role. Past the end of the list the same trades start over under new names
+    ("beanery-2"): a larger population has more sellers per category, not other categories."""
+    return [(names[i % len(names)][0] + (f"-{i // len(names) + 1}" if i >= len(names) else ""), *names[i % len(names)][1:])
+            for i in range(n)]
+
+
 def raw(cat: str) -> str:
     return f"raw:{cat}"
 
@@ -161,25 +169,20 @@ class SimConfig:
 
         The service agents (bank, carrier, escrows, labelers) and the three bad actors stay as they are; the
         honest roles keep the default mix of 24 persons : 10 makers : 5 media : 4 suppliers : 2 data vendors :
-        2 reviewers. A role that runs out of names stops growing and persons make up the difference.
-        ``scaled(56)`` is the default economy."""
-        roles = [("consumers", 24, None), ("physical_producers", 10, len(PHYS_PRODUCERS)),
-                 ("info_producers", 5, len(INFO_PRODUCERS)), ("suppliers", 4, len(SUPPLIERS)),
-                 ("data_vendors", 2, len(DATA_VENDORS)), ("reviewers", 2, len(REVIEWERS))]
+        2 reviewers. ``scaled(56)`` is the default economy."""
+        roles = [("consumers", 24), ("physical_producers", 10), ("info_producers", 5), ("suppliers", 4),
+                 ("data_vendors", 2), ("reviewers", 2)]
         honest = agents - SERVICE_AGENTS - BAD_ACTORS
         if honest < len(roles):
             raise ValueError(f"an economy needs at least {SERVICE_AGENTS + BAD_ACTORS + len(roles)} agents")
-        weight = sum(w for _, w, _ in roles)
-        exact = {name: honest * w / weight for name, w, _ in roles}
+        weight = sum(w for _, w in roles)
+        exact = {name: honest * w / weight for name, w in roles}
         counts = {name: int(exact[name]) for name in exact}
         # largest remainders first; a tie goes to the role listed first
         for name in sorted(exact, key=lambda n: counts[n] - exact[n])[: honest - sum(counts.values())]:
             counts[name] += 1
-        for name, _, most in roles:
-            if most is not None and counts[name] > most:
-                counts["consumers"] += counts[name] - most
-                counts[name] = most
-            elif counts[name] == 0:       # a small economy still has one of each
+        for name, _ in roles:
+            if counts[name] == 0:       # a small economy still has one of each
                 counts[name] = 1
                 counts[max(counts, key=counts.get)] -= 1
         return cls(**counts, creators=round(counts["consumers"] / 8), **kw)
@@ -445,6 +448,8 @@ class World:
     async def setup(self) -> None:
         clock.set_clock(self.vclock)
         ids.seed(self.cfg.seed)   # identifiers end up inside signed objects: seeded, a run can be repeated exactly
+        object_store.SHARED = object_store._Shared(500_000)   # one process for all: each object is verified and kept once
+        crypto.STATS.clear()
         cfg, rng = self.cfg, self.rng
         if cfg.transport == "memory":
             self.net = MemoryNetwork()
@@ -475,7 +480,7 @@ class World:
 
         # ---- suppliers: raw materials in wholesale lots (sell drive only)
         with_inputs = cfg.suppliers > 0
-        for i, (name, cats) in enumerate(SUPPLIERS[: cfg.suppliers]):
+        for i, (name, cats) in enumerate(roster(SUPPLIERS, cfg.suppliers)):
             caps = {raw(c): {"kind": PHYSICAL, "unit_cost": round(PHYSICAL_CATS[c][0] * RAW_SHARE * 0.6, 2),
                              "base_price": round(PHYSICAL_CATS[c][0] * RAW_SHARE * rng.uniform(0.92, 1.12), 2),
                              "min_quantity": LOT_MIN, "trade": True} for c in cats}
@@ -485,7 +490,7 @@ class World:
                                     "honest": True, "quality": rng.uniform(0.6, 0.95), "regions": ["SG", "US"]})
 
         # ---- makers: sell goods, buy the inputs the goods are made of (both drives)
-        makers = PHYS_PRODUCERS[: cfg.physical_producers]
+        makers = roster(PHYS_PRODUCERS, cfg.physical_producers)
         for i, (name, cats) in enumerate(makers):
             regions = ["SG", "US"] if rng.random() < 0.6 else [rng.choice(["SG", "US"])]
             quality = rng.uniform(0.55, 0.95)
@@ -520,7 +525,7 @@ class World:
 
         # ---- data vendors: datasets (sell drive only)
         with_data = cfg.data_vendors > 0
-        for i, (name, cats) in enumerate(DATA_VENDORS[: cfg.data_vendors]):
+        for i, (name, cats) in enumerate(roster(DATA_VENDORS, cfg.data_vendors)):
             caps = {data(c): {"kind": INFORMATION, "unit_cost": 0.0, "trade": True,
                               "base_price": round(DATA_PRICE * rng.uniform(0.85, 1.15), 2)} for c in cats}
             m = MerchantAgent(name, capabilities=caps, brain=self._producer_brain(seed=200 + i), referral_bps=0,
@@ -529,7 +534,7 @@ class World:
                                     "honest": True, "quality": rng.uniform(0.6, 0.95), "regions": ["SG", "US"]})
 
         # ---- media: sell reports, buy the data the paid ones need (both drives)
-        for i, (name, cats) in enumerate(INFO_PRODUCERS[: cfg.info_producers]):
+        for i, (name, cats) in enumerate(roster(INFO_PRODUCERS, cfg.info_producers)):
             caps = {c: {"kind": INFORMATION, "unit_cost": 0.0, "base_price": round(rng.uniform(2.5, 6.0), 2)} for c in cats}
             if with_data:
                 for c in cats:
@@ -565,6 +570,7 @@ class World:
             spam.push = cfg.seller_push
             m = MerchantAgent(name, capabilities=caps, brain=spam, referral_bps=rng.choice([200, 300, 500]),
                               regions=["SG", "US"], **sell_kw, **base(50))
+            m.max_peers = 100_000   # it wants everybody's address
             self._add_seller(m, m, {"name": name, "role": "maker", "kind": PHYSICAL, "cats": cats, "honest": False,
                                     "quality": 0.05, "regions": ["SG", "US"]})
             name, cats = SCAM_INFO
@@ -575,7 +581,7 @@ class World:
                                     "quality": 0.25, "regions": ["SG", "US"]})
 
         # ---- reviewers: buy goods, test them, publish free reports; paid by referral (both drives)
-        reviewers = [(n, r, None) for n, r in REVIEWERS[: cfg.reviewers]]
+        reviewers = [(n, r, None) for n, r in roster(REVIEWERS, cfg.reviewers)]
         if cfg.scammers and cfg.reviewers:
             reviewers.append((SHILL[0], SHILL[1], {self._did(SCAM_SELLER[0])}))
         honest_labs = []
@@ -598,6 +604,7 @@ class World:
                          use_x_skills=False, brain=make_consumer_brain(llm=False, explore_rate=0.0, pull=cfg.buyer_pull),
                          budget=capital, max_item_price=220.0),
                 purchase_hook=self._lab_hook, **base(300 + i))
+            node.carry = set(cats) | {object_store.label_topic(self.labelers[0].did)}   # it tests all of this
             self.principals[node.did] = lab
             self._add_seller(node, node.seller, {"name": name, "role": "reviewer", "kind": INFORMATION, "cats": cats,
                                                  "honest": not shill_for, "quality": 0.8 if not shill_for else 0.1,
@@ -657,14 +664,13 @@ class World:
                 await self.servers.start(a.app, a.port)
         # no directory: everyone knows the service agents and three random agents; gossip does the rest
         service_urls = [a.base_url for a in (self.bank, self.logistics, *self.escrows, *self.labelers)]
-        await self._gather([a.bootstrap(service_urls + [x.base_url for x in rng.sample(self.agents, 3)])
-                            for a in self.agents])
+        await self._gather([a.bootstrap(service_urls, pinned=True) for a in self.agents])
+        await self._gather([a.bootstrap([x.base_url for x in rng.sample(self.agents, 3)]) for a in self.agents])
         # friendships (mutual) between persons who know each other
         for c in self.consumers:
             for o in rng.sample([x for x in self.consumers if x is not c], cfg.friends):
                 if o.did not in c.friends:
-                    await c.befriend(o.did, o.rpc_url)
-                    await o.befriend(c.did, c.rpc_url)
+                    await o.accept_invite(c.invite())   # they know each other: one hands the other an invite
         # latent demand and latent supply are announced: interest cards and capability cards
         await self._gather([b.share_card() for b in self.buy_faces])
         await self._gather([s.publish_capabilities() for s in self.sellers])
@@ -779,6 +785,8 @@ class World:
                              m.metrics.counters.get("proposals", 0)) for m in self.sellers}
         prod = await self._gather([step() for step in self.sell_steps])     # every sell drive
         await self._gather([a.gossip_round(fanout=2) for a in self.agents])
+        for a in (self.bank, self.logistics, *self.escrows):   # the others do this in their own step
+            a.housekeeping()
         reports = await self._gather([b.step() for b in self.buy_faces])    # every buy drive
         self._log_deals(r, reports)
         new_labels = [lab for lb in self.labelers for lab in await lb.analyze()]
@@ -869,10 +877,7 @@ class World:
 
     # ------------------------------------------------------------------ report
     def report(self) -> dict:
-        settlements: dict[str, dict] = {}
-        for a in self.agents:  # union of every agent's verified view (reporting only)
-            for k, (_, s) in a.store.settlements.items():
-                settlements[k] = s
+        settlements = {k: s for e in self.escrows for k, (_, s) in e.store.settlements.items()}   # reporting only
         released = [s for s in settlements.values() if s["status"] == "released"]
         refunded = [s for s in settlements.values() if s["status"] == "refunded"]
         gmv = sum(s["amount"] for s in released)
@@ -980,6 +985,7 @@ class World:
                 "honest_proposals": int(sum(m.metrics.counters.get("proposals", 0) for m in hon)),
                 "honest_acceptance": round(h_acc / (h_acc + h_rej), 4) if h_acc + h_rej else None,
             },
+            "network": self._network(),
             "first_principle": self._first_principle(),
             "quadrants": self._quadrants(),
             "both_drives": self._both_drives(settlements),
@@ -993,6 +999,34 @@ class World:
             "by_disclosure": by_disc,
             "reputation_vs_quality_spearman": round(spearman([a for a, _ in rq], [b for _, b in rq]), 3),
             "merchants": merchants, "rounds": self.rounds, "decision_examples": examples[:18],
+        }
+
+    # ---- sections added in v0.4 ------------------------------------------------
+    def _network(self) -> dict:
+        """What the network costs each agent. If it grows with the number of agents, the design does not scale."""
+        def spread(values: list[float]) -> dict:
+            v = sorted(values)
+            return {"mean": round(statistics.fmean(v), 1), "median": round(statistics.median(v), 1),
+                    "max": round(v[-1], 1)} if v else {}
+
+        per_role: dict[str, list[AgoraAgent]] = defaultdict(list)
+        for a in self.agents:
+            role = self.buyer_role.get(a.did) or self.meta.get(a.did, {}).get("role") or a.role
+            per_role[role].append(a)
+        n = max(1, len(self.agents) * len(self.rounds))
+        sent = sum(a.count("a2a_sent") for a in self.agents)
+        size = sum(a.client.bytes_sent + a.client.bytes_received for a in self.agents)
+        return {
+            "a2a_messages_per_agent_round": round(sent / n, 2),
+            "kilobytes_per_agent_round": round(size / n / 1000, 1), "megabytes": round(size / 1e6, 1),
+            "signatures_checked_per_agent_round": round(crypto.STATS["checked"] / n, 1),
+            "distinct_objects": len(object_store.SHARED._items),
+            "objects_held": spread([sum(a.store._count.values()) for a in self.agents]),
+            "objects_held_by_role": {r: round(statistics.fmean(sum(a.store._count.values()) for a in xs), 1)
+                                     for r, xs in sorted(per_role.items())},
+            "peers": spread([len(a.peers) for a in self.agents]),
+            "gossip_objects_received_per_agent": round(sum(a.count("gossip_objects_received") for a in self.agents)
+                                                       / max(1, len(self.agents)), 1),
         }
 
     # ---- sections added in v0.3 ------------------------------------------------
@@ -1150,6 +1184,7 @@ class World:
         await self.http.aclose()
         clock.set_clock(clock.Clock())
         ids.seed(None)
+        object_store.SHARED = object_store._Shared()
 
 
 def _sum_by(rows: list[dict], key: str, value: str) -> dict:

@@ -19,7 +19,7 @@ def test_a_recommendation_at_the_depth_limit_stops_instead_of_ending_the_tick():
         tok = await shop.produce("coffee")
         offer = verify_offer(tok)
         last, nxt = people[-2], people[-1]           # the agent holding the recommendation, and a friend who wants it
-        assert await last.befriend(nxt.did, nxt.rpc_url) and await nxt.befriend(last.did, last.rpc_url)
+        assert await nxt.accept_invite(last.invite())
         await nxt.share_card()
 
         def chain(n):                                # a recommendation that has gone through n agents

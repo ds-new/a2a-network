@@ -22,7 +22,7 @@ class A2AClient:
                  extensions: list[str] | tuple[str, ...] = ()):
         self.http = http or httpx.AsyncClient(timeout=timeout, trust_env=False)
         self.extensions = list(extensions)
-        self.cards: dict[str, dict] = {}
+        self.bytes_sent = self.bytes_received = 0
 
     async def aclose(self) -> None:
         await self.http.aclose()
@@ -40,12 +40,19 @@ class A2AClient:
         card = resp.json()
         if verify:
             verify_agent_card(card, expected_did)
-        self.cards[base_url] = card
         return card
 
-    async def call(self, rpc_url: str, method: str, params: dict, *, extensions: list[str] | None = None) -> Any:
+    async def call(self, rpc_url: str, method: str, params: dict, *, extensions: list[str] | None = None,
+                   auth: str | None = None) -> Any:
+        """``auth``: the Authorization header, for agents that show a task only to the one it belongs to."""
         payload = {"jsonrpc": "2.0", "id": next(_ids), "method": method, "params": params}
-        resp = await self.http.post(rpc_url, content=json.dumps(payload), headers=self._headers(extensions))
+        headers = self._headers(extensions)
+        if auth:
+            headers["Authorization"] = auth
+        content = json.dumps(payload).encode()
+        resp = await self.http.post(rpc_url, content=content, headers=headers)
+        self.bytes_sent += len(content)
+        self.bytes_received += len(resp.content)
         resp.raise_for_status()
         body = resp.json()
         if "error" in body:
@@ -66,21 +73,25 @@ class A2AClient:
             raise InvalidAgentResponseError("SendMessageResponse must contain task or message")
         return result
 
-    async def get_task(self, rpc_url: str, task_id: str, history_length: int | None = None) -> dict:
+    async def get_task(self, rpc_url: str, task_id: str, history_length: int | None = None, *,
+                       auth: str | None = None) -> dict:
         params: dict = {"id": task_id}
         if history_length is not None:
             params["historyLength"] = history_length
-        return await self.call(rpc_url, "GetTask", params)
+        return await self.call(rpc_url, "GetTask", params, auth=auth)
 
-    async def list_tasks(self, rpc_url: str, **filters: Any) -> dict:
-        return await self.call(rpc_url, "ListTasks", filters)
+    async def list_tasks(self, rpc_url: str, *, auth: str | None = None, **filters: Any) -> dict:
+        return await self.call(rpc_url, "ListTasks", filters, auth=auth)
 
-    async def cancel_task(self, rpc_url: str, task_id: str) -> dict:
-        return await self.call(rpc_url, "CancelTask", {"id": task_id})
+    async def cancel_task(self, rpc_url: str, task_id: str, *, auth: str | None = None) -> dict:
+        return await self.call(rpc_url, "CancelTask", {"id": task_id}, auth=auth)
 
-    async def _sse(self, rpc_url: str, method: str, params: dict, extensions: list[str] | None) -> AsyncIterator[dict]:
+    async def _sse(self, rpc_url: str, method: str, params: dict, extensions: list[str] | None,
+                   auth: str | None = None) -> AsyncIterator[dict]:
         payload = {"jsonrpc": "2.0", "id": next(_ids), "method": method, "params": params}
         headers = {**self._headers(extensions), "Accept": "text/event-stream"}
+        if auth:
+            headers["Authorization"] = auth
         async with self.http.stream("POST", rpc_url, content=json.dumps(payload), headers=headers) as resp:
             resp.raise_for_status()
             if not resp.headers.get("content-type", "").startswith("text/event-stream"):
@@ -97,8 +108,8 @@ class A2AClient:
     def stream_message(self, rpc_url: str, message: dict, *, extensions: list[str] | None = None) -> AsyncIterator[dict]:
         return self._sse(rpc_url, "SendStreamingMessage", {"message": message}, extensions)
 
-    def subscribe_task(self, rpc_url: str, task_id: str) -> AsyncIterator[dict]:
-        return self._sse(rpc_url, "SubscribeToTask", {"id": task_id}, None)
+    def subscribe_task(self, rpc_url: str, task_id: str, *, auth: str | None = None) -> AsyncIterator[dict]:
+        return self._sse(rpc_url, "SubscribeToTask", {"id": task_id}, None, auth)
 
     @staticmethod
     def rpc_url_of(card: dict) -> str:

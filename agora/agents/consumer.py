@@ -23,6 +23,7 @@ sellers for their price before committing to one (``buy_best``).
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, field
@@ -36,7 +37,7 @@ from ..a2a.types import A2AError, TaskState, find_data
 from ..crypto import KeyPair, jws_decode_unverified
 from ..mind.brain import Decision, LLMBrain
 from ..mind.consumer_brain import ConsumerRuleBrain
-from ..mind.memory import Memory
+from ..mind.memory import Memory, Recent
 from ..mind.profile import UserProfile
 from ..mind.skills import SkillRegistry
 from ..protocol.mandates import (VCT_OPEN_CHECKOUT, VCT_OPEN_PAYMENT, MandateError, checkout_mandate,
@@ -50,6 +51,7 @@ from ..protocol.schema import (
     PHYSICAL,
     REASONS,
     ProtocolError,
+    card_price_cap,
     checkout_hash,
     endorsement_chain,
     make_endorsement,
@@ -65,15 +67,21 @@ from ..ranking.for_you import HISTORY_LEN, context_tokens, item_tokens
 from ..ranking.phoenix_lite import Example, PhoenixLite
 from ..ranking.pipeline import Candidate
 from ..ranking.retrieval import offer_text, text_vector
+from ..protocol.store import CORE_KINDS, EVIDENCE_KINDS, label_topic, topic
 from ..ranking.value_model import BINARY_ACTIONS, ValueModelWeights
 from ..ranking.visibility import default_rules
 from ..skills.market import consumer_base_skills, evidence_view
 from ..skills.x_stack import consumer_x_skills, hydrate
+from ..protocol.social import make_invite, new_code, verify_invite
 from .base import AgoraAgent, Peer, reply
+from .social import SocialLife, SocialPrefs
 
 POSITIVE_HISTORY = ("click", "favorite", "repost", "share", "follow_author", "inquire", "purchase", "reply")
 ACTIONS = {"accept", "reject", "buy", "intent", "subscribe", "block", "share_card", "noop"}
-FEEDBACK_SOURCES = {"cold", "subscribed", "intent", "producer-query"}
+PUSHED = {"cold", "subscribed", "intent"}           # how something a producer proposed is filed, by its grounds
+FEEDBACK_SOURCES = PUSHED | {"producer-query"}
+MAX_STRIKES = 3        # proposals without grounds before a sender's messages are turned away unread
+PRICE_SLACK = 1.25     # a proposal may be this far over the ceiling on the card (it may come down in negotiation)
 
 
 @dataclass
@@ -108,7 +116,7 @@ class ConsumerAgent(AgoraAgent):
                  principal_key: KeyPair | None = None, mandates: tuple[str, str] | None = None,
                  use_x_skills: bool = True, budget: float = 400.0, max_item_price: float = 150.0,
                  max_order_amount: float | None = None, checkout_items: list[dict] | None = None,
-                 reviewers: set[str] | None = None, **kw):
+                 reviewers: set[str] | None = None, social: SocialPrefs | None = None, **kw):
         """``mandates`` are the (open checkout, open payment) mandates the principal signed for this agent.
         ``principal_key`` is a shortcut for setups where the principal sits next to the agent: the two
         mandates are signed here, once, and the key is not kept. Either way the agent ends up holding two
@@ -127,25 +135,32 @@ class ConsumerAgent(AgoraAgent):
         self.first_seen: dict[str, str] = {}      # offer id -> how it first came to the agent's attention
         self.memory = Memory()
         self.queue: list[Candidate] = []
-        self.inbox: list[Candidate] = []          # everything ever received (read by the x_for_you skill)
+        self.max_queue = 400                      # undecided items kept between two ticks
+        self.inbox: deque[Candidate] = deque(maxlen=300)    # what was received lately (read by the x_for_you skill)
+        self._strikes: dict[str, int] = {}        # sender -> proposals it made without grounds (oldest forgotten first)
+        self._told_blocked: dict[str, int] = {}   # producer -> day it was last told that it is blocked
         self.friends: dict[str, str] = {}
         self.friend_cards: dict[str, dict] = {}
         self.subscriptions: dict[str, str] = {}
         self.producer_urls: dict[str, str] = {}
         self.blocked: set[str] = set()
         self.muted_keywords: list[str] = []
-        self.my_intents: set[str] = set()
         self.daily: Counter = Counter()
         self.decision_log: deque = deque(maxlen=1000)
+        self.record_ttl_s = 3 * 3600.0            # how long an escrow's word about a seller is taken as current
+        self.decoys: list[str] = []               # topics carried so that peers cannot tell which ones matter
+        self._explore_day, self._explore_topic = -1, ""
+        self.asked_around: dict[str, float] = {}  # category -> when peers were last asked what is on offer in it
         self._card_snapshot: dict[str, float] | None = None
-        self._tv: dict[str, np.ndarray] = {}
         # resources the X skills work with (only touched through skills)
-        self.model = PhoenixLite(seed=kw.get("rng_seed", 0))
+        self._model: PhoenixLite | None = None   # 2.4 MB of weights: made when something first ranks with it
+        self._model_seed = kw.get("rng_seed", 0)
         self.weights = ValueModelWeights()
         self.visibility_rules = default_rules()
         self.history: list[tuple[list[str], str]] = []
         self.examples: list[Example] = []
-        self.served: set[str] = set()
+        self._examples_seen = 0
+        self.served = Recent()
         self.rank_mode = "phoenix"
         self.skills = SkillRegistry()
         self.skills.add(*consumer_base_skills())
@@ -164,8 +179,13 @@ class ConsumerAgent(AgoraAgent):
         self.grant(*mandates)
         self.handlers.update({
             "agora.proposal": self.on_proposal, "agora.recommend": self.on_recommend, "agora.query": self.on_query,
-            "agora.interest.share": self.on_interest_share, "agora.friend": self.on_friend,
+            "agora.interest.share": self.on_interest_share, "agora.friend.join": self.on_join,
+            "agora.friend.end": self.on_friend_end,
         })
+        self.invites: dict[str, float] = {}       # code -> until when it can be used, for invites handed out by the principal
+        self.social: SocialLife | None = None     # meeting people the principal does not know yet: off unless switched on
+        if social is not None:
+            self.social = SocialLife(self, social)
 
     def grant(self, open_checkout: str, open_payment: str) -> None:
         """Take (or renew) the standing mandates. Both must be signed by one principal for this agent."""
@@ -178,7 +198,99 @@ class ConsumerAgent(AgoraAgent):
     def card_skills(self):
         return super().card_skills() + BUY_CARD_SKILLS
 
+    # ------------------------------------------------------------ what this agent carries
+    def own_topics(self) -> set[str] | None:
+        """What the principal cares about: the categories on the interest card, what is needed right now, one
+        unfamiliar category a day to explore, and the labels of the labelers it chose.
+
+        Peers see this list, so it follows the disclosure level. "public": as it is. "subscribers": three
+        categories that mean nothing are always mixed in (always the same three: decoys that changed would
+        give themselves away). "private": everything is carried, which says nothing and costs storage."""
+        prof = self.profile
+        if prof.disclosure == "private" and not prof.trade:
+            return None
+        out = {topic(c, prof.trade) for c in prof.card_categories()}
+        for n in prof.open_needs():
+            out.add(topic(n.category, True))
+            if n.purpose != "input":
+                out.add(topic(n.category))
+        out |= {label_topic(d) for d in self.labelers}
+        if self.social is not None:
+            out.add(self.social.topic())
+        if prof.explore:
+            out |= self._unfamiliar_topic()
+        if prof.disclosure == "subscribers":
+            out |= self._decoys()
+        return out
+
+    def _open_topics(self) -> list[str]:
+        """Topics heard of that have nothing to do with the principal as far as it said."""
+        prof = self.profile
+        return [t for t in self.known_topics if not t.startswith(("trade/", "social/")) and t not in prof.dislikes
+                and prof.like(t) < 0.3]
+
+    def _unfamiliar_topic(self) -> set[str]:
+        day = int(clock.now() // 86400)
+        if self._explore_day != day:
+            pool = sorted(t for t in self._open_topics() if self.memory.categories[t]["shown"] < 2)
+            if not pool:
+                return set()
+            self._explore_day, self._explore_topic = day, pool[text_seed(f"{self.did}/{day}") % len(pool)]
+        return {self._explore_topic}
+
+    def _decoys(self, n: int = 3) -> set[str]:
+        if len(self.decoys) < n:
+            pool = sorted((t for t in self._open_topics() if t not in self.decoys),
+                          key=lambda t: text_seed(f"{self.did}/decoy/{t}"))
+            self.decoys += pool[: n - len(self.decoys)]
+        return set(self.decoys)
+
+    def own_kinds(self) -> frozenset:
+        # whoever ranks sellers by the graph of who bought from whom needs that graph
+        return CORE_KINDS | (EVIDENCE_KINDS if self.skills.has("x_reputation") else frozenset())
+
+    def knows(self, did: str) -> bool:
+        return (super().knows(did) or did in self.subscriptions or did in self.friends
+                or (self.memory.producers.get(did) or {}).get("bought_ok", 0) > 0
+                or self.store.merchant_stats(did)["buyers"] > 0)
+
+    def housekeeping(self) -> None:
+        super().housekeeping()
+        busy = {o["producer"] for o in self.open_orders.values()} | set(self.subscriptions)
+        self.memory.forget_strangers(busy.__contains__)
+        if len(self.producer_urls) > 6000:
+            for did in [d for d in self.producer_urls if d not in busy and d not in self.memory.producers][:3000]:
+                del self.producer_urls[did]
+        del self.history[:-1000], self.examples[:-400]
+        needs = self.profile.needs
+        if len(needs) > 300:   # needs that are over: the last couple of hundred are plenty
+            over = [n for n in needs if n.status in ("satisfied", "expired")][:-200]
+            gone = {n.need_id for n in over}
+            self.profile.needs = [n for n in needs if n.need_id not in gone]
+
+    async def refresh_records(self, dids: list[str]) -> None:
+        """What do the escrows we pay through say about these sellers? Asked before relying on them, and
+        again when the last answer is older than a tick or two."""
+        now = clock.now()
+        for escrow in self.escrows.values():
+            old = [d for d in dids if self.store.record_age(d, escrow.did, now) > self.record_ttl_s]
+            for i in range(0, len(old), 100):
+                try:
+                    res = await self.send(escrow.rpc_url, {"type": "agora.record", "sellers": old[i:i + 100]})
+                    d = self.status_data(res, "agora.records") or {}
+                    if not self.store.add_record(d.get("record", ""), escrow.did):
+                        self.metrics.inc("records_refused")
+                except Exception:  # noqa: BLE001  not reachable: what is known locally has to do
+                    self.metrics.inc("records_failed")
+            self.metrics.inc("records_asked", 1 if old else 0)
+
     # ------------------------------------------------------------ compat for X skills
+    @property
+    def model(self) -> PhoenixLite:
+        if self._model is None:
+            self._model = PhoenixLite(seed=self._model_seed)
+        return self._model
+
     @property
     def following(self) -> set[str]:
         return set(self.subscriptions) | set(self.friends)
@@ -197,10 +309,7 @@ class ConsumerAgent(AgoraAgent):
                 for n in self.profile.open_needs()]
 
     def text_vec(self, offer_id: str, offer: dict) -> np.ndarray:
-        v = self._tv.get(offer_id)
-        if v is None:
-            v = self._tv[offer_id] = text_vector(offer_text(offer))
-        return v
+        return text_vector(offer_text(offer))
 
     # ------------------------------------------------------------ inbound
     def _feedback_now(self, producer: str, offer_id: str, reason: str) -> dict:
@@ -217,7 +326,73 @@ class ConsumerAgent(AgoraAgent):
             raise ProtocolError(f"{kind}: wrong signer, wrong recipient or replayed")
         return p
 
+    def _turned_away(self, producer: str, day: int) -> bool:
+        """Is this a sender whose messages are not even read? One that kept approaching without grounds, or
+        a blocked one that has been told so today. Decided from the name the message claims, before any
+        signature is checked: claiming to be a sender that is turned away gains nobody anything."""
+        return (self._strikes.get(producer, 0) >= MAX_STRIKES
+                or (producer in self.blocked and self._told_blocked.get(producer) == day))
+
+    def _strike(self, producer: str) -> None:
+        n = self._strikes.pop(producer, 0) + 1
+        if len(self._strikes) >= 4096:   # identities are free: remember the recent offenders, not all of them
+            self._strikes.pop(next(iter(self._strikes)))
+        self._strikes[producer] = n
+        self.metrics.inc("proposals_without_grounds")
+
+    def _check_grounds(self, sig: dict, token, offer: dict) -> tuple[str, str | None]:
+        """On what grounds does this producer approach us with this offer?
+
+        It has to name something we signed ourselves: an interest card of ours that lists the category, an
+        intent of ours for this kind of thing, or our subscription to it. Everything is checked against our
+        own signature and our own records, so there is nobody to ask and nothing a sender can stage.
+        Returns (how the item is filed, why it is refused or None)."""
+        producer, now = offer["producer"], clock.now()
+        g = sig.get("grounds")
+        g = g if isinstance(g, dict) else {}
+        kind, cat = offer["kind"], offer["category"]
+        if g.get("type") == "follow":
+            # not a strike: a producer may not know yet that we stopped following it
+            return "subscribed", None if producer in self.subscriptions else "unsolicited"
+        if g.get("type") == "intent":
+            try:
+                it = verify_intent(token)
+            except Exception:  # noqa: BLE001
+                it = {}
+            if it.get("consumer") != self.did or it["intentId"] != g.get("id") or (it["kind"], it["category"]) != (kind, cat):
+                self._strike(producer)
+                return "intent", "unsolicited"
+            wanted = any(n.intent_token == token and n.is_open(now) for n in self.profile.needs)
+            return "intent", None if wanted and it["expiresAt"] >= now else "need-closed"
+        try:
+            card = verify_interest_card(token) if g.get("type") == "card" else {}
+        except Exception:  # noqa: BLE001
+            card = {}
+        if (card.get("agent") != self.did or card["cardId"] != g.get("id") or kind not in card["kinds"]
+                or cat not in card["categories"] or (offer.get("trade") and not card.get("trade"))
+                or (card["disclosure"] != "public" and producer not in self.subscriptions)):   # it was not given to them
+            self._strike(producer)
+            return "cold", "unsolicited"
+        if card["expiresAt"] < now or self.profile.disclosure == "private":   # true once, not any more: no strike
+            return "cold", "unsolicited"
+        cap = card_price_cap(card, kind, cat)
+        why = ("disliked-category" if cat in self.profile.dislikes else
+               "min-quantity" if offer.get("minQuantity", 1) > card.get("maxQuantity", 1) else
+               "not-shippable" if kind == PHYSICAL and self.region not in offer["shipping"]["regions"] else
+               "too-expensive" if cap is not None and offer["price"]["amount"] > PRICE_SLACK * cap else None)
+        return "subscribed" if producer in self.subscriptions else "cold", why
+
     async def on_proposal(self, ctx, data, handle):
+        """A producer's agent proposes something. What comes in without grounds, over a limit or twice is
+        answered here and never reaches the brain, the statistics or the principal's attention."""
+        day = int(clock.now() // 86400)
+        try:
+            claimed = jws_decode_unverified(data["offer"])[1].get("producer")
+        except Exception:  # noqa: BLE001
+            claimed = None
+        if isinstance(claimed, str) and self._turned_away(claimed, day):
+            self.metrics.inc("proposals_unread")
+            return reply({"type": "agora.proposal.ack", "queued": False})
         offer = verify_offer(data["offer"])
         producer, oid = offer["producer"], offer["offerId"]
         if producer == self.did:
@@ -226,23 +401,28 @@ class ConsumerAgent(AgoraAgent):
         if sig.get("offerId") != oid:
             raise ProtocolError("proposal signed for a different offer")
         self.metrics.inc("proposals_received")
-        self.producer_urls.setdefault(producer, offer["producerUrl"])
-        for_intent = sig.get("intentId") in self.my_intents
         if producer in self.blocked:
+            if len(self._told_blocked) > 4096:
+                self._told_blocked = {d: t for d, t in self._told_blocked.items() if t == day}
+            self._told_blocked[producer] = day
             return self._feedback_now(producer, oid, "blocked")
-        if not for_intent and producer not in self.subscriptions and self.profile.disclosure == "private":
-            return self._feedback_now(producer, oid, "unsolicited")
-        day = int(clock.now() // 86400)
-        if not for_intent and self.daily[(producer, day)] >= self.profile.max_per_producer_per_day:
+        source, why = self._check_grounds(sig, data.get("grounds"), offer)
+        if why is not None:
+            return self._feedback_now(producer, oid, why)
+        self.producer_urls.setdefault(producer, offer["producerUrl"])
+        if source != "intent" and self.daily[(producer, day)] >= self.profile.max_per_producer_per_day:
             return self._feedback_now(producer, oid, "rate-limit")
         if oid in self.memory.decided or any(c.offer_id == oid for c in self.queue):
             return self._feedback_now(producer, oid, "duplicate")
+        if len(self.queue) >= self.max_queue:
+            return self._feedback_now(producer, oid, "attention-budget")   # more came in than a tick can weigh
+        if len(self.daily) > 4096:
+            self.daily = Counter({k: n for k, n in self.daily.items() if k[1] == day})
         self.daily[(producer, day)] += 1
         self.memory.producers[producer]["proposed"] += 1
         await self.ingest([data["offer"]])
-        source = "intent" if for_intent else "subscribed" if producer in self.subscriptions else "cold"
         c = Candidate(oid, data["offer"], offer, source, in_network=producer in self.subscriptions,
-                      meta={"from": producer, "pitch": str(sig.get("pitch", ""))[:240], "intentId": sig.get("intentId")})
+                      meta={"from": producer, "pitch": str(sig.get("pitch", ""))[:240]})
         self.first_seen.setdefault(oid, source)
         self.queue.append(c)
         self.inbox.append(c)
@@ -300,22 +480,76 @@ class ConsumerAgent(AgoraAgent):
             self.friend_cards[card["agent"]] = card
         return reply({"type": "agora.ack", "accepted": ok})
 
-    async def on_friend(self, ctx, data, handle):
-        instr = self._addressed(data["instruction"], "agora.friend")
-        self.friends[instr["by"]] = instr["rpcUrl"]  # the principal's policy decides; the simulation accepts
-        return reply({"type": "agora.friend.ok"})
+    # ------------------------------------------------------------ friends
+    #
+    # A friend's agent may ask what our principal liked, and may recommend things past the daily limits. So
+    # nobody becomes a friend by saying so (in v0.3 anyone could): either the principal handed them an
+    # invite, or both principals agreed through the social drive (agents/social.py).
+
+    def invite(self, ttl_s: float = 7 * 86400.0) -> str:
+        """A friendship offered to whoever presents this, once. The principal gives it to someone they know,
+        in person or over any channel the two of them use."""
+        code, now = new_code(), clock.now()
+        self.invites = {c: t for c, t in self.invites.items() if t > now}
+        self.invites[code] = now + ttl_s
+        return make_invite(self.key, agent_url=self.rpc_url, code=code, ttl_s=ttl_s)
+
+    async def accept_invite(self, token: str) -> bool:
+        """Our principal was given this invite and wants to take it up."""
+        inv = verify_invite(token)
+        if inv["agent"] == self.did:
+            return False
+        ask = sign_instruction(self.key, {"type": "agora.friend.join", "target": inv["agent"], "code": inv["code"],
+                                          "rpcUrl": self.rpc_url})
+        res = await self._push(inv["agentUrl"], {"type": "agora.friend.join", "join": ask, "card": self._friends_card()})
+        ok = self.status_data(res, "agora.friend.ok") if res is not None else None
+        if ok is None:
+            return False
+        self.new_friend(inv["agent"], inv["agentUrl"], ok.get("card"))
+        return True
+
+    async def on_join(self, ctx, data, handle):
+        ask = self._addressed(data["join"], "agora.friend.join")
+        until = self.invites.pop(ask.get("code"), 0.0)     # an invite works once
+        if until < clock.now() or not isinstance(ask.get("rpcUrl"), str):
+            raise ProtocolError("this invite is unknown, used or expired")
+        self.new_friend(ask["by"], ask["rpcUrl"], data.get("card"))
+        return reply({"type": "agora.friend.ok", "card": self._friends_card()})
+
+    def _friends_card(self) -> str | None:
+        """What a friend's agent gets so that it knows what to pass on to us (nothing, for a private principal)."""
+        return self.profile.interest_card(self.key, self.rpc_url)
+
+    def new_friend(self, did: str, url: str, card=None) -> None:
+        self.friends[did] = url
+        try:
+            c = verify_interest_card(card) if card else None
+        except Exception:  # noqa: BLE001  a friend without a usable card is still a friend
+            c = None
+        if c is not None and c["agent"] == did:
+            self.friend_cards[did] = c
+
+    async def unfriend(self, did: str, *, block: bool = False) -> None:
+        """End it. They are told that it is over, not why; when they are blocked they are told nothing."""
+        url = self.friends.pop(did, None)
+        self.friend_cards.pop(did, None)
+        if self.social is not None:
+            self.social.contacts.pop(did, None)
+            if block:
+                self.social.block(did)
+        if url and not block:
+            await self._push(url, {"type": "agora.friend.end",
+                                   "end": sign_instruction(self.key, {"type": "agora.friend.end", "target": did})})
+
+    async def on_friend_end(self, ctx, data, handle):
+        who = self._addressed(data["end"], "agora.friend.end")["by"]
+        self.friends.pop(who, None)
+        self.friend_cards.pop(who, None)
+        if self.social is not None:
+            self.social.contacts.pop(who, None)
+        return reply({"type": "agora.ack"})
 
     # ------------------------------------------------------------ relationships
-    async def befriend(self, did: str, rpc_url: str) -> bool:
-        instr = sign_instruction(self.key, {"type": "agora.friend", "target": did, "rpcUrl": self.rpc_url})
-        try:
-            res = await self.send(rpc_url, {"type": "agora.friend", "instruction": instr})
-        except Exception:  # noqa: BLE001
-            return False
-        if self.status_data(res, "agora.friend.ok") is None:
-            return False
-        self.friends[did] = rpc_url
-        return True
 
     async def subscribe(self, did: str) -> bool:
         url = self.producer_urls.get(did)
@@ -392,9 +626,8 @@ class ConsumerAgent(AgoraAgent):
     async def publish_intent(self, need) -> str:
         token = make_intent(self.key, consumer_url=self.rpc_url, text=need.text, kind=need.kind,
                             category=need.category, max_price=need.max_price, quantity=need.quantity,
-                            region=self.profile.region)
+                            region=self.profile.region, trade=need.purpose == "input" or self.profile.trade)
         need.intent_token = token
-        self.my_intents.add(verify_intent(token)["intentId"])
         await self.ingest([token])
         await asyncio.gather(*(self._push(u, {"type": "agora.intent.push", "intent": token})
                                for u in self.subscriptions.values()))
@@ -411,6 +644,7 @@ class ConsumerAgent(AgoraAgent):
 
     # ------------------------------------------------------------ one tick
     async def step(self) -> dict:
+        self.housekeeping()
         now = clock.now()
         items = [c for c in self.queue if c.offer["expiresAt"] >= now and c.offer_id not in self.memory.decided]
         self.queue = []
@@ -421,7 +655,10 @@ class ConsumerAgent(AgoraAgent):
         if len(self.first_seen) > 6000:  # a long-running agent forgets the oldest
             for oid in list(self.first_seen)[:2000]:
                 del self.first_seen[oid]
-        return await self.act(decisions, obs)
+        report = await self.act(decisions, obs)
+        if self.social is not None:
+            report["social"] = await self.social.step()
+        return report
 
     async def act(self, decisions: list[Decision], obs: dict) -> dict:
         by_id: dict[str, Candidate] = {}
@@ -458,6 +695,13 @@ class ConsumerAgent(AgoraAgent):
                 report["reasons"].update(reasons)
                 if set(reasons) & {"unsafe", "blocked", "low-trust"}:
                     self.memory.unsafe.add(it.offer_id)
+                if reasons == ["attention-budget"] and it.source in PUSHED:
+                    # relevant, and others came first: that says something about how busy this principal is
+                    # and nothing about the sender. It must not count towards blocking it (v0.3 did count it,
+                    # and with a hundred agents that got dozens of honest sellers blocked)
+                    c = self.memory.producers[it.producer]
+                    c["proposed"] -= 1
+                    c["crowded"] += 1
                 if it.source in FEEDBACK_SOURCES:
                     feedback[it.offer["producerUrl"]].append(
                         make_feedback(self.key, to=it.producer, offer_id=it.offer_id, decision="reject", reasons=reasons))
@@ -620,11 +864,12 @@ class ConsumerAgent(AgoraAgent):
         if x:
             cand = [item_tokens(it.offer) + context_tokens(it) for it in items]
             self.examples.append(Example(user, hist, cand, labels, dwell))
+            self._examples_seen += 1
 
     def train(self, epochs: int = 2, window: int = 200) -> float | None:
         if not self.skills.has("x_rank") or not self.examples:
             return None
-        return self.model.train(self.examples[-window:], epochs=epochs, seed=len(self.examples))
+        return self.model.train(self.examples[-window:], epochs=epochs, seed=self._examples_seen)
 
     # ------------------------------------------------------------ LLM brain interface
     def llm_system_prompt(self) -> str:
@@ -691,9 +936,9 @@ class ConsumerAgent(AgoraAgent):
                       if d.action in ("accept", "buy") and d.target in by_id}.values())
         safety, trust = {}, {}
         if risky:
+            trust = await self.skills.call(self, "trust", items=risky)
             safety = await self.skills.call(self, "x_safety" if self.skills.has("x_safety") else "labels_check",
                                             items=risky)
-            trust = await self.skills.call(self, "trust", items=risky)
 
         def veto(d: Decision, why: str) -> None:
             self.metrics.inc("llm_vetoed")
@@ -1140,6 +1385,11 @@ class ConsumerAgent(AgoraAgent):
             m = self.memory.labs[lab]
             m["n"] += 1
             m["err"] += abs(score - own)
+
+
+def text_seed(text: str) -> int:
+    """A number that depends on nothing but the text (Python's own hash changes from process to process)."""
+    return int.from_bytes(hashlib.blake2b(text.encode(), digest_size=8).digest(), "big")
 
 
 def make_consumer_brain(llm: bool | None = None, **kw):

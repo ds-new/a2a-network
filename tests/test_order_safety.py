@@ -68,9 +68,25 @@ def test_a_stranger_who_knows_the_task_cannot_steer_end_or_read_someone_elses_or
             with pytest.raises(A2AError) as e:
                 await mallory.send(shop.rpc_url, body, task_id=tid)
             assert e.value.code == -32001      # for a stranger the task does not exist: nothing revealed, nothing changed
-        with pytest.raises(A2AError) as e:
-            await mallory.client.cancel_task(shop.rpc_url, tid)
-        assert e.value.code == -32002          # an owned task ends by its owner's signed step, not by CancelTask
+        # reading it takes the owner's signature too: a task holds the quotes and, at the end, what was bought
+        for auth in (None, "Bearer nonsense", mallory.read_auth(shop.did), alice.read_auth(mallory.did)):
+            with pytest.raises(A2AError) as e:
+                await mallory.client.get_task(shop.rpc_url, tid, auth=auth)
+            assert e.value.code == -32001
+            with pytest.raises(A2AError) as e:
+                await anext(mallory.client.subscribe_task(shop.rpc_url, tid, auth=auth))
+            assert e.value.code == -32001
+        mine, ctx = alice.read_auth(shop.did), shop.server.tasks[tid]["contextId"]
+        assert (await alice.client.get_task(shop.rpc_url, tid, auth=mine))["id"] == tid
+        with pytest.raises(A2AError):          # the header is good for one request: captured, it reads nothing
+            await mallory.client.get_task(shop.rpc_url, tid, auth=mine)
+        assert (await mallory.client.list_tasks(shop.rpc_url, contextId=ctx))["tasks"] == []
+        listed = await alice.client.list_tasks(shop.rpc_url, auth=alice.read_auth(shop.did), contextId=ctx)
+        assert [t["id"] for t in listed["tasks"]] == [tid]
+        for auth, code in ((None, -32001), (alice.read_auth(shop.did), -32002)):
+            with pytest.raises(A2AError) as e:
+                await mallory.client.cancel_task(shop.rpc_url, tid, auth=auth)
+            assert e.value.code == code        # an owned task ends by its owner's signed step, not by CancelTask
         # a step of hers that was captured on the wire cannot be sent a second time
         res = await alice._step(neg, "agora.accept", checkoutMandate=checkout_mandate(alice.key, neg["checkout"]),
                                 openCheckoutMandate=alice.open_checkout)
@@ -144,8 +160,8 @@ def test_an_order_paid_into_escrow_is_filled_even_if_the_seller_forgot_the_negot
                                             "openCheckoutMandate": open_checkout_mandate(key, key.did, line_items=[{"maxQuantity": 1}]),
                                             "signed": signed(key, shop.did, "agora.accept", task["id"])}, task_id=task["id"])
         assert neg["tid"] not in shop.negotiations and shop.metrics.counters["negotiations_evicted"] >= 4
-        # a negotiation the seller dropped is closed, not left open for ever: tasks and owner entries stay bounded
-        assert shop.server.tasks[neg["tid"]]["status"]["state"] == TaskState.REJECTED and neg["tid"] not in shop.task_owner
+        # a negotiation the seller dropped is closed, not left open for ever
+        assert shop.server.tasks[neg["tid"]]["status"]["state"] == TaskState.REJECTED
         assert sum(1 for t in shop.server.tasks.values() if t["status"]["state"] == TaskState.INPUT_REQUIRED) == 3
         eid, _, _ = await pay_into_escrow(w, alice, neg, accepted=False, tell=False)
         fulfil = await alice._tell_funded(neg["url"], neg["seller"], neg["tid"], eid, neg["checkout"])

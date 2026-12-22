@@ -9,8 +9,10 @@ An agent is an A2A v1.0 server plus client, with:
 
 from __future__ import annotations
 
+import base64
 import logging
 import random
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
@@ -24,10 +26,15 @@ from ..crypto import KeyPair, SignatureError
 from ..protocol.records import sign_instruction, verify_instruction
 from ..protocol.schema import (AGORA_EXTENSIONS, EXT_AGENTNET, EXT_GOSSIP, EXT_MANDATES, EXT_MARKET,
                                ProtocolError)
-from ..protocol.store import GOSSIP_KINDS, ObjectStore
+from ..protocol.store import CORE_KINDS, GOSSIP_KINDS, ObjectStore
 
 log = logging.getLogger("agora.agent")
 Handler = Callable[[RequestContext, dict, TaskHandle], Awaitable[dict | None]]
+
+
+EVERYTHING = None          # as a set of topics: all of them
+MAX_OBJECTS = 400          # objects taken from one gossip message
+MAX_HINTS = 2_000          # agents heard of and not contacted yet
 
 
 @dataclass
@@ -37,6 +44,39 @@ class Peer:
     rpc_url: str
     roles: list[str]
     name: str
+    topics: frozenset | None = frozenset()   # what it said it carries (None: everything)
+    pinned: bool = False                     # a service or someone the principal named: never dropped
+    fails: int = 0                           # times in a row it could not be reached
+
+    def overlap(self, topics: set[str] | None) -> int:
+        return overlap(self.topics, topics)
+
+
+def overlap(theirs: frozenset | None, ours: set[str] | frozenset | None) -> int:
+    """How much two agents have in common. One that says it carries everything counts as having one topic in
+    common, not all of them: the claim is free, and it must not put its author first in every list."""
+    if theirs is None or ours is None:
+        return 1 if (theirs is None or theirs) and (ours is None or ours) else 0
+    return len(theirs & ours)
+
+
+def read_floors(want) -> dict[tuple[str, str], float]:
+    """From which date on another agent still takes objects of a class on a topic. Hostile input."""
+    rows = want.get("since") if isinstance(want, dict) else None
+    return {(r[0], r[1]): float(r[2]) for r in (rows[:400] if isinstance(rows, list) else [])
+            if isinstance(r, list) and len(r) == 3 and isinstance(r[0], str) and isinstance(r[1], str)
+            and isinstance(r[2], (int, float))}
+
+
+def read_want(want) -> tuple[frozenset | None, frozenset]:
+    """What another agent says it carries: its topics (None: everything) and kinds of objects. Hostile input."""
+    want = want if isinstance(want, dict) else {}
+    t = want.get("topics")
+    topics = EVERYTHING if t == "*" else frozenset(x for x in t[:200] if isinstance(x, str) and len(x) <= 200) \
+        if isinstance(t, list) else frozenset()
+    kinds = want.get("kinds")
+    kinds = frozenset(k for k in kinds if k in GOSSIP_KINDS) if isinstance(kinds, list) else CORE_KINDS
+    return topics, kinds
 
 
 @dataclass
@@ -45,6 +85,10 @@ class Metrics:
 
     def inc(self, key: str, by: float = 1.0) -> None:
         self.counters[key] = self.counters.get(key, 0.0) + by
+
+
+def _host(url: str) -> str:
+    return url.split("//", 1)[-1].split("/", 1)[0].rsplit(":", 1)[0]
 
 
 def reply(data: dict, text: str | None = None) -> dict:
@@ -68,11 +112,20 @@ class AgoraAgent:
         self.port = port
         self.store = ObjectStore(trusted_escrows)
         self.peers: dict[str, Peer] = {}
+        self.max_peers = 60                       # peers kept, beyond the pinned ones
+        self.hints: OrderedDict[str, frozenset | None] = OrderedDict()   # base URL -> topics, of agents heard of
+        self.known_topics: OrderedDict[str, None] = OrderedDict()        # topics heard of (to explore, and to hide among)
+        self.carry: set[str] | None | str = "auto"   # topics to carry: worked out from what the agent does, or set by hand
+        self.max_peers_per_host: int | None = None   # a node on the open network sets this: many names, one machine
+        self.keep_tasks_s = 86400.0                  # how long a finished task can still be read
+        self.store.known = self.knows
         self.rng = random.Random(rng_seed)
+        self.net_rng = random.Random(f"{rng_seed}/net")   # whom to gossip with: must not shift the draws decisions are made with
         self.metrics = Metrics()
         self.client = A2AClient(http, extensions=AGORA_EXTENSIONS) if http is not None else A2AClient(
             extensions=AGORA_EXTENSIONS)
-        self.handlers: dict[str, Handler] = {"agora.gossip": self.on_gossip, "agora.hello": self.on_hello}
+        self.handlers: dict[str, Handler] = {"agora.gossip": self.on_gossip, "agora.gossip.push": self.on_gossip_push,
+                                             "agora.hello": self.on_hello, "agora.find": self.on_find}
         self._card = sign_agent_card(build_agent_card(
             name=f"{self.role}:{name}", description=self.description, url=self.rpc_url, version=__version__,
             provider={"organization": name, "url": self.base_url}, skills=self.card_skills(),
@@ -83,12 +136,16 @@ class AgoraAgent:
                 {"uri": EXT_GOSSIP, "description": "Peer exchange of cards and signed objects", "required": False},
                 {"uri": EXT_AGENTNET, "description": "Interest cards, proposals, feedback, queries, recommendations",
                  "required": False},
-            ]), self.key)
+            ],
+            security_schemes={"didSignature": {"httpAuthSecurityScheme": {
+                "scheme": "Bearer", "bearerFormat": "JWS",
+                "description": "An agora.read instruction signed with the caller's did:key and addressed to this "
+                               "agent. Only needed to read (GetTask, SubscribeToTask, ListTasks) a task that was "
+                               "opened with a signed request: such a task is shown to its owner alone."}}}), self.key)
         # this server holds tasks of many callers and authenticates none of them: no listing across callers
         self.server = A2AServer(lambda: self._card, self, supported_extensions=set(AGORA_EXTENSIONS),
-                                list_requires_context=True)
+                                list_requires_context=True, max_tasks=2_000)
         self._cache: dict[str, tuple[int, Any]] = {}
-        self._sent_upto: dict[tuple[str, str], int] = {}
         self._seen_nonces: dict[str, float] = {}
         self.task_owner: dict[str, str] = {}       # task id -> the agent that opened the task with a signed request
         self._checked_steps: dict[str, dict] = {}  # signed step (token) -> its payload, verified on arrival
@@ -150,11 +207,32 @@ class AgoraAgent:
     # ------------------------------------------------------------ whose task is it
     def own_task(self, task_id: str, owner: str) -> None:
         """From now on only ``owner`` can continue this task, and only with signed steps."""
-        if len(self.task_owner) > 20_000:   # forget tasks that are over
-            live = self.server.tasks
-            self.task_owner = {t: o for t, o in self.task_owner.items()
-                               if t in live and live[t]["status"]["state"] not in TaskState.TERMINAL}
         self.task_owner[task_id] = owner
+
+    def _forget_owners(self) -> None:
+        """Ownership lasts as long as the server remembers the task, finished ones included: a finished task
+        still holds what was delivered. (In place: the drives of one agent share the table.)"""
+        for tid in [t for t in self.task_owner if t not in self.server.tasks]:
+            del self.task_owner[tid]
+
+    def reader(self, headers: dict[str, str]) -> str | None:
+        """The agent that signed the request to read, if the request carries such a signature."""
+        scheme, _, token = headers.get("authorization", "").partition(" ")
+        if scheme.lower() != "bearer":
+            return None
+        try:
+            step = verify_instruction(token.strip(), "agora.read")
+        except Exception:  # noqa: BLE001
+            return None
+        return step["by"] if step.get("target") == self.did and self.fresh_nonce(step["nonce"]) else None
+
+    def may_read(self, task: dict, who: str | None) -> bool:
+        owner = self.task_owner.get(task["id"])
+        return owner is None or owner == who
+
+    def read_auth(self, target: str) -> str:
+        """The Authorization header with which this agent reads its own tasks at agent ``target``."""
+        return "Bearer " + sign_instruction(self.key, {"type": "agora.read", "target": target})
 
     def authorize(self, task: dict, message: dict) -> bool:
         """Asked by the A2A server before a message touches an existing task.
@@ -222,8 +300,13 @@ class AgoraAgent:
             return find_data(result["message"], type_)
         return find_data(result["task"]["status"].get("message"), type_)
 
-    async def discover(self, base_url: str) -> Peer | None:
-        if any(p.base_url == base_url for p in self.peers.values()) or base_url == self.base_url:
+    async def discover(self, base_url: str, *, pinned: bool = False) -> Peer | None:
+        said = self.hints.pop(base_url, frozenset())
+        if base_url == self.base_url:
+            return None
+        known = next((p for p in self.peers.values() if p.base_url == base_url), None)
+        if known is not None:
+            known.pinned = known.pinned or pinned
             return None
         try:
             card = await self.client.fetch_card(base_url)
@@ -238,9 +321,31 @@ class AgoraAgent:
         params = ext.get("params") or {}
         if params.get("did") != did:  # the card must be signed by the DID it claims
             return None
-        peer = Peer(did, base_url, A2AClient.rpc_url_of(card), list(params.get("roles", [])), card["name"])
-        self.peers[did] = peer
+        peer = Peer(did, base_url, A2AClient.rpc_url_of(card), list(params.get("roles", [])), card["name"],
+                    topics=said, pinned=pinned)
+        self._add_peer(peer)
         return peer
+
+    def knows(self, did: str) -> bool:
+        """Is this an agent we have a reason to keep the objects of when the store is full?"""
+        return did == self.did
+
+    def _add_peer(self, peer: Peer) -> None:
+        """Keep a peer. Beyond the limit one goes for it: among a few drawn at random, the one with the least
+        in common with us. Drawing at random keeps some distant peers, which is what holds the network
+        together; preferring overlap is what makes the topics we care about reach us fast."""
+        self.peers[peer.did] = peer
+        loose = [p for p in self.peers.values() if not p.pinned and p is not peer]
+        if self.max_peers_per_host is not None and not peer.pinned:
+            here = [p for p in loose if _host(p.base_url) == _host(peer.base_url)]
+            if len(here) >= self.max_peers_per_host:
+                del self.peers[self.net_rng.choice(here).did]
+                return
+        mine = self.topics() if len(loose) >= self.max_peers else None
+        while len(loose) >= self.max_peers:
+            out = min(self.net_rng.sample(loose, min(4, len(loose))), key=lambda p: (-p.fails, p.overlap(mine)))
+            loose.remove(out)
+            del self.peers[out.did]
 
     def ledgers(self) -> list[Metrics]:
         """Every counter set kept under this identity (an agent with two drives keeps one per drive)."""
@@ -252,67 +357,275 @@ class AgoraAgent:
     def peers_with_role(self, role: str) -> list[Peer]:
         return [p for p in self.peers.values() if role in p.roles]
 
+    # ------------------------------------------------------------ what this agent carries
+    def own_topics(self) -> set[str] | None:
+        """The topics this agent's own business is about. None: everything. A service agent carries nothing."""
+        return set()
+
+    def own_kinds(self) -> frozenset:
+        return CORE_KINDS
+
+    def topics(self) -> set[str] | None:
+        return self.own_topics() if self.carry == "auto" else self.carry   # type: ignore[return-value]
+
+    def _want(self) -> dict:
+        topics = self.topics()
+        out = {"topics": "*" if topics is None else sorted(topics), "kinds": sorted(self.own_kinds())}
+        full = [[t, cls, at] for (t, cls), at in self.store.floors.items() if topics is None or t in topics]
+        if full:
+            out["since"] = full
+        return out
+
+    def wanted(self) -> Callable[[str, tuple[str, ...]], bool]:
+        """Is an object of this kind, on these topics, one we carry?"""
+        mine, kinds = self.topics(), self.own_kinds()
+        return lambda kind, topics: kind in kinds and (mine is None or any(t in mine for t in topics))
+
     # ------------------------------------------------------------ gossip
-    def gossip_payload(self, peer_did: str | None = None, per_kind: int = 40) -> dict:
-        """Anti-entropy: send each peer only objects we have not sent it before (per-kind watermark)."""
-        objs: list[str] = []
-        for kind in GOSSIP_KINDS:
-            log_ids = self.store._log[kind]
-            key = (peer_did or "", kind)
-            start = self._sent_upto.get(key, max(0, len(log_ids) - per_kind))
-            end = min(len(log_ids), start + per_kind)
-            objs.extend(self.store.recent_tokens_range(kind, start, end))  # may skip non-shareable entries
-            self._sent_upto[key] = end  # advance past everything scanned, shared or not
-        peers = [p.base_url for p in self.rng.sample(list(self.peers.values()), min(12, len(self.peers)))]
-        return {"type": "agora.gossip", "from": self.did, "peers": peers + [self.base_url], "objects": objs}
+    #
+    # An exchange compares what two agents hold on the topics they care about, so nothing has to be
+    # remembered about earlier exchanges and nothing is sent that the other side has:
+    #
+    #   A -> B   what A carries, the names (8 bytes) of what it holds of that, a few peers B may like
+    #   B -> A   what A lacks, what B carries, the names of what it holds of that, a few peers A may like
+    #   A -> B   what B lacks, if anything
+    #
+    # You carry what you care about: an offer for coffee travels through the agents of those who like, make,
+    # test or trade coffee. Whoever needs something it has not been carrying asks for it (``agora.find``).
+
+    def _gossip(self, type_: str, theirs: frozenset | None) -> dict:
+        have = self.store.holdings(self.topics(), self.own_kinds())
+        return {"type": type_, "from": self.did, "base": self.base_url, "want": self._want(),
+                "have": base64.b64encode(have).decode("ascii"), "peers": self.introductions(theirs)}
+
+    def introductions(self, topics: frozenset | set | None, n: int = 12) -> list[dict]:
+        """Agents another agent may want to know, from those we know or have heard of: mostly ones that carry
+        its topics, and a few at random."""
+        pool = [(p.base_url, p.topics) for p in self.peers.values() if p.topics is None or p.topics]
+        heard = list(self.hints.items())
+        pool += heard if len(heard) <= 200 else self.net_rng.sample(heard, 200)
+        self.net_rng.shuffle(pool)
+        close = sorted((x for x in pool if overlap(x[1], topics) > 0), key=lambda x: -min(3, overlap(x[1], topics)))[: n - 4]
+        some = [x for x in pool if x not in close][: n - len(close)]
+        return [{"base": base, "topics": "*" if t is None else sorted(t)[:60]} for base, t in close + some]
+
+    def hear_of(self, introductions) -> None:
+        """Agents mentioned by others. Only a hint: an agent is known once its signed card has been read."""
+        have = {p.base_url for p in self.peers.values()}
+        for i in introductions[:40] if isinstance(introductions, list) else []:
+            i = {"base": i, "topics": []} if isinstance(i, str) else i if isinstance(i, dict) else {}
+            base = i.get("base")
+            if not isinstance(base, str) or len(base) > 500 or base == self.base_url or base in have:
+                continue
+            topics, _ = read_want(i)
+            self.hints.pop(base, None)
+            self.hints[base] = topics
+            for t in topics or ():
+                self._hear_of_topic(t)
+        while len(self.hints) > MAX_HINTS:
+            self.hints.popitem(last=False)
+
+    def _hear_of_topic(self, t: str) -> None:
+        if t not in self.known_topics and not t.startswith("labels:"):
+            self.known_topics[t] = None
+            if len(self.known_topics) > 1000:
+                self.known_topics.popitem(last=False)
+
+    def _introduced(self, data: dict) -> None:
+        """Someone wrote to us and says who it is and what it carries. The message is not signed, so this is a
+        hint like any other: it does not change what we know of a peer from our own exchanges with it."""
+        topics, _ = read_want(data.get("want"))
+        p = self.peers.get(data.get("from")) if isinstance(data.get("from"), str) else None
+        if p is None:
+            self.hear_of([{"base": data.get("base"), "topics": "*" if topics is None else list(topics)}])
+        elif p.topics is not None and not p.topics:
+            p.topics = topics
 
     async def ingest(self, tokens: list[str]) -> int:
+        """Objects this agent asked for or made itself: kept whatever they are about."""
+        return await self._take_in(tokens, None)
+
+    async def take_gossip(self, tokens) -> int:
+        """Objects another agent sent along: only what is on our topics, and not more than a message's worth."""
+        tokens = [t for t in tokens[:MAX_OBJECTS] if isinstance(t, str)] if isinstance(tokens, list) else []
+        self.metrics.inc("gossip_objects_received", len(tokens))
+        return await self._take_in(tokens, self.wanted())
+
+    async def _take_in(self, tokens: list[str], wanted) -> int:
         new = 0
         for t in tokens:
-            res = self.store.add(t)
+            res = self.store.add(t, wanted)
             if res is not None:
                 new += 1
+                self.on_stored(t)
                 await self.on_new_object(*res)
         return new
+
+    def on_stored(self, token: str) -> None:
+        """Hook: an object entered the store (a node writes it to disk)."""
 
     async def on_new_object(self, kind: str, payload: dict) -> None:
         """Hook for subclasses (e.g. producers react to new intents)."""
 
-    async def learn_peers(self, base_urls: list[str], limit: int = 4) -> None:
+    async def learn_peers(self, base_urls: list[str], limit: int = 4, *, pinned: bool = False) -> None:
         unknown = [u for u in base_urls if u != self.base_url and all(p.base_url != u for p in self.peers.values())]
         for u in unknown[:limit]:
+            await self.discover(u, pinned=pinned)
+
+    async def meet(self, limit: int = 2, per_topic: int = 4) -> None:
+        """Read the cards of a few agents we have heard of: first those that carry a topic for which we know
+        few peers, then any that has something in common with us, and one at random now and then."""
+        mine = self.topics()
+        if not self.hints or (mine is not None and not mine):
+            return
+        pool = list(self.hints.items())
+        self.net_rng.shuffle(pool)
+        thin: set[str] = set()
+        if mine is not None:
+            covered = [p.topics for p in self.peers.values()]
+            thin = {t for t in mine if sum(1 for c in covered if c is None or t in c) < per_topic}
+
+        def worth(item) -> tuple:   # capped: a long list of topics is easily claimed
+            return min(2, overlap(item[1], thin)), min(2, overlap(item[1], mine))
+        ranked = sorted(pool, key=worth, reverse=True)
+        chosen = [u for u, t in ranked[:limit] if worth((u, t)) > (0, 0)]
+        if not chosen or (self.net_rng.random() < 0.2 and len(self.peers) < self.max_peers):
+            chosen = (chosen + [pool[0][0]])[-limit:]
+        for u in chosen:
             await self.discover(u)
 
     async def on_gossip(self, ctx, data, handle):
-        await self.ingest(data.get("objects", []))
-        await self.learn_peers(data.get("peers", []), limit=2)
-        out = self.gossip_payload(data.get("from"))
-        out["type"] = "agora.gossip.reply"
+        topics, kinds = read_want(data.get("want"))
+        self._introduced(data)
+        self.hear_of(data.get("peers"))
+        out = self._gossip("agora.gossip.reply", topics)
+        out["objects"] = self.store.missing_from(self._names(data.get("have")), topics, kinds,
+                                                 floors=read_floors(data.get("want")))
         return reply(out)
 
+    async def on_gossip_push(self, ctx, data, handle):
+        await self.take_gossip(data.get("objects"))
+        return reply({"type": "agora.ack"})
+
+    @staticmethod
+    def _names(have) -> bytes:
+        if not isinstance(have, str) or len(have) > 400_000:
+            return b""
+        try:
+            return base64.b64decode(have, validate=True)
+        except ValueError:
+            return b""
+
+    async def on_find(self, ctx, data, handle):
+        """Someone looks for what is on offer on a topic: the offers and capability cards we hold on it (public
+        documents, all of them), and peers that carry it."""
+        t = data.get("topics")
+        t = [x for x in t[:4] if isinstance(x, str)] if isinstance(t, list) else []
+        self.metrics.inc("find_answered")
+        return reply({"type": "agora.found", "peers": self.introductions(frozenset(t), 8),
+                      "objects": self.store.missing_from(b"", t, ("offer", "capability"), limit=20, max_chars=120_000)})
+
     async def on_hello(self, ctx, data, handle):
-        await self.learn_peers([data.get("base", "")], limit=1)
-        return reply({"type": "agora.hello.reply", "did": self.did})
+        """Someone introduces itself: we remember what it carries and introduce it to others like it."""
+        out = {"type": "agora.hello.reply", "did": self.did, "want": self._want(),
+               "peers": self.introductions(read_want(data.get("want"))[0])}
+        self._introduced(data)
+        return reply(out)
+
+    def _partners(self, fanout: int) -> list[Peer]:
+        """With whom to compare notes: every other time someone with topics in common (the more, the
+        likelier), otherwise anyone who carries something. Service agents carry nothing and are skipped."""
+        mine = self.topics()
+        pool = [p for p in self.peers.values() if p.topics is None or p.topics] or list(self.peers.values())
+        chosen: list[Peer] = []
+        for i in range(min(fanout, len(pool))):
+            rest = [p for p in pool if p not in chosen]
+            close = [p for p in rest if p.overlap(mine) > 0]
+            if close and (i % 2 == 0 or self.net_rng.random() < 0.5):
+                chosen.append(self.net_rng.choices(close, weights=[p.overlap(mine) for p in close])[0])
+            else:
+                chosen.append(self.net_rng.choice(rest))
+        return chosen
 
     async def gossip_round(self, fanout: int = 2) -> None:
-        if not self.peers:
+        mine = self.topics()
+        if not self.peers or (mine is not None and not mine):
             return
-        for peer in self.rng.sample(list(self.peers.values()), min(fanout, len(self.peers))):
-            try:
-                res = await self.send(peer.rpc_url, self.gossip_payload(peer.did))
-                d = self.status_data(res, "agora.gossip.reply") or {}
-                await self.ingest(d.get("objects", []))
-                await self.learn_peers(d.get("peers", []))
-                self.metrics.inc("gossip_ok")
-            except Exception as exc:  # noqa: BLE001
-                self.metrics.inc("gossip_fail")
-                log.debug("gossip with %s failed: %s", peer.name, exc)
+        await self.meet()
+        for peer in self._partners(fanout):
+            await self.compare_notes(peer)
 
-    async def bootstrap(self, base_urls: list[str]) -> None:
+    async def compare_notes(self, peer: Peer) -> int:
+        """One exchange with one peer. Returns how many new objects it brought us."""
+        try:
+            res = await self.send(peer.rpc_url, self._gossip("agora.gossip", peer.topics))
+            d = self.status_data(res, "agora.gossip.reply")
+            if d is None:
+                raise ProtocolError("no gossip reply")
+            topics, kinds = read_want(d.get("want"))
+            peer.topics, peer.fails = topics, 0
+            for t in topics or ():
+                self._hear_of_topic(t)
+            refused = self.store.refused
+            new = await self.take_gossip(d.get("objects"))
+            self.hear_of(d.get("peers"))
+            lacks = self.store.missing_from(self._names(d.get("have")), topics, kinds, floors=read_floors(d.get("want")))
+            if lacks:
+                await self.send(peer.rpc_url, {"type": "agora.gossip.push", "from": self.did, "objects": lacks})
+            self.metrics.inc("gossip_ok")
+            if self.store.refused - refused >= 3 and not peer.pinned:
+                self.peers.pop(peer.did, None)   # it hands on things that are not valid objects
+                self.metrics.inc("peers_dropped_invalid")
+            return new
+        except Exception as exc:  # noqa: BLE001
+            self.metrics.inc("gossip_fail")
+            peer.fails += 1
+            if peer.fails >= 3 and not peer.pinned:
+                self.peers.pop(peer.did, None)
+                self.metrics.inc("peers_dropped_unreachable")
+            log.debug("gossip with %s failed: %s", peer.name, exc)
+            return 0
+
+    async def find(self, topics: set[str], ask: int = 3) -> int:
+        """Ask a few peers what is on offer on a topic, instead of waiting for it to come round."""
+        close = [p for p in self.peers.values() if p.topics is None or p.topics & topics]
+        far = [p for p in self.peers.values() if p not in close and p.topics]
+        self.net_rng.shuffle(close)
+        self.net_rng.shuffle(far)
+        new = 0
+        for p in (close + far)[:ask]:
+            try:
+                d = self.status_data(await self.send(p.rpc_url, {"type": "agora.find", "topics": sorted(topics)}),
+                                     "agora.found") or {}
+            except Exception:  # noqa: BLE001
+                p.fails += 1
+                continue
+            tokens = d.get("objects") if isinstance(d.get("objects"), list) else []
+            new += await self._take_in(tokens[:40], lambda kind, on: kind in ("offer", "capability") and not topics.isdisjoint(on))
+            self.hear_of(d.get("peers"))
+        self.metrics.inc("finds")
+        return new
+
+    async def bootstrap(self, base_urls: list[str], *, pinned: bool = False) -> None:
         for u in base_urls:
-            peer = await self.discover(u)
-            if peer is not None:
-                try:
-                    await self.send(peer.rpc_url, {"type": "agora.hello", "base": self.base_url})
-                except Exception:  # noqa: BLE001
-                    pass
+            await self.discover(u, pinned=pinned)
+            peer = next((p for p in self.peers.values() if p.base_url == u), None)
+            if peer is None:
+                continue
+            try:
+                res = await self.send(peer.rpc_url, {"type": "agora.hello", "from": self.did, "base": self.base_url,
+                                                     "want": self._want()})
+                d = self.status_data(res, "agora.hello.reply") or {}
+                peer.topics = read_want(d.get("want"))[0]
+                self.hear_of(d.get("peers"))
+            except Exception:  # noqa: BLE001
+                pass
+
+    # ------------------------------------------------------------ housekeeping
+    def housekeeping(self) -> None:
+        """Once per tick: forget what has expired. An agent runs for months; nothing may only ever grow."""
+        self.store.gc()
+        self.server.forget_finished(self.keep_tasks_s)
+        self._forget_owners()
+        if len(self._cache) > 64:
+            self._cache.clear()

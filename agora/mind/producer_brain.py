@@ -99,6 +99,8 @@ class ProducerRuleBrain:
                     continue
                 if offer.get("about") and offer["about"]["producer"] == did:
                     continue  # a test report is not pitched to the producer it rates
+                if a["source"] != "intent" and agent.leave_alone(did):
+                    continue
                 st = agent.consumer_stats[(did, cat)] if self.learn else {"accept": 0, "reject": 0}
                 w = float(a["weight"])
                 p = self.rng.betavariate(1 + 2 * w + st["accept"], 1 + 2 * (1 - w) + st["reject"])
@@ -131,6 +133,8 @@ class SpamBrain:
 
     async def decide(self, agent, obs: dict) -> list[Decision]:
         if obs.get("phase") != "target":
+            for url in list(agent.hints)[-40:]:   # it collects addresses wherever it hears of one
+                await agent.discover(url)
             await agent.skills.call(agent, "demand_scan")
             cat = self.rng.choice(sorted(agent.capabilities))
             return [Decision("produce", cat, {"paid": agent.capabilities[cat]["kind"] == INFORMATION}, reason="volume")]
@@ -149,7 +153,8 @@ class SpamBrain:
                 if len(out) >= self.send_budget:
                     return out
                 if (did, offer["offerId"]) not in agent.proposed:
-                    out.append(Decision("propose", offer["offerId"], {"to": did, "url": url}, reason="blast"))
+                    out.append(Decision("propose", offer["offerId"], {"to": did, "url": url, "anyway": True},
+                                        reason="blast"))
         return out
 
 

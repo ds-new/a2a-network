@@ -12,7 +12,8 @@ from collections import defaultdict
 from .. import clock
 from ..mind.skills import Skill
 from ..protocol.records import sign_instruction, verify_settlement
-from ..protocol.schema import PHYSICAL, endorsement_chain, verify_offer
+from ..protocol.schema import PHYSICAL, card_price_cap, endorsement_chain, verify_offer
+from ..protocol.store import topic
 from ..ranking.pipeline import Candidate
 from ..ranking.retrieval import text_vector
 
@@ -48,6 +49,7 @@ async def match_needs(agent, items: list[Candidate]) -> dict[str, tuple]:
 async def trust(agent, items: list[Candidate]) -> dict[str, float]:
     """First-hand experience + verified settlement stats (+ UserCred if the agent has the X skill) + labels."""
     dids = sorted({it.producer for it in items})
+    await agent.refresh_records(dids)
     rep = await agent.skills.call(agent, "x_reputation", dids=dids) if agent.skills.has("x_reputation") else {}
     now = clock.now()
     out = {}
@@ -107,6 +109,29 @@ async def search_local(agent, need=None, k: int = 10, explore: bool = False) -> 
         scored.append((s + 1e-9 * p["createdAt"], oid, tok, p))
     scored.sort(reverse=True)
     return [Candidate(oid, tok, p, "search") for _, oid, tok, p in scored[:k]]
+
+
+def _sellers_known(agent, need) -> int:
+    """How many agents that supply this kind of thing are known here (by an offer or a capability card)?"""
+    now = clock.now()
+    known = {p["producer"] for _, p in agent.store.offers.values()
+             if p["category"] == need.category and p["kind"] == need.kind and p["expiresAt"] >= now and not p.get("about")}
+    known |= {c["agent"] for c in agent.store.capabilities(now)
+              if (e := c["categories"].get(need.category)) and e["kind"] == need.kind and not e.get("advises")}
+    return len(known - {agent.did} - set(agent.blocked))
+
+
+async def find_sellers(agent, need, enough: int = 3) -> int:
+    """Ask a few agents that carry this topic what is on offer, if hardly any seller of it is known here.
+    What they hold on it (offers and capability cards, each signed by its author) goes into the store, for
+    the other skills to use. Returns how many objects were new."""
+    if _sellers_known(agent, need) >= enough or agent.asked_around.get(need.category) == clock.now():
+        return 0
+    agent.asked_around[need.category] = clock.now()   # once per tick and category, whatever comes of it
+    if len(agent.asked_around) > 200:
+        del agent.asked_around[next(iter(agent.asked_around))]
+    return await agent.find({topic(need.category, True)} if need.purpose == "input" else
+                            {topic(need.category), topic(need.category, True)})
 
 
 def _items_from_reply(entries: list[dict], source: str, sender: str, in_network: bool) -> list[Candidate]:
@@ -217,6 +242,9 @@ def evidence_view(agent) -> dict[tuple[str, str], list[tuple[str, float]]]:
     proofs: dict[str, bool] = agent.__dict__.setdefault("_report_proofs", {})
 
     def compute(a):
+        if len(proofs) > 5000:   # of reports that are gone from the store nothing needs to be remembered
+            for oid in [o for o in proofs if o not in a.store.offers]:
+                del proofs[oid]
         newest: dict[tuple[str, str], dict[str, tuple[float, float]]] = defaultdict(dict)
         for oid, (_, p) in a.store.offers.items():
             about = p.get("about")
@@ -317,6 +345,8 @@ def consumer_base_skills() -> list[Skill]:
         Skill("search_local", "Search verified offers the agent already knows (from gossip) for a need, for the "
               "principal's interests, or with explore=true in categories the principal never mentioned.",
               {"need": "need id or null", "k": "max results", "explore": "bool"}, search_local),
+        Skill("find_sellers", "Ask agents that carry this category what is on offer in it, when hardly any seller of "
+              "it is known here; stores what they hold.", {"need": "need id"}, find_sellers),
         Skill("ask_peers", "Ask friends' agents over A2A what they know that satisfies a need.",
               {"need": "need id"}, ask_peers),
         Skill("query_producers", "Ask producers that make this category over A2A for matching offers; finds them "
@@ -347,7 +377,8 @@ async def demand_scan(agent) -> dict[str, dict]:
             if cap and cap["kind"] in card["kinds"] and cat not in card["avoid"] \
                     and int(cap.get("min_quantity", 1)) <= int(card.get("maxQuantity", 2)) \
                     and (not cap.get("trade") or card.get("trade")):  # no lots or inputs to someone who buys for own use
-                out[cat]["audience"][did] = {"url": card["agentUrl"], "weight": w, "priceMax": card["priceMax"].get(cat),
+                out[cat]["audience"][did] = {"url": card["agentUrl"], "weight": w,
+                                             "priceMax": card_price_cap(card, cap["kind"], cat),
                                              "maxPerDay": card["maxPerDay"], "region": card.get("region"),
                                              "source": "subscriber" if did in agent.subscribers else "card"}
     for _, it in agent.store.intents.values():

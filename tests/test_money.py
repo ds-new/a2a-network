@@ -424,7 +424,7 @@ def test_unpaid_escrow_contracts_and_tasks_of_dropped_negotiations_do_not_pile_u
                 "openCheckoutMandate": own}))
             first = first or res["escrowId"]
         assert len(w.escrow.contracts) == 5 and len(w.escrow._by_checkout) == 5 and first not in w.escrow.contracts
-        assert len(shop.negotiations) == 4 and len(shop.task_owner) == 4
+        assert len(shop.negotiations) == 4 and len(shop.task_owner) == 30   # a finished task still has an owner
         open_tasks = [t for t in shop.server.tasks.values() if t["status"]["state"] not in TaskState.TERMINAL]
         assert len(open_tasks) == 4 and shop.metrics.counters["negotiations_evicted"] == 26
         # an honest order still goes through in the middle of all this
@@ -432,8 +432,12 @@ def test_unpaid_escrow_contracts_and_tasks_of_dropped_negotiations_do_not_pile_u
         # and a quote nobody took up is closed when it expires
         clock.get_clock().advance(3601)
         await shop.step()
-        assert shop.negotiations == {} and shop.task_owner == {}
+        assert shop.negotiations == {}
         assert all(t["status"]["state"] in TaskState.TERMINAL for t in shop.server.tasks.values())
+        # and finished tasks, with who owned them, are forgotten a day later
+        clock.get_clock().advance(DAY + 1)
+        await shop.step()
+        assert shop.server.tasks == {} and shop.task_owner == {}
     run(scenario)
 
 

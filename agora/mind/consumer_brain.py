@@ -64,6 +64,8 @@ class ConsumerRuleBrain:
                 obs["items"].extend(endorsed)
             if any(need_fit(agent, it, need) >= self.need_fit_min for it in items):
                 continue
+            if skills.has("find_sellers"):
+                await skills.call(agent, "find_sellers", need=need)
             tools = ["x_retrieve" if skills.has("x_retrieve") else "search_local", "query_producers"]
             if need.attempts >= 1:
                 tools.append("ask_peers")
@@ -91,8 +93,8 @@ class ConsumerRuleBrain:
     async def _decide_items(self, agent, items, needs, obs) -> list[Decision]:
         prof, skills = agent.profile, agent.skills
         decisions: list[Decision] = []
+        trust = await skills.call(agent, "trust", items=items)   # first: it asks the escrows about these sellers
         safety = await skills.call(agent, "x_safety" if skills.has("x_safety") else "labels_check", items=items)
-        trust = await skills.call(agent, "trust", items=items)
         fits = await skills.call(agent, "match_needs", items=items)
 
         # 2) hard rejections (items seen before and found again for a need are dropped silently)
@@ -151,8 +153,7 @@ class ConsumerRuleBrain:
                                              f"trust {trust.get(best.producer, 0.5):.2f}, list {price} vs limit {need.max_price}"
                                              + (f", tested quality {t['q']:.2f} from {t['n']} report(s)" if t.get("n") else "")
                                              + (f"; also asking {len(others)} other seller(s) for a price" if others else "")))
-            taken.add(best.offer_id)
-            taken.update(o[0] for o in others)
+            taken.add(best.offer_id)   # the others were only asked for a price: they may still be shown
 
         # 4) curation within the attention budget (only for things not decided before)
         rest = [it for it in ok if it.offer_id not in taken and it.offer_id not in agent.memory.decided]

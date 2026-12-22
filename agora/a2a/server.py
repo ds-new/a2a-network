@@ -21,6 +21,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
+from .. import clock
 from .types import (
     A2A_VERSION,
     AGENT_CARD_PATH,
@@ -76,6 +77,13 @@ class AgentExecutor(Protocol):
         """May this message continue this task? Asked before the message touches the task. This server does
         not authenticate callers, so an executor whose tasks belong to someone checks that here."""
 
+    def reader(self, headers: dict[str, str]) -> str | None:  # pragma: no cover - optional
+        """Who is asking, proved by the request's Authorization header (None: nobody in particular)."""
+
+    def may_read(self, task: dict, who: str | None) -> bool:  # pragma: no cover - optional
+        """May ``who`` see this task (GetTask, SubscribeToTask, ListTasks)? A2A 1.0 section 13.1 requires
+        the check; a task the caller may not see is reported exactly like one that does not exist."""
+
 
 class TaskHandle:
     """Creates and updates one task, publishing A2A stream events."""
@@ -107,7 +115,7 @@ class TaskHandle:
             message = {**message, "role": Role.AGENT, "taskId": task["id"], "contextId": task["contextId"]}
             status["message"] = message
             task["history"].append(message)
-        task["status"] = status
+        self._server._set_status(task, status)
         await self._server._publish(
             task["id"], {"statusUpdate": {"taskId": task["id"], "contextId": task["contextId"], "status": status}}
         )
@@ -164,6 +172,7 @@ class A2AServer:
         self.list_requires_context = list_requires_context
         self.max_tasks = max_tasks
         self.tasks: dict[str, dict] = {}
+        self._finished: dict[str, float] = {}   # task id -> when it came to an end, oldest first
         self._subscribers: dict[str, list[asyncio.Queue]] = {}
         self.app = Starlette(
             routes=[
@@ -189,7 +198,7 @@ class A2AServer:
         if message is not None:
             status["message"] = {**message, "role": Role.AGENT, "taskId": task_id, "contextId": task["contextId"]}
             task["history"].append(status["message"])
-        task["status"] = status
+        self._set_status(task, status)
         await self._publish(task_id, {"statusUpdate": {"taskId": task_id, "contextId": task["contextId"],
                                                        "status": status}})
         return True
@@ -197,9 +206,32 @@ class A2AServer:
     def _forget_old_tasks(self) -> None:
         if len(self.tasks) < self.max_tasks:
             return
-        done = [tid for tid, t in self.tasks.items() if t["status"]["state"] in TaskState.TERMINAL]
-        for tid in done[: max(1, len(self.tasks) - int(0.9 * self.max_tasks))]:
-            del self.tasks[tid]
+        for tid in list(self._finished)[: max(1, len(self.tasks) - int(0.9 * self.max_tasks))]:
+            self.tasks.pop(tid, None)
+            del self._finished[tid]
+
+    def _set_status(self, task: dict, status: dict) -> None:
+        task["status"] = status
+        if status["state"] in TaskState.TERMINAL:
+            self._finished.setdefault(task["id"], clock.now())
+
+    def forget_finished(self, older_than_s: float) -> int:
+        """Drop tasks that came to an end longer ago than this. Returns how many."""
+        old = clock.now() - older_than_s
+        gone = [tid for tid, t in self._finished.items() if t < old]
+        for tid in gone:
+            self.tasks.pop(tid, None)
+            del self._finished[tid]
+        return len(gone)
+
+    def _readable(self, headers: dict[str, str]):
+        """A predicate over tasks for this caller. The caller is identified once per request."""
+        may = getattr(self.executor, "may_read", None)
+        if may is None:
+            return lambda task: True
+        reader = getattr(self.executor, "reader", None)
+        who = reader(headers) if reader is not None else None
+        return lambda task: may(task, who)
 
     async def _publish(self, task_id: str, event: dict) -> None:
         for q in list(self._subscribers.get(task_id, [])):
@@ -254,7 +286,7 @@ class A2AServer:
                     self._sse(req_id, self._stream_message(params, activated, hdrs)), headers=headers
                 )
             if method == "SubscribeToTask":
-                return EventSourceResponse(self._sse(req_id, self._subscribe_task(params)), headers=headers)
+                return EventSourceResponse(self._sse(req_id, self._subscribe_task(params, hdrs)), headers=headers)
             result = await self._dispatch(method, params, activated, hdrs)
             return JSONResponse({"jsonrpc": "2.0", "id": req_id, "result": result}, headers=headers)
         except A2AError as exc:
@@ -267,12 +299,12 @@ class A2AServer:
         if method == "SendMessage":
             return await self._send_message(params, activated, headers)
         if method == "GetTask":
-            task = self._get(params)
+            task = self._get(params, headers)
             return self.view(task, params.get("historyLength"))
         if method == "ListTasks":
-            return self._list_tasks(params)
+            return self._list_tasks(params, headers)
         if method == "CancelTask":
-            return await self._cancel(params)
+            return await self._cancel(params, headers)
         if method in {
             "CreateTaskPushNotificationConfig", "GetTaskPushNotificationConfig",
             "ListTaskPushNotificationConfigs", "DeleteTaskPushNotificationConfig",
@@ -283,10 +315,12 @@ class A2AServer:
         raise MethodNotFoundError(f"unknown method {method!r}")
 
     # ------------------------------------------------------------- handlers
-    def _get(self, params: dict) -> dict:
-        task = self.tasks.get(params.get("id", ""))
-        if task is None:
-            raise TaskNotFoundError(data={"id": params.get("id")})
+    def _get(self, params: dict, headers: dict[str, str]) -> dict:
+        readable = self._readable(headers)   # who is asking is settled first, whether or not the task exists
+        tid = params.get("id")
+        task = self.tasks.get(tid) if isinstance(tid, str) else None
+        if task is None or not readable(task):
+            raise TaskNotFoundError(data={"id": tid})
         return task
 
     def _prepare(self, params: dict, activated: set[str], headers: dict) -> tuple[RequestContext, TaskHandle]:
@@ -357,6 +391,7 @@ class A2AServer:
                 if fresh:
                     task = make_task(handle.context_id, TaskState.SUBMITTED)
                     task["history"].append({**handle._inbound, "taskId": task["id"]})
+                    self._forget_old_tasks()   # the table has one limit, however a task is opened
                     self.tasks[task["id"]] = task
                     handle.task = task
                     sub_key.append(task["id"])
@@ -390,8 +425,8 @@ class A2AServer:
             for tid in sub_key:
                 self._unsubscribe(tid, queue)
 
-    async def _subscribe_task(self, params: dict) -> AsyncIterator[dict]:
-        task = self._get(params)
+    async def _subscribe_task(self, params: dict, headers: dict) -> AsyncIterator[dict]:
+        task = self._get(params, headers)
         if task["status"]["state"] in TaskState.TERMINAL:
             raise UnsupportedOperationError("task is in a terminal state")
         queue = self._subscribe(task["id"])
@@ -413,8 +448,9 @@ class A2AServer:
         except A2AError as exc:
             yield {"data": json.dumps({"jsonrpc": "2.0", "id": req_id, "error": exc.to_json()})}
 
-    def _list_tasks(self, params: dict) -> dict:
-        tasks = list(self.tasks.values())
+    def _list_tasks(self, params: dict, headers: dict) -> dict:
+        readable = self._readable(headers)
+        tasks = [t for t in self.tasks.values() if readable(t)]
         if self.list_requires_context and not params.get("contextId"):
             tasks = []
         if params.get("contextId"):
@@ -430,14 +466,14 @@ class A2AServer:
         return {"tasks": [self.view(t, hl) for t in page], "nextPageToken": nxt,
                 "pageSize": page_size, "totalSize": len(tasks)}
 
-    async def _cancel(self, params: dict) -> dict:
-        task = self._get(params)
+    async def _cancel(self, params: dict, headers: dict) -> dict:
+        task = self._get(params, headers)
         if task["status"]["state"] in TaskState.TERMINAL:
             raise TaskNotCancelableError()
         cancel = getattr(self.executor, "cancel", None)
         if cancel is not None:
             await cancel(task)
-        task["status"] = {"state": TaskState.CANCELED, "timestamp": now_iso()}
+        self._set_status(task, {"state": TaskState.CANCELED, "timestamp": now_iso()})
         await self._publish(task["id"], {"statusUpdate": {"taskId": task["id"], "contextId": task["contextId"],
                                                           "status": task["status"]}})
         return self.view(task)
