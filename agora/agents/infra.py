@@ -169,7 +169,7 @@ class BankAgent(AgoraAgent):
         d = self.done.get(f"{payer}|{ref}")
         if d is not None and not d.get("never"):
             return reply({"type": "agora.payment.receipt", "receipt": d["receipt"]})
-        if d is None and self.balances.get(payer, 0.0) > 0:   # (who has nothing here cannot pay anyway: nothing to remember)
+        if d is None and payer in self.balances:   # (who has no account here cannot pay anyway: nothing to remember)
             self.note("never", {"payer": payer, "reference": ref})
             self.call_off(payer, ref, clock.now())
         return reply({"type": "agora.payment.none", "reference": ref})

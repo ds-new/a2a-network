@@ -1017,6 +1017,7 @@ class ConsumerAgent(AgoraAgent):
         if eid not in self.open_orders:
             raise ProtocolError("no open order by that id")
         self._order_changed(eid, verdict=[bool(ok), max(1, min(5, int(rating))) if ok else 1])
+        self._asked_at.pop(eid, None)      # now, not when its turn comes
         return await self.settle_waiting()
 
     async def settle_waiting(self) -> list[tuple[Candidate, dict]]:

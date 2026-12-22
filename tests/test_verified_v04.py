@@ -747,7 +747,6 @@ def test_goods_that_go_back_have_the_time_to_get_there():
         await mei.buy(cand(await shop.produce("coffee")), reservation=40)
         (eid,) = mei.open_orders
         await mei.judge(eid, False)
-        clock.get_clock().advance(3600.0)
         ((_, done),) = await mei.judge(eid, True, 3)
         assert done["status"] == "completed" and done["rating"] == 3
     run(scenario)
