@@ -50,6 +50,7 @@ from ..mind.profile import UserProfile
 from ..protocol.records import sign_instruction
 from ..protocol.schema import INFORMATION, PHYSICAL
 from ..protocol.store import GOSSIP_KINDS
+from ..skills.market import ENOUGH_WORDS, share_of_words
 from . import store as st
 from .config import Capability, NodeConfig, SellConfig
 from .page import Page, buyers_view
@@ -114,15 +115,26 @@ def buy_face(agent: AgoraAgent) -> ConsumerAgent | None:
     return agent if isinstance(agent, ConsumerAgent) else None
 
 
-def listing_factory(sell: SellConfig, seller: MerchantAgent) -> Callable[[str, bool, float], Listing]:
-    """MerchantAgent.make_listing from the [[sell.product]] templates: same-category templates take turns."""
+def listing_factory(sell: SellConfig, seller: MerchantAgent) -> Callable[[str, bool, float], Listing | None]:
+    """MerchantAgent.make_listing from the [[sell.product]] templates: the one that was asked for by its words, or
+    else the one that has been off the shelf longest."""
     caps: dict[str, Capability] = {c.category: c for c in sell.capabilities}
     turn: Counter = Counter()
+    seller.makes_to_wish = True
 
-    def make(category: str, paid: bool, price: float) -> Listing:
+    def make(category: str, paid: bool, price: float) -> Listing | None:
         temps = [p for p in sell.products if p.category == category]
-        t = temps[turn[category] % len(temps)]
-        turn[category] += 1
+        shelf = {p["title"] for _, p in seller.active_offer_tokens() if p["category"] == category}
+        if caps[category].kind == INFORMATION and all(p.title in shelf for p in temps):
+            return None   # all there is to read is on offer already: the same text again is no news
+        t = min(temps, key=lambda p: (p.title in shelf, turn[category, p.title], temps.index(p)))
+        if seller.wish:
+            by_words = {i: share_of_words(seller.wish, category, {"title": p.title, "description": p.description, "tags": p.tags})
+                        for i, p in enumerate(temps)}
+            best = max(by_words, key=by_words.get)
+            if by_words[best] >= ENOUGH_WORDS:
+                t = temps[best]
+        turn[category, t.title] = max(turn.values(), default=0) + 1
         cap = caps[category]
         sku = f"{category}-{os.urandom(4).hex()}"
         common = dict(sku=sku, title=t.title, description=t.description or t.title, category=category,
@@ -568,6 +580,7 @@ class Node:
             if wait > 0:
                 with contextlib.suppress(asyncio.TimeoutError):
                     await asyncio.wait_for(self.stop_event.wait(), wait)
+        self.snapshot()          # (a service does not write one after every tick)
         self.ticks_done = True
 
     async def close(self) -> None:

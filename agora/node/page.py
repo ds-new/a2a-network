@@ -221,7 +221,7 @@ class Page:
             raise ConfigError("body.category", f"not a capability of this node: {cat!r}")
         tok = await s.produce(cat, paid=bool(body.get("paid", s.capabilities[cat]["kind"] == INFORMATION)))
         if tok is None:
-            raise NoSuchThing(f"not produced: inputs out of stock ({dict(s.stock)})")
+            raise NoSuchThing(f"nothing was made: inputs are out of stock ({dict(s.stock)}), or it is on offer already")
         return {"offer": _offer_brief(s, jws_decode_unverified(tok)[1]), "_created": True}   # our own signature, just made
 
 

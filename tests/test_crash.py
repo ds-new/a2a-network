@@ -211,6 +211,29 @@ def test_a_buyer_that_never_hears_from_the_bank_neither_forgets_the_order_nor_pa
     run(scenario)
 
 
+def test_a_buyer_that_was_interrupted_a_few_times_can_still_buy():
+    """Each interruption leaves a negotiation behind at the seller. In v0.3 the third one locked the buyer out for
+    an hour. (Found by killing the escrow of a running network.)"""
+    async def scenario(w):
+        shop = shop_of(w)
+        alice = w.person("alice", ["coffee"], funds=300.0)
+        await w.up()
+        tok = await shop.produce("coffee")
+        real = alice.client.send_message
+
+        async def escrow_down(url, msg, *a, **kw):
+            if url == w.escrow.rpc_url:
+                raise httpx.ConnectError("down")
+            return await real(url, msg, *a, **kw)
+        alice.client.send_message = escrow_down
+        for _ in range(shop.max_open_per_buyer + 2):
+            assert (await alice.buy(cand(tok), reservation=40))["status"] == "failed"
+        assert shop.negotiations == {}                              # she told the seller that it is off
+        alice.client.send_message = real
+        assert (await alice.buy(cand(tok), reservation=40))["status"] == "completed"
+    run(scenario)
+
+
 def test_a_parcel_goes_out_once_and_its_escrow_hears_of_it_from_the_carrier():
     async def scenario(w):
         shop = shop_of(w)

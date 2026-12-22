@@ -521,9 +521,10 @@ def test_a_quote_or_an_accept_holds_no_stock_and_quotes_expire():
         clock.get_clock().advance(3601)
         await shop.step()
         assert shop.negotiations == {} and shop.metrics.counters["negotiations_expired"] == 1
-        # and one buyer cannot keep more than a few negotiations open with one seller
+        # and one buyer cannot keep more than a few negotiations open with one seller: its newest replaces its oldest
         open_ = [await alice._negotiate(Candidate(offer["offerId"], tok, offer, "search"), 40.0) for _ in range(6)]
-        assert [n["status"] for n in open_].count("agreed") == shop.max_open_per_buyer
+        assert [n["status"] for n in open_] == ["agreed"] * 6 and len(shop.negotiations) == shop.max_open_per_buyer
+        assert set(shop.negotiations) == {n["tid"] for n in open_[-shop.max_open_per_buyer:]}
     run(scenario)
 
 

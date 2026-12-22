@@ -40,11 +40,18 @@ def telling_words(text: str) -> frozenset[str]:
     return frozenset(out)
 
 
-def words_found(need, offer: dict) -> float:
+def share_of_words(text: str, category: str, offer: dict) -> float:
     """What share of the telling words of a request (beyond its category) the offer has too. 1 if it has none:
     "coffee" in the category coffee is any coffee; "jasmine tea" in the category tea is not oolong."""
-    wanted = telling_words(need.text) - telling_words(need.category.replace(":", " ").replace("-", " "))
+    wanted = telling_words(text) - telling_words(category.replace(":", " ").replace("-", " "))
     return len(wanted & telling_words(offer_text(offer))) / len(wanted) if wanted else 1.0
+
+
+ENOUGH_WORDS = 1 / 3   # of a request's telling words, for an offer to be what was asked for
+
+
+def words_found(need, offer: dict) -> float:
+    return share_of_words(need.text, need.category, offer)
 
 
 def need_fit(agent, item: Candidate, need) -> float:
@@ -62,7 +69,7 @@ def need_fit(agent, item: Candidate, need) -> float:
         fit *= 0.4
     elif price > need.max_price:        # may come down in negotiation
         fit *= 0.85
-    if agent.profile.exact_words and words_found(need, o) < 1 / 3:
+    if agent.profile.exact_words and words_found(need, o) < ENOUGH_WORDS:
         fit = min(0.6 * fit, 0.5)       # the right kind of thing, and by its words not what was asked for
     return round(fit, 3)
 

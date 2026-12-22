@@ -65,7 +65,7 @@ from ..protocol.schema import (
     verify_offer,
 )
 from ..protocol.store import CORE_KINDS, DEMAND_SIDE, EVIDENCE_KINDS, topic
-from ..skills.market import producer_base_skills
+from ..skills.market import ENOUGH_WORDS, producer_base_skills, share_of_words
 from ..skills.x_stack import producer_x_skills
 from .base import AgoraAgent, Peer, Refused, reply
 
@@ -144,7 +144,9 @@ class MerchantAgent(AgoraAgent):
         self.advice: dict[tuple[str, str], dict] = {}   # (producer, category) -> {"score", "at"}: what we tested ourselves
         self.advise_min = 0.7                      # endorse only what we scored at least this
         self._endorsed: dict[str, str] = {}
-        self.make_listing: Callable[[str, bool, float], Listing] | None = None  # how production happens (human, LLM, sim)
+        self.make_listing: Callable[[str, bool, float], Listing | None] | None = None  # how production happens (human, LLM, sim)
+        self.makes_to_wish = False    # does it look at ``wish``, the words of a request, to choose what to make?
+        self.wish: str | None = None
         self.price_factor: dict[str, float] = defaultdict(lambda: 1.0)
         self.feedback_stats: dict[str, Counter] = defaultdict(Counter)
         self.consumer_stats: dict[tuple[str, str], Counter] = defaultdict(Counter)
@@ -385,12 +387,28 @@ class MerchantAgent(AgoraAgent):
             return None
         return max(self.min_batch, min(self.max_batch, self.wanted_units(category) - self.unsold_units(category)))
 
-    async def produce(self, category: str, paid: bool = False, units: int | None = None) -> str | None:
-        """Make a new batch of goods (or a new piece of information) and publish it.
+    def _unanswered(self, category: str) -> str | None:
+        """An open request in this category that nothing we have on offer answers by its words."""
+        if not self.makes_to_wish:
+            return None
+        live = [p for _, p in self.active_offer_tokens() if p["category"] == category]
+        for it in ((self.last_demand or {}).get(category) or {}).get("intents", ()):
+            text = str(it.get("text", ""))
+            if not any(share_of_words(text, category, p) >= ENOUGH_WORDS for p in live):
+                return text
+        return None
+
+    async def produce(self, category: str, paid: bool = False, units: int | None = None, wish: str | None = None) -> str | None:
+        """Make a new batch of goods (or a new piece of information) and publish it. ``wish``: the words of whoever
+        asked for it.
         Returns None when the inputs it needs are not in stock."""
         if category not in self.capabilities or self.make_listing is None:
             return None
+        self.wish = wish or self._unanswered(category)
         listing = self.make_listing(category, paid, self.price_for(category))
+        self.wish = None
+        if listing is None:
+            return None      # nothing new to publish
         units = units or self.batch_size(category)
         if units and listing.kind == PHYSICAL:
             listing.inventory = max(1, min(listing.inventory, int(units)))
@@ -517,12 +535,15 @@ class MerchantAgent(AgoraAgent):
             return None
         await self._expire_negotiations()
         # A quote holds no stock, so open negotiations cost a seller only memory. One buyer may keep a few
-        # open. Identities are free, so the table as a whole is bounded as well: when it is full the oldest
-        # entry goes, unaccepted ones first. Losing an entry loses nobody's money: an order whose payment is
-        # in escrow is filled from the escrow's record and the buyer's documents (on_funded), not from here.
-        if sum(1 for n in self.negotiations.values() if n["buyer"] == buyer) >= self.max_open_per_buyer:
-            await handle.reject(reply({"type": "agora.error", "error": "too many open negotiations with this buyer"}))
-            return None
+        # open, and then its newest replaces its oldest: one that was interrupted a few times (it was restarted,
+        # the escrow could not be reached) left negotiations behind that nobody will finish. (Turning it away
+        # instead, as v0.3 did, locked an honest buyer out for an hour.) Identities are free, so the table as a
+        # whole is bounded as well: when it is full the oldest entry goes, unaccepted ones first. Losing an entry
+        # loses nobody's money: an order whose payment is in escrow is filled from the escrow's record and the
+        # buyer's documents (on_funded), not from here.
+        mine = sorted((n["at"], t) for t, n in self.negotiations.items() if n["buyer"] == buyer)
+        while len(mine) >= self.max_open_per_buyer:
+            await self._drop_negotiation(mine.pop(0)[1], "replaced by a newer one of the same buyer")
         if len(self.negotiations) >= self.max_open_total:
             # who goes first: strangers before customers, those who have not accepted before those who have, the
             # oldest first. Identities cost nothing, so whoever floods this table is a crowd of strangers
@@ -1092,8 +1113,10 @@ class MerchantAgent(AgoraAgent):
         qty = max(1, int(need.get("quantity") or 1))
         if need.get("onlyProducer") not in (None, self.did):
             return []
-        items = []
+        items, text = [], str(need.get("text") or "")
         for tok, p in self.active_offer_tokens():
+            if self.makes_to_wish and share_of_words(text, str(cat), p) < ENOUGH_WORDS:
+                continue   # the right kind of thing, and not what they asked for: we can make that
             if p["category"] == cat and p["kind"] == kind and p["price"]["amount"] <= 1.15 * max_price \
                     and (kind != PHYSICAL or region in p["shipping"]["regions"]) and p.get("minQuantity", 1) <= qty \
                     and (kind != PHYSICAL or self.listings[self.sku_of_offer[p["offerId"]]].inventory >= qty):
@@ -1112,7 +1135,7 @@ class MerchantAgent(AgoraAgent):
                 and once not in self._made_to_order and self._made_batches[batch] < self.max_made_to_order_per_day:
             self._made_to_order.add(once)
             self._made_batches[batch] += 1   # counted before the batch is made, so two askers at once cannot both slip under the limit
-            tok = await self.produce(cat, kind == INFORMATION, units=max(qty, self.batch_size(cat) or 0) or None)
+            tok = await self.produce(cat, kind == INFORMATION, units=max(qty, self.batch_size(cat) or 0) or None, wish=text)
             if tok is None:
                 self._made_batches[batch] -= 1   # nothing was made (inputs out of stock): the allowance is not spent
             else:

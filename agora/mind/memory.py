@@ -54,7 +54,8 @@ class Memory:
         self.decided = Recent()   # offers already shown or turned down (not re-shown)
         self.bought = Recent()    # offers already bought (never bought twice)
         self.unsafe = Recent()    # offers turned down as unsafe/blocked/untrusted (never reconsidered)
-        self.read = Recent()      # hashes of texts the principal has, or has waiting: the same text in a new offer is no news
+        self.read = Recent()      # hashes of texts the principal has: free ones they were shown, others they bought
+        self.offered = Recent()   # hashes of texts they were offered: the same one in a new offer is no news (they may still buy it)
 
     def forget_strangers(self, keep, most: int = 3000) -> None:
         """Beyond ``most`` producers, those nothing ever came of are forgotten, the oldest first. ``keep(did)``

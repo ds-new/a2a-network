@@ -704,10 +704,12 @@ class ConsumerAgent(AgoraAgent):
             if d.action not in ACTIONS:
                 continue
             it = by_id.get(d.target) if d.target else None
-            if it is not None and d.action in ("accept", "buy") and text_of(it.offer) in self.memory.read:
-                if d.action == "buy":
-                    continue
-                d = Decision("reject", d.target, {"reasons": ["duplicate"]}, reason="the same text in another offer")
+            if it is not None and it.kind == INFORMATION and d.action in ("accept", "buy"):
+                text = text_of(it.offer)
+                if d.action == "buy" and text in self.memory.read:
+                    continue                          # they have it
+                if d.action == "accept" and text in self.memory.offered and it.offer_id not in self.memory.decided:
+                    d = Decision("reject", d.target, {"reasons": ["duplicate"]}, reason="the same text in another offer")
             if d.action in ("accept", "reject"):
                 if it is None or it.offer_id in self.memory.decided:
                     continue
@@ -860,7 +862,9 @@ class ConsumerAgent(AgoraAgent):
         for i, (it, d) in enumerate(shown):
             r = self.principal.react(it.offer, it.visibility)   # one after the other: what they buy now they have when they see the next
             if it.kind == INFORMATION:
-                self.memory.read.add(text_of(it.offer))
+                self.memory.offered.add(text_of(it.offer))
+                if not it.offer["price"]["amount"]:
+                    self.memory.read.add(text_of(it.offer))
             if r is None:
                 self._wait_for_a_look(it, d)
                 continue
@@ -1135,10 +1139,13 @@ class ConsumerAgent(AgoraAgent):
     # ------------------------------------------------------------ buying (negotiation + AP2 + escrow)
     async def buy(self, c: Candidate, reservation: float, quantity: int = 1, *, need=None) -> dict:
         """Negotiate with one seller and, if a price is agreed, pay through escrow. ``reservation`` is per unit."""
+        neg: dict = {}
         try:
             neg = await self._negotiate(c, reservation, quantity)
             return await self._settle(neg, need) if neg["status"] == "agreed" else neg["outcome"]
         except Exception as exc:  # noqa: BLE001  a failed deal must not crash the agent
+            if neg:   # agreed, and it went no further: do not leave the seller waiting for us
+                await self._walk(neg)
             return self._failed(c, exc)
 
     def _failed(self, c: Candidate, exc: Exception) -> dict:
@@ -1173,6 +1180,7 @@ class ConsumerAgent(AgoraAgent):
         try:
             outcome = await self._settle(negs[win], need)
         except Exception as exc:  # noqa: BLE001
+            await self._walk(negs[win])
             outcome = self._failed(options[win][0], exc)
         if win != 0:
             self.metrics.inc("quotes_switched")  # comparing changed which seller got the order

@@ -317,7 +317,7 @@ def snapshot_buyer(b) -> dict:
         "likes": dict(prof.likes),
         "evidence": {k: list(v) for k, v in prof.evidence.items()},
         "decided": sorted(b.memory.decided), "bought": sorted(b.memory.bought), "unsafe": sorted(b.memory.unsafe),
-        "read": list(b.memory.read), "said": dict(b.profile.said),
+        "read": list(b.memory.read), "offered": list(b.memory.offered), "said": dict(b.profile.said),
         "blocked": sorted(b.blocked), "subscriptions": dict(b.subscriptions), "producer_urls": dict(b.producer_urls),
         "friends": dict(b.friends),
         "producers": {k: dict(v) for k, v in b.memory.producers.items()},
@@ -360,6 +360,7 @@ def restore_buyer(b, s: dict) -> None:
     b.memory.decided |= set(s.get("decided", []))
     b.memory.bought |= set(s.get("bought", []))
     b.memory.read |= s.get("read", [])
+    b.memory.offered |= s.get("offered", [])
     b.memory.unsafe |= set(s.get("unsafe", []))
     b.blocked |= set(s.get("blocked", []))
     b.subscriptions.update(s.get("subscriptions", {}))
