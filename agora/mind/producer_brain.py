@@ -3,9 +3,9 @@
 ProducerRuleBrain decides from demand, not from a broadcast list:
   phase "produce": which category to make next (Thompson sampling over observed
                    acceptance, weighted by how many agents declared interest and
-                   how many open intents exist), how to reprice from feedback, and,
-                   when the shelf holds more than sales justify, to mark it down and
-                   offer it again instead of making more;
+                   how many open intents exist) and how much of it: what sold lately and
+                   what is asked for, not what might sell; how to reprice from feedback;
+                   and, when goods do not sell, to mark them down and offer them again;
   phase "target":  which consumer agents to approach with each live offer,
                    sampling P(accept) per (consumer, category) from a Beta posterior
                    seeded by the weight on their interest card and updated by their
@@ -51,8 +51,7 @@ class ProducerRuleBrain:
             elif d["n_feedback"] >= 4 and d["accept_rate"] > 0.6:
                 out.append(Decision("reprice", cat, {"factor": 1.03}, reason=f"{d['accept_rate']:.0%} acceptance on {cat}"))
         for cat in demand:  # more on the shelf than sales justify: promote it at a lower price, do not make more
-            if (agent.capabilities[cat]["kind"] == PHYSICAL and agent.overstocked(cat) and agent.may_mark_down(cat)
-                    and agent.active_count(cat) >= 2):
+            if agent.capabilities[cat]["kind"] == PHYSICAL and agent.overstocked(cat) and agent.may_mark_down(cat):
                 out.append(Decision("markdown", cat, {"factor": 0.92},
                                     reason=f"{agent.unsold_units(cat)} units of {cat} unsold against "
                                            f"{int(agent.sold_units[cat])} sold: marking the shelf down 8%"))
@@ -67,15 +66,20 @@ class ProducerRuleBrain:
             reach = sum(d["audience"][did]["weight"] for did in unreached[cat]) + 0.2 * len(d["audience"])
             margin = max(0.3, agent.price_for(cat) - agent.unit_cost(cat))
             scores[cat] = (reach * p + 2.0 * len(d["intents"])) * margin
+        # media publish on a cadence; a shop makes something when its shelf holds less than sales and open requests
+        # justify: every unit costs money before it earns any
+        for cat in list(scores):
+            cap = agent.capabilities[cat]
+            if cap["kind"] == PHYSICAL and int(cap.get("min_quantity", 1)) == 1:
+                if agent.unsold_units(cat) >= agent.wanted_units(cat):
+                    del scores[cat]
         if scores:
             best = max(scores, key=scores.get)
             d = demand[best]
             info = agent.capabilities[best]["kind"] == INFORMATION
-            # media publish on a cadence; shops add a product line when their live ones have reached everyone
-            make = scores[best] > 0 and (info or agent.active_count(best) < 2 or bool(d["intents"])
+            wholesale = not info and int(agent.capabilities[best].get("min_quantity", 1)) > 1
+            make = scores[best] > 0 and (not wholesale or agent.active_count(best) < 2 or bool(d["intents"])
                                          or (not unreached[best] and self.rng.random() < 0.5))
-            if make and not info and not d["intents"] and agent.active_count(best) >= 2 and agent.overstocked(best):
-                make = False  # the shelf already holds more than sales justify: inputs cost money
             if make:
                 paid = info and (bool(d["intents"]) or self.rng.random() < 0.35)
                 out.append(Decision("produce", best, {"paid": paid},

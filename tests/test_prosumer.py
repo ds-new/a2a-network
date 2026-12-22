@@ -265,14 +265,48 @@ def test_a_shortage_becomes_a_need_and_the_purchase_restocks_production():
 
         tok = await roaster.seller.produce("coffee")                            # now it can make coffee
         assert verify_offer(tok)["inventory"] == 20 and roaster.seller.stock[RAW] == 20
-        # nothing has sold yet, so the next batches are small: inputs are bought for what sells, not for the shelf
+        # that was its usual batch. Once it has looked at demand it makes what is missing on the shelf: nothing has
+        # sold yet, so that is the smallest batch, and nothing at all if the brain is asked
+        await roaster.seller.skills.call(roaster.seller, "demand_scan")
         for left in (15, 10, 5):
             assert verify_offer(await roaster.seller.produce("coffee"))["inventory"] == 5
             assert roaster.seller.stock[RAW] == left
+        assert not [d for d in await roaster.seller.brain.decide(roaster.seller, {"phase": "produce"}) if d.action == "produce"]
         assert roaster.replenish() == 1                                         # under the reorder point: reorder
-        roaster.seller.sold_units["coffee"] = 32                                # 8 a batch so far -> make 17 next
-        assert roaster.seller.batch_size("coffee") == 17
         assert w.bank.balances[farm.did] == pytest.approx(deal["amount"] * 0.99)  # the farm was paid, less the escrow fee
+    run(scenario)
+
+
+def test_a_maker_makes_what_sells_and_what_is_asked_for():
+    async def scenario(w):
+        roaster, alice = w.maker("roaster", stock=300), w.person("alice", ["coffee"])
+        await w.up()
+        s = roaster.seller
+        await s.ingest([await alice.share_card()])
+        await s.skills.call(s, "demand_scan")
+        assert s.wanted_units("coffee") == s.min_batch == 5                     # a few to show
+        await s.produce("coffee")
+        assert s.unsold_units("coffee") == 5 and s.batch_size("coffee") == 5
+        day = 86400.0
+
+        def sell(n, at):   # what an order leaves behind
+            s._orders[f"o{len(s._orders)}"] = {"category": "coffee", "qty": n, "at": at, "sku": "x", "fulfil": {}, "buyer": "b"}
+        clock.get_clock().advance(2 * day)
+        sell(8, clock.now() - day)
+        assert s.sales_per_day("coffee") == 4.0                                  # 8 units in the two days it has been selling
+        assert s.wanted_units("coffee") == 6 + 5 and s.batch_size("coffee") == 6 # a day and a half of that, and a few to show
+        assert not s.overstocked("coffee")
+        s._orders["o0"]["back"] = True                                           # they were sent back: no sale after all
+        assert s.sales_per_day("coffee") == 0.0
+        s._orders["o0"]["back"] = False
+        clock.get_clock().advance(4 * day)                                       # nothing since
+        assert s.sales_per_day("coffee") == 0.0 and s.overstocked("coffee")      # so what is there gets cheaper
+        # a request on the network counts at once, before anything has been sold for it
+        need = alice.profile.add_need(text="coffee for the office", kind=PHYSICAL, category="coffee", max_price=40.0, quantity=9)
+        await alice.publish_intent(need)
+        await w.gossip()
+        await s.skills.call(s, "demand_scan")
+        assert s.wanted_units("coffee") == 9 + 5 and s.batch_size("coffee") == 9
     run(scenario)
 
 
@@ -499,10 +533,15 @@ def test_a_seller_with_unsold_stock_marks_it_down_and_offers_it_again_instead_of
         alice = w.person("alice", ["coffee"])
         await w.up()
         old = await shop.produce("coffee")
+        await shop.skills.call(shop, "demand_scan")
         await shop.produce("coffee")                       # nothing has sold: the second batch is small
-        assert shop.unsold_units("coffee") == 25 and shop.overstocked("coffee")
+        assert shop.unsold_units("coffee") == 25
         await shop.ingest([await alice.share_card()])
         shop.brain.rng = Dice()                            # the brain would add a product line whenever it may
+        assert not shop.overstocked("coffee")              # on sale since this minute: too early to say
+        clock.get_clock().advance(24 * 3600)
+        await shop.ingest([await alice.share_card()])
+        assert shop.overstocked("coffee")
 
         report = await shop.step()
         assert report["produced"] == 0 and report["marked_down"] == 2
@@ -520,8 +559,8 @@ def test_a_seller_with_unsold_stock_marks_it_down_and_offers_it_again_instead_of
         offer = verify_offer(old)
         deal = await alice.buy(Candidate(offer["offerId"], old, offer, "search"), reservation=40)
         assert deal["status"] == "completed" and deal["unitPrice"] == 17.25 and shop.unsold_units("coffee") == 24
-        # once it sells, the shelf is no longer overstocked and new lines are allowed again
-        shop.sold_units["coffee"] = 20
+        # once it sells, the shelf is no longer overstocked
+        next(iter(shop._orders.values()))["qty"] = 30
         assert not shop.overstocked("coffee")
     run(scenario)
 

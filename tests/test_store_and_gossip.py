@@ -415,7 +415,8 @@ LIMITS = {"_strikes": 4096, "sent": 500, "_seen": 60_000, "consumer_stats": 5000
           "_feedback_from": 2000, "_finished": 2000, "tasks": 2000, "listings": 700, "offer_of_sku": 700, "sku_of_offer": 1600,
           "_seen_nonces": 4097, "hints": 2000, "known_topics": 1000, "producers": 3000, "producer_urls": 6000,
           "decided": 20_000, "unsafe": 20_000, "bought": 20_000, "first_seen": 6000, "inbox": 300, "history": 1000,
-          "examples": 400, "events": 400, "records": 3000, "answered_intents": 500, "shown": 8192, "needs": 300}
+          "examples": 400, "events": 400, "records": 3000, "answered_intents": 500, "shown": 8192, "needs": 300,
+          "offers": 2100}   # (one per listing and price while it is valid; what others send has the store's own limits)
 
 
 def test_what_can_grow_stops_at_its_limit():

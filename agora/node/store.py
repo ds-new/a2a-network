@@ -393,7 +393,7 @@ def needs_wait_for_their_orders(b) -> None:
 def snapshot_seller(m) -> dict:
     return {
         "stock": _counter_dict(m.stock), "input_cost": dict(m.input_cost), "price_factor": dict(m.price_factor),
-        "batches": _counter_dict(m.batches), "sold_units": _counter_dict(m.sold_units),
+        "batches": _counter_dict(m.batches), "sold_units": _counter_dict(m.sold_units), "selling_since": dict(m.selling_since),
         "listings": {sku: asdict(lst) for sku, lst in m.listings.items()}, "consumer_stats": [[*k, _counter_dict(v)] for k, v in m.consumer_stats.items()],
         "crowded": {d: list(x) for d, x in m.crowded.items()}, "tick_no": m.tick_no,
         "feedback_from": sorted([list(x) for x in m._feedback_from]), "last_markdown": dict(m.last_markdown),
@@ -420,6 +420,7 @@ def restore_seller(m, s: dict) -> None:
     m.price_factor.update(s.get("price_factor", {}))
     m.batches.update(Counter(s.get("batches", {})))
     m.sold_units.update(Counter(s.get("sold_units", {})))
+    m.selling_since.update(s.get("selling_since", {}))
     offers = s.get("offers", {})
     for sku, d in s.get("listings", {}).items():
         m.listings[sku] = Listing(**d)

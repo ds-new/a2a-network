@@ -134,6 +134,8 @@ class MerchantAgent(AgoraAgent):
         self.batches: Counter = Counter()          # batches of goods made, per category
         self.sold_units: Counter = Counter()       # units sold, per category
         self.max_batch = 40
+        self.cover_days = 1.5                      # how many days of sales the shelf should cover
+        self.selling_since: dict[str, float] = {}  # category -> when the first batch went on sale
         self.stock: Counter = Counter()            # units of each input on hand
         self.input_cost: dict[str, float] = {}     # what a unit of each input last cost
         self.min_batch = min_batch                 # smallest batch of goods worth making
@@ -321,14 +323,34 @@ class MerchantAgent(AgoraAgent):
         return sum(self.listings[self.sku_of_offer[p["offerId"]]].inventory
                    for _, p in self.active_offer_tokens() if p["category"] == category and p["kind"] == PHYSICAL)
 
+    def sales_per_day(self, category: str, days: float = 3.0) -> float:
+        """Units sold per day lately. (Orders that came back do not count.)"""
+        now, began = clock.now(), self.selling_since.get(category)
+        if began is None:
+            return 0.0
+        span = min(days, max(1.0, (now - began) / 86400.0))
+        return sum(o["qty"] for o in self._orders.values()
+                   if o.get("category") == category and not o.get("back") and o.get("at", 0.0) > now - span * 86400.0) / span
+
+    def wanted_units(self, category: str) -> int:
+        """How many units of retail goods to have on the shelf: what sells in ``cover_days`` at the recent rate,
+        what is asked for right now, and a few to show.
+
+        On a platform a maker fills a warehouse and hopes. Here it can read what is wanted, and it can make
+        something the moment an agent asks for it (``answer_query``), so a full shelf earns it nothing: every
+        unit on it was paid for and may never sell."""
+        asked = sum(int(it.get("quantity") or 1) for it in ((self.last_demand or {}).get(category) or {}).get("intents", ()))
+        return math.ceil(self.cover_days * self.sales_per_day(category)) + min(asked, self.max_batch) + self.min_batch
+
     def overstocked(self, category: str) -> bool:
-        """Retail goods: is there already more on the shelf than recent sales justify? (More than twice
-        what has sold so far, and more than two small batches.) A seller in that position promotes what it
-        has instead of making more."""
-        cap = self.capabilities.get(category, {})
-        if cap.get("kind") != PHYSICAL or int(cap.get("min_quantity", 1)) > 1:
+        """Retail goods, on sale for a day at least: is there more on the shelf than there should be, or has
+        nothing of it sold for a good day? A seller in that position promotes what it has, at a lower price."""
+        cap, now, began = self.capabilities.get(category, {}), clock.now(), self.selling_since.get(category)
+        if cap.get("kind") != PHYSICAL or int(cap.get("min_quantity", 1)) > 1 or began is None or now - began < 86400.0:
             return False
-        return self.unsold_units(category) > max(2 * self.min_batch, 2 * self.sold_units[category])
+        unsold = self.unsold_units(category)
+        last_sale = max((o.get("at", 0.0) for o in self._orders.values() if o.get("category") == category), default=began)
+        return unsold > self.wanted_units(category) + self.min_batch or (unsold > 0 and now - max(began, last_sale) > 30 * 3600)
 
     def may_mark_down(self, category: str, every_s: float = 8 * 3600) -> bool:
         return clock.now() - self.last_markdown.get(category, float("-inf")) >= every_s
@@ -354,17 +376,13 @@ class MerchantAgent(AgoraAgent):
         return relisted
 
     def batch_size(self, category: str) -> int | None:
-        """How many units of retail goods to make next: one and a half times what a batch has sold so far,
-        plus a small buffer, so that inputs are bought for what sells and not for what sits on the shelf.
-        The first batch goes by who is known to be interested. None (the maker's usual batch) for wholesale,
-        and before anything at all is known about demand."""
-        cap, n = self.capabilities.get(category, {}), self.batches[category]
-        if cap.get("kind") != PHYSICAL or int(cap.get("min_quantity", 1)) > 1:
+        """How many units of retail goods to make next: what is missing on the shelf (``wanted_units``), and not
+        less than the smallest batch worth making. None (the maker's usual batch) for wholesale, and before the
+        seller has looked at demand at all."""
+        cap = self.capabilities.get(category, {})
+        if cap.get("kind") != PHYSICAL or int(cap.get("min_quantity", 1)) > 1 or self.last_demand is None:
             return None
-        if n == 0:
-            interested = len(((self.last_demand or {}).get(category) or {}).get("audience", ()))
-            return int(min(self.max_batch, self.min_batch + round(0.5 * interested))) if interested else None
-        return int(max(self.min_batch, min(self.max_batch, round(1.5 * self.sold_units[category] / n) + self.min_batch)))
+        return max(self.min_batch, min(self.max_batch, self.wanted_units(category) - self.unsold_units(category)))
 
     async def produce(self, category: str, paid: bool = False, units: int | None = None) -> str | None:
         """Make a new batch of goods (or a new piece of information) and publish it.
@@ -379,6 +397,7 @@ class MerchantAgent(AgoraAgent):
             return None
         if listing.kind == PHYSICAL:
             self.batches[category] += 1
+            self.selling_since.setdefault(category, clock.now())
         return await self.publish(listing)
 
     async def publish_report(self, *, sample: dict, score: float, settlement: str, title: str | None = None,
@@ -695,6 +714,7 @@ class MerchantAgent(AgoraAgent):
         # goods are on their way once the carrier has them; so is a scammer's bait. Honest content is handed
         # over only when the escrow has it on record.
         order = {"buyer": co["buyer"], "checkout": co_token, "escrow": co["escrow"], "sku": listing.sku, "qty": item["quantity"],
+                 "category": listing.category, "at": clock.now(),
                  "fulfil": None, "noted": False, "free": listing.kind == PHYSICAL or not listing.honest}
         self.note("order_taken", {"id": eid, "order": order})
         self.order_taken(eid, order)
