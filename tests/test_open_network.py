@@ -271,6 +271,32 @@ def test_a_round_does_not_wait_for_every_stranger_as_long_as_for_the_first():
     asyncio.run(scenario())
 
 
+def test_every_tick_has_patience_of_its_own_and_what_others_ask_for_is_no_part_of_it(tmp_path):
+    async def scenario():
+        node = Node(parse_config({"agent": {"name": "bank", "role": "bank", "port": free_ports(1)[0], "state_dir": "bank", "tick_seconds": 0}}, base_dir=tmp_path))
+        ticks, asked = [], []
+        try:
+            await node.start()
+            answer = node.agent.handlers["agora.hello"]
+
+            async def upkeep():
+                ticks.append(ROUND.get())
+                await node.agent.send(node.agent.rpc_url, {"type": "agora.hello", "from": node.agent.did})       # (somebody else, while it is at it)
+
+            async def hello(ctx, data, handle):
+                asked.append(ROUND.get())
+                return await answer(ctx, data, handle)
+            node.agent.upkeep, node.agent.handlers["agora.hello"] = upkeep, hello
+            await node.tick()
+            await node.tick()
+        finally:
+            await node.close()
+        one, other = ticks
+        assert isinstance(one, Patience) and isinstance(other, Patience) and one is not other
+        assert asked == [None, None] and one.waited >= 0
+    asyncio.run(scenario())
+
+
 def test_a_thousand_names_for_one_machine_are_one_machine(tmp_path):
     """A name costs nothing, and all of them can lead to the same address: whoever told machines apart by name would soon know
     nobody but the thousand agents of one."""

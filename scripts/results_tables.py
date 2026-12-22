@@ -33,10 +33,13 @@ ARMS = {
     "platform": ("平台 A：标价成交，抽 15%", "platform A: label prices, takes 15%"),
     "platform-bargain": ("平台 B：可以议价，抽 15%", "platform B: bargaining, takes 15%"),
     "platform-free": ("平台 C：可以议价，不抽成", "platform C: bargaining, takes nothing"),
-    "no-seller-push": ("关掉卖方主动", "no seller approaches anyone"),
-    "no-buyer-pull": ("关掉买方主动", "no buyer goes looking"),
+    "no-seller-push": ("卖方不上门，消息照样传开", "sellers approach nobody, word of their goods still travels"),
+    "no-publishing": ("卖方只上门，消息不传开", "sellers only go from door to door, word does not travel"),
+    "only-answers": ("卖方不主动，有人问才答", "sellers take no initiative, they only answer"),
+    "no-buyer-pull": ("买方不主动，只看送来的", "buyers take no initiative, they only look at what comes"),
     "no-browse": ("买方只找提过的", "buyers look only for what was asked for"),
-    "no-push-no-pull": ("都关掉", "neither"),
+    "only-needs": ("买方只找提过的，卖方也不上门", "buyers look only for what was asked for, and sellers approach nobody"),
+    "no-push-no-pull": ("卖方不上门，买方也不找", "sellers approach nobody and buyers do not look"),
     "no-evidence": ("买方不看评测", "buyers ignore test reports"),
     "no-compare": ("一条需求只问一家", "one seller asked per request"),
     "wash": ("假货商给自己刷 4 个假买家", "the counterfeiter invents 4 customers"),
@@ -93,6 +96,10 @@ class Page:
 
     def label(self, key: str) -> str:
         return self.t(*MEASURES[key][:2])
+
+    def head(self, key: str) -> str:
+        """The label as the head of a column: not set in as it is in the rows under what it is part of."""
+        return self.label(key).removeprefix("　").removeprefix("&emsp;")
 
     def col(self, name: str, key: str, digits: int | None = None) -> str:
         return ms([h.get(key) for h in self.heads[name].values()], MEASURES[key][2] if digits is None else digits) if name in self.heads else "-"
@@ -156,20 +163,23 @@ class Page:
         """How far the network is from the platform that takes nothing, and what that depends on."""
         arms = [a for a in ("full", "same-tools", "slow-gossip") if a in self.heads]
         keys = ["welfare.value_created", "welfare.to_persons", "welfare.to_sellers", "need_fulfilment"]
-        return self.table([self.t("和平台 C 的差", "less platform C"), *map(self.label, keys)],
+        return self.table([self.t("和平台 C 的差", "less platform C"), *map(self.head, keys)],
                           [[self.arm(a), *(self.diff("platform-free", a, k) for k in keys)] for a in arms])
 
+    PARTS = ("no-seller-push", "no-publishing", "only-answers", "no-browse", "only-needs", "no-buyer-pull")
+
     def principle(self) -> list[str]:
-        arms = [a for a in ("full", "no-seller-push", "no-browse", "no-buyer-pull", "no-push-no-pull") if a in self.heads]
-        keys = ["deals", "need_fulfilment", "welfare.to_persons", "welfare.to_sellers", "welfare.value_created", "proposals_sent",
-                "network.a2a_messages_per_agent_round"]
-        return self.table(["", *map(self.arm, arms)], [[self.label(k), *(self.col(a, k) for a in arms)] for k in keys])
+        """One row for each way of taking (part of) the initiative away from one side."""
+        arms = [a for a in ("full", *self.PARTS, "no-push-no-pull") if a in self.heads]
+        keys = ["welfare.value_created", "welfare.to_persons", "welfare.to_sellers", "need_fulfilment", "deals", "network.a2a_messages_per_agent_round"]
+        return self.table(["", *map(self.head, keys)], [[self.arm(a) if a != "full" else self.t("两边都主动（智能体网络）", "both sides take the initiative (the network)"),
+                                                          *(self.col(a, k) for k in keys)] for a in arms])
 
     def principle_diff(self) -> list[str]:
-        arms = [a for a in ("no-seller-push", "no-browse", "no-buyer-pull") if a in self.heads]
-        keys = ["deals", "need_fulfilment", "welfare.to_persons", "welfare.to_sellers", "welfare.value_created"]
-        name = self.t("{}之后的变化", "change: {}")
-        return self.table(["", *(name.format(self.arm(a)) for a in arms)], [[self.label(k), *(self.diff("full", a, k) for a in arms)] for k in keys])
+        arms = [a for a in self.PARTS if a in self.heads]
+        keys = ["welfare.value_created", "welfare.to_persons", "welfare.to_sellers", "need_fulfilment", "deals"]
+        return self.table([self.t("和两边都主动的差", "less the network with both"), *map(self.head, keys)],
+                          [[self.arm(a), *(self.diff("full", a, k) for k in keys)] for a in arms])
 
     def touch(self) -> list[str]:
         who = [("seller-push", "卖方主动上门", "a seller's approach"), ("buyer-pull", "买方主动去找", "a buyer's search"),
@@ -258,6 +268,30 @@ class Page:
               f"{m(lambda r: r['people']['alike_met_through_agents'], 2)}; of any two who could have met: {m(lambda r: r['people']['alike_any_two_who_could_have_met'], 2)}."),
         ]
 
+    def scale(self) -> list[str]:
+        """One run of each size (``scale/<number of agents>``): what a node has to do as the network grows around it."""
+        t, runs = self.t, []
+        for d in sorted((x for x in (self.root / "scale").glob("*") if (x / "report.json").exists()), key=lambda x: int(x.name)):
+            runs.append((json.loads((d / "report.json").read_text()), json.loads((d / "run.json").read_text())))
+        if not runs:
+            return ["-"]
+        rows: list[tuple[str, str, Callable[[dict, dict], Any], str]] = [
+            ("　其中个人", "&emsp;of these persons", lambda r, _: r["config"]["consumers"], "d"),
+            ("成交笔数", "deals", lambda r, _: r["totals"]["deals_completed"], "d"),
+            ("每个个人得到的价值", "value per person", lambda r, _: r["welfare"]["to_persons"] / r["config"]["consumers"], ".1f"),
+            ("个人需求满足率", "persons' requests met", lambda r, _: r["first_principle"]["needs"]["fulfilment"], ".3f"),
+            ("每个智能体每轮（8 小时）的消息数", "messages per agent in 8 hours", lambda r, _: r["network"]["a2a_messages_per_agent_round"], ".0f"),
+            ("　流量（KB）", "&emsp;traffic (KB)", lambda r, _: r["network"]["kilobytes_per_agent_round"], ".0f"),
+            ("　验的签名", "&emsp;signatures checked", lambda r, _: r["network"]["signatures_checked_per_agent_round"], ".0f"),
+            ("全网的签名对象", "signed objects in the network", lambda r, _: r["network"]["distinct_objects"], "d"),
+            ("一个智能体存的（均值）", "&emsp;held by an agent (mean)", lambda r, _: r["network"]["objects_held"]["mean"], ".0f"),
+            ("　占全网", "&emsp;share of all", lambda r, _: r["network"]["objects_held"]["mean"] / r["network"]["distinct_objects"], ".0%"),
+            ("一个智能体认识的其他智能体（均值）", "other agents an agent knows (mean)", lambda r, _: r["network"]["peers"]["mean"], ".0f"),
+            ("仿真用时（分钟，一个核）", "time for the week (minutes, one core)", lambda r, _: r["wall_seconds"] / 60, ".1f"),
+            ("　内存峰值（MB，全体合计）", "&emsp;peak memory (MB, all of them together)", lambda _, x: x["peak_memory_mb"], "d")]
+        return self.table([t("智能体", "agents"), *(f"{r['agents']}" for r, _ in runs)],
+                          [[t(zh, en), *(format(f(r, x), how) for r, x in runs)] for zh, en, f, how in rows])
+
     SECTIONS = [
         ("platform", "网络和平台：谁得到了多少", "Network and platform: who gets what"),
         ("platform-diff", "网络减去平台（按种子配对）", "Network less platform (paired by seed)"),
@@ -269,6 +303,7 @@ class Page:
         ("aids", "取证、比价、刷单、工具、信息走多快", "Evidence, comparing, staged customers, tools, and how fast news travels"),
         ("x-skills", "X 的推荐技能（同一网络里，一半人带、一半人不带）", "X's ranking skills (within one network, half of the persons each)"),
         ("facts", "其他", "Also"),
+        ("scale", "规模：同一套代码，每种大小一次（种子 7）", "Size: the same code, one run of each size (seed 7)"),
     ]
 
     def render(self) -> tuple[str, dict[str, str]]:

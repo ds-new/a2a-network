@@ -1,0 +1,46 @@
+The runs in this folder were made on 2026-12-22 and 23 from two frozen copies of the code, those about
+crashes and real processes on the 23rd from a third, which is the code of this version.
+
+  first copy    commit 491bfb2e9ed5bf4eedbdcfd6c64ac606cbd58072
+                agora/ fingerprint 91f2b8aeda23bd14d45c7c44e8a1404d51ee1f850b9b71bfd126bb5ea22adad9
+  second copy   commit ae81dfd: the first with one more switch in the simulation (--no-publishing)
+                agora/ fingerprint 27f678c7f6c0bb59cbb48eb05e52900f905c9aaabb60b34ecfcba12d293330c8
+  third copy    commit 78ada4c6a23ec3ece2b21081d0d5c5402d0c42be: what the fourth verification found is repaired
+                agora/ fingerprint fb982159058f638d950da59f2301dc744968f294e75bc448e2edbf10a3d3258c
+  fingerprint   find agora \( -name '*.py' -o -name '*.html' \) -not -path '*__pycache__*' | LC_ALL=C sort | xargs sha256sum | sha256sum
+
+Every run:  python -m agora.sim.run --agents 100 --seed <7..16> --out <folder>  and, by folder:
+
+  full                (nothing else)
+  platform            --platform
+  platform-bargain    --platform --platform-bargain
+  platform-free       --platform --platform-bargain --platform-commission 0
+  no-seller-push      --no-seller-push
+  no-publishing       --no-publishing                       (second copy)
+  only-answers        --no-seller-push --no-publishing      (second copy)
+  no-browse           --no-browse
+  only-needs          --no-seller-push --no-browse          (second copy)
+  no-buyer-pull       --no-buyer-pull
+  no-push-no-pull     --no-seller-push --no-buyer-pull
+  no-evidence         --no-evidence
+  no-compare          --no-compare
+  wash                --wash 4
+  same-tools          --x-share 1 --strict-share 1
+  slow-gossip         --gossip 1
+  scale/<n>           --agents <n> --seed 7                 (one run each)
+
+Seeds 1-4 were used while the code was being written, seeds 7-16 only for these runs. The three arms of the second copy
+were added after the results of the others had been seen (docs/DESIGN-v0.4.md, 7.6). "full" gives the same report on both
+copies: seeds 7, 8 and 9 were run on both and differ in wall_seconds and nothing else.
+
+The repairs of the third copy are about things that do not happen in these runs. To be certain, one seed of every folder was run
+again on it, and each gives the same report, item by item, but for wall_seconds:
+  full 10, no-compare 7, wash 8, same-tools 9, no-evidence 11, no-browse 12, no-seller-push 13, no-publishing 14, no-buyer-pull 15, only-answers 16, only-needs 7, platform 8, platform-bargain 9, platform-free 10, slow-gossip 11, no-push-no-pull 12
+
+Reports are whole for seed 7. For the other seeds the long lists that no table uses are left out (rounds, sample decisions,
+sellers other than the counterfeiter's shops). Tables: python scripts/results_tables.py runs/v0.4
+
+  known-at-the-door.jsonl   python scripts/known_at_the_door.py --agents 100 --seeds 7 8 9 10 11 12 13 14 15 16   (first copy)
+  crash sweeps              docs/NODE.md, section 5: 5920 runs, on the third copy
+  real processes            docs/NODE.md, section 5: python -m agora.node.localnet --agents 100 --ticks 30, and again with --kill 25 --seed 5
+                            (third copy)
