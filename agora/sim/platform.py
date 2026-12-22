@@ -13,11 +13,18 @@ habits, and the supply chain behind the makers. What changes is who does the mat
     a referral goes to whoever passed it on         the platform takes a commission on every sale
 
 It is a generous platform. It ranks by what is good for the person, with the same code as the best equipped
-personal agent (stated and learned taste, trust, test reports, X's ranking stack), never by what it earns; it
-sells no advertising; it tells every seller for free how many people like which category; it has no costs. A
-real one does less well by its users than this. So where the network does worse than this baseline, the
-difference is an upper bound on what doing without a platform costs; where it does better, that is because of
-bargaining, the missing commission, or sellers finding people the platform did not show them to.
+personal agent (stated and learned taste, trust, test reports, X's ranking stack), never by what it earns; its
+search goes through everything on sale and shows only what is in stock and within the price limit; it sells no
+advertising; it tells every seller for free how many people like which category, and what was asked for and not
+to be had; it has no costs. A real one does less well by its users than this. So where the network does worse
+than this baseline, the difference is an upper bound on what doing without a platform costs; where it does
+better, that is because of bargaining, the missing commission, or sellers finding people the platform did not
+show them to.
+
+Which of these it is can be told apart with two more baselines: ``platform_bargain`` lets the agents on the
+platform ask several sellers for a price and bargain with them, exactly as in the network, and with
+``platform_commission_bps=0`` as well the platform takes nothing. What is then left between that and the network
+is matching alone: one place that knows everything against agents that know what they came across.
 """
 
 from __future__ import annotations
@@ -25,15 +32,14 @@ from __future__ import annotations
 from ..agents.consumer import ConsumerAgent
 from ..agents.merchant import MerchantAgent
 from ..crypto import KeyPair
+from ..mind.brain import Decision
 from ..mind.consumer_brain import ConsumerRuleBrain
-from ..protocol.schema import make_endorsement, make_feedback
+from ..protocol.schema import INFORMATION, make_endorsement, make_feedback, verify_intent
 from ..protocol.store import ObjectStore
 from ..ranking.phoenix_lite import PhoenixLite
 from ..ranking.pipeline import Candidate
 from ..skills.market import search_local
 from ..skills.x_stack import consumer_x_skills, x_retrieve
-
-COMMISSION_BPS = 1500     # what the large marketplaces charge in most categories
 
 
 class Platform:
@@ -47,8 +53,15 @@ class Platform:
             limits.update(dict.fromkeys(limits, 10 ** 9))      # it can afford to keep everything
         self.model = PhoenixLite(seed=seed)
         self.users: list[ConsumerAgent] = []
+        self.shops: dict[str, MerchantAgent] = {}
         self._endorsed: dict[str, str] = {}
         self._trained_on = 0
+
+    def in_stock(self, offer: dict, quantity: int = 1) -> bool:
+        """It knows what is left on every shelf. (An agent in the network finds that out by asking.)"""
+        m = self.shops.get(offer["producer"])
+        lst = m.listings.get(m.sku_of_offer.get(offer["offerId"], "")) if m is not None else None
+        return lst is not None and (offer["kind"] == INFORMATION or lst.inventory >= quantity)
 
     def through_us(self, c: Candidate) -> Candidate:
         """Everything bought here is bought through the platform, which is how it gets its commission: as the
@@ -67,16 +80,34 @@ class Platform:
 
 
 class PlatformBrain(ConsumerRuleBrain):
-    """The platform's software, run for one of its users: a feed out of everything on sale, and a search box."""
+    """The platform's software, run for one of its users: a feed out of everything on sale, and a search box that
+    goes through everything on sale (what comes out on top is decided by the same rules as in the network)."""
 
     def __init__(self, platform: Platform, feed: int = 60, **kw):
         super().__init__(**kw)
         self.platform, self.feed = platform, feed
 
+    async def gather(self, agent, obs: dict) -> list[Decision]:
+        """The search box, for every open request. What nobody has goes on a list that every seller can read."""
+        if obs.get("gathered"):
+            return []
+        obs["gathered"] = True
+        known, unmet = {c.offer_id for c in obs["items"]}, []
+        for need in self._open(agent, obs):
+            for c in await search_local(agent, need, k=10 ** 6):
+                if c.offer_id not in known and self.platform.in_stock(c.offer, need.quantity):
+                    known.add(c.offer_id)
+                    obs["items"].append(c)
+            if not any(self._would_do(agent, c, need) for c in obs["items"]):
+                need.attempts += 1
+                if need.intent_token is None:
+                    unmet.append(Decision("intent", need.need_id, reason="nobody has it: on the list of things asked for"))
+        return unmet
+
     async def decide(self, agent, obs: dict):
         seen = agent.memory.decided
         found = [c for c in await x_retrieve(agent, None, k=self.feed) + await search_local(agent, None, k=self.feed)
-                 if c.offer_id not in seen]
+                 if c.offer_id not in seen and self.platform.in_stock(c.offer)]
         known = {c.offer_id for c in obs["items"]}
         for c in found:
             if c.offer_id not in known:
@@ -102,8 +133,9 @@ def centralize(world) -> Platform:
             part.carry = set()                                  # no gossip: everything is in one place
         c._model = platform.model
         c.brain = PlatformBrain(platform, pull=True)
-        c.haggle = False
-        c.profile.compare_quotes = c.profile.forward_to_friends = False
+        c.haggle = cfg.platform_bargain
+        c.profile.compare_quotes = cfg.platform_bargain and cfg.compare_quotes
+        c.profile.forward_to_friends = False
         c.profile.disclosure = "public"                         # the platform knows what you told it anyway
         c.labelers = {world.labelers[0].did}
         c.social = None
@@ -122,7 +154,8 @@ def adopt(world, platform: Platform, m: MerchantAgent) -> None:
     """A seller to the public lists on the platform and approaches nobody. Trade between businesses goes on as before."""
     if world.meta[m.did]["role"] in ("supplier", "data"):
         return
-    m.referral_bps = COMMISSION_BPS
+    platform.shops[m.did] = m
+    m.referral_bps = world.cfg.platform_commission_bps
     getattr(m.brain, "fallback", m.brain).push = False
     m.anyones_feedback = True                                   # the platform vouches for who saw what
 
@@ -141,8 +174,8 @@ async def open_doors(world, platform: Platform) -> None:
 
 
 async def end_of_round(world, platform: Platform, shown: list[tuple[ConsumerAgent, dict]]) -> None:
-    """What the operator does once a round: tell sellers how what was shown went down, read the books of the
-    escrows, take over the labels."""
+    """What the operator does once a round: tell sellers how what was shown went down and what was asked for in
+    vain, read the books of the escrows, take over the labels."""
     by_did = {m.did: m for m in world.sellers}
     for c, s in shown:
         offer, m = s["offer"], by_did.get(s["producer"])
@@ -152,6 +185,15 @@ async def end_of_round(world, platform: Platform, shown: list[tuple[ConsumerAgen
         dear = offer["price"]["amount"] > 1.05 * c.profile.price_ceiling(offer["kind"], offer["category"])
         m._record_feedback(make_feedback(c.key, to=m.did, offer_id=s["offerId"], decision="accept" if liked else "reject",
                                          reasons=["relevant"] if liked else ["too-expensive"] if dear else ["off-topic"]))
+    for c in world.consumers:
+        for n in c.profile.needs:
+            if n.intent_token is not None:
+                wanted = verify_intent(n.intent_token)
+                for m in platform.shops.values():
+                    if n.is_open() and wanted["category"] in m.capabilities:
+                        m.store.add(n.intent_token)
+                    else:                                   # they have it by now, or gave up: nobody needs to make it
+                        m.answered_intents.add(wanted["intentId"])
     sellers = sorted({d["seller"] for d in world.deals})
     for e in world.escrows:
         for i in range(0, len(sellers), 100):
@@ -167,4 +209,4 @@ async def end_of_round(world, platform: Platform, shown: list[tuple[ConsumerAgen
     platform.store.gc()
 
 
-__all__ = ["Platform", "PlatformBrain", "centralize", "adopt", "open_doors", "end_of_round", "COMMISSION_BPS"]
+__all__ = ["Platform", "PlatformBrain", "centralize", "adopt", "open_doors", "end_of_round"]

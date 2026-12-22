@@ -18,7 +18,7 @@ from test_sim import simulate
 
 from agora import clock
 from agora.protocol.records import sign_instruction
-from agora.protocol.schema import PHYSICAL, verify_offer
+from agora.protocol.schema import PHYSICAL, verify_intent, verify_offer
 from agora.sim.world import HOUR, SimConfig, World
 from agora.skills.market import track_record
 
@@ -206,3 +206,15 @@ def test_the_platform_takes_its_cut_bargains_with_nobody_and_keeps_sellers_off_p
     network, _ = simulate(3, rounds=6)
     assert network["totals"]["platform_income"] == 0 and network["prices"]["needs_paid_over_list"] < 1.0
     assert HOUR == 3600.0
+    # its search shows what can be had: in stock, and at a price within the limit when the label is the price
+    ends = [e["status"] for c in world.consumers for e in c.memory.events if e["kind"] == "purchase"]
+    assert ends and "walked" not in ends and "rejected" not in ends
+    asked = [verify_intent(n.intent_token)["intentId"] for c in world.consumers for n in c.profile.needs if n.intent_token]
+    told = {i for m in p.shops.values() for i in {*m.store.intents, *m.answered_intents}}
+    assert asked and set(asked) <= told                                   # what nobody had, the sellers were told of
+    # the two baselines in between: one that lets people bargain, and one that takes nothing either
+    haggling, _ = simulate(3, rounds=6, platform=True, platform_bargain=True)
+    assert haggling["totals"]["platform_income"] > 0 and haggling["prices"]["needs_paid_over_list"] < 1.0
+    assert haggling["first_principle"]["seller_initiative"]["proposals_sent"] < 100                                    # (between businesses)
+    free, _ = simulate(3, rounds=6, platform=True, platform_bargain=True, platform_commission_bps=0)
+    assert free["totals"]["platform_income"] == 0 == free["welfare"]["to_platform"] and free["totals"]["money_conserved"]

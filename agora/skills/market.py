@@ -65,6 +65,8 @@ def need_fit(agent, item: Candidate, need) -> float:
     sim = float(agent.text_vec(item.offer_id, o) @ text_vector(need.text))
     fit = 0.6 + 0.4 * min(1.0, 2 * sim)
     price = o["price"]["amount"]
+    if price > need.max_price and not agent.haggle:     # the price on the label is the price
+        return 0.0
     if price > need.max_price * 1.15:   # out of reach even after negotiating
         fit *= 0.4
     elif price > need.max_price:        # may come down in negotiation

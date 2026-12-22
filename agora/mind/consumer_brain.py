@@ -59,6 +59,14 @@ class ConsumerRuleBrain:
     def _open(agent, obs: dict) -> list:
         return [n for n in agent.profile.open_needs(obs["now"]) if not agent.awaits_look(n.need_id)]
 
+    def _would_do(self, agent, it, need) -> bool:
+        """Does it meet the need? Free reading that the principal has seen already does not: it is no news to them."""
+        return need_fit(agent, it, need) >= self.need_fit_min and self._is_new(agent, it)
+
+    @staticmethod
+    def _is_new(agent, it) -> bool:
+        return it.offer["price"]["amount"] > 0 or it.offer_id not in agent.memory.decided
+
     async def gather(self, agent, obs: dict) -> list[Decision]:
         """Go and get what open needs require: search, ask producers, ask friends. What is found is added to
         obs["items"]. Once per tick, whoever decides about it afterwards. Returns the requests to broadcast."""
@@ -76,7 +84,7 @@ class ConsumerRuleBrain:
                             if g.offer_id not in agent.memory.bought and g.offer_id not in agent.memory.unsafe]
                 items = self._dedupe(items + endorsed)
                 obs["items"].extend(endorsed)
-            if any(need_fit(agent, it, need) >= self.need_fit_min for it in items):
+            if any(self._would_do(agent, it, need) for it in items):
                 continue
             if skills.has("find_sellers"):
                 await skills.call(agent, "find_sellers", need=need)
@@ -87,14 +95,14 @@ class ConsumerRuleBrain:
             for tool in [t for t in tools if skills.has(t)]:   # skills are optional: an agent looks where it can
                 got = await skills.call(agent, tool, need=need)
                 found += got
-                if any(need_fit(agent, g, need) >= self.need_fit_min for g in got):
+                if any(self._would_do(agent, g, need) for g in got):
                     break
             known = {it.offer_id for it in items}
             fresh = [g for g in found if g.offer_id not in agent.memory.bought and g.offer_id not in agent.memory.unsafe
                      and g.offer_id not in known]
             items = self._dedupe(items + fresh)
             obs["items"].extend(fresh)
-            if (not any(need_fit(agent, g, need) >= self.need_fit_min for g in fresh) and need.attempts >= 1
+            if (not any(self._would_do(agent, g, need) for g in fresh) and need.attempts >= 1
                     and need.intent_token is None):
                 decisions.append(Decision("intent", need.need_id, reason="search, producers and friends had nothing "
                                           "suitable; broadcasting a signed intent so producers can come to us"))
@@ -139,7 +147,7 @@ class ConsumerRuleBrain:
         taken: set[str] = set()
         for need in needs:
             cands = [it for it in ok if it.offer_id not in taken and fits[it.offer_id][0] is need
-                     and fits[it.offer_id][1] >= self.need_fit_min]
+                     and fits[it.offer_id][1] >= self.need_fit_min and self._is_new(agent, it)]
             if not cands:
                 continue
             ranked = sorted(cands, key=lambda it: worth(it) - 0.15 * it.offer["price"]["amount"] / max(1.0, need.max_price),
@@ -147,10 +155,9 @@ class ConsumerRuleBrain:
             best = ranked[0]
             price = best.offer["price"]["amount"]
             if price <= 0:  # free information: show it; reading it meets the need
-                if best.offer_id not in agent.memory.decided:
-                    decisions.append(Decision("accept", best.offer_id, {"need": need.need_id},
-                                              reason=f"free and matches need '{need.text}' (fit {fits[best.offer_id][1]:.2f})"))
-                    taken.add(best.offer_id)
+                decisions.append(Decision("accept", best.offer_id, {"need": need.need_id},
+                                          reason=f"free and matches need '{need.text}' (fit {fits[best.offer_id][1]:.2f})"))
+                taken.add(best.offer_id)
                 continue
             others, sellers = [], {best.producer}
             for it in ranked[1:]:  # one offer per other seller, at most two: whose price is worth asking for

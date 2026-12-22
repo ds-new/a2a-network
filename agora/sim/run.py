@@ -221,7 +221,7 @@ def summarize(reports: list[dict]) -> dict:
     out: dict = {"seeds": [r["config"]["seed"] for r in reports],
                  "switches": {k: reports[0]["config"][k] for k in ("seller_push", "buyer_pull", "evidence", "compare_quotes",
                                                                    "suppliers", "data_vendors", "reviewers", "creators",
-                                                                   "platform", "wash", "budgets")}}
+                                                                   "platform", "platform_bargain", "platform_commission_bps", "wash", "budgets")}}
     for k in sorted({k for h in heads for k in h}):
         out[k] = ms([h.get(k) for h in heads])
     out["money_conserved_all"] = all(r["totals"]["money_conserved"] for r in reports)
@@ -248,6 +248,8 @@ def main() -> int:
     ap.add_argument("--no-evidence", action="store_true", help="comparison: buyers ignore test reports")
     ap.add_argument("--no-compare", action="store_true", help="comparison: one seller per need")
     ap.add_argument("--platform", action="store_true", help="baseline: a central platform between persons and sellers")
+    ap.add_argument("--platform-bargain", action="store_true", help="... on which agents compare and bargain as in the network")
+    ap.add_argument("--platform-commission", type=float, default=15.0, metavar="PERCENT", help="... and what it takes of a sale")
     ap.add_argument("--classic", action="store_true", help="the v0.3 economy: full shelves, no budgets, every fake recognized")
     ap.add_argument("--wash", type=int, default=0, help="customers the counterfeit seller invents for itself")
     ap.add_argument("--social", type=float, default=None, help="share of persons open to meeting people (default 0.6)")
@@ -257,11 +259,14 @@ def main() -> int:
     args = ap.parse_args()
     if args.llm and llm_config() is None:
         ap.error("--llm needs a model: set AGORA_LLM_BASE_URL (and AGORA_LLM_MODEL), or start python -m agora.sim.mock_llm")
+    if (args.platform_bargain or args.platform_commission != 15.0) and not args.platform:
+        ap.error("--platform-bargain and --platform-commission are about the --platform baseline")
     if args.trajectories and not args.llm:
         ap.error("--trajectories records what models do: it needs --llm")
     reports = []
     for i in range(args.seeds):
         kw = dict(transport=args.transport, seed=args.seed + i, platform=args.platform, wash=args.wash,
+                  platform_bargain=args.platform_bargain, platform_commission_bps=round(100 * args.platform_commission),
                   scammers=not args.no_scammers, llm=args.llm, trajectories=args.trajectories,
                   producer_learning=not args.no_producer_learning, seller_push=not args.no_seller_push,
                   buyer_pull=not args.no_buyer_pull, evidence=not args.no_evidence,

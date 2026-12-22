@@ -193,7 +193,9 @@ class SimConfig:
     lot: tuple[int, int, int] = (10, 15, 5)   # inputs: smallest lot sold, lot ordered, reorder point (units)
     split_tests: bool = True      # reviewers do not test what a colleague they respect has tested already
     social: float = 0.6           # share of persons (who do not keep everything private) open to meeting people
-    platform: bool = False        # persons and sellers meet on a central platform instead (the baseline)
+    platform: bool = False        # persons and sellers meet on a central platform instead (the baseline) ...
+    platform_bargain: bool = False           # ... that lets agents ask several sellers and bargain, as the network does
+    platform_commission_bps: int = 1500      # ... and takes this much of every sale: what large marketplaces charge
 
     def classic(self) -> "SimConfig":
         """The v0.3 economy: two days, full shelves, money no object, every fake recognized."""

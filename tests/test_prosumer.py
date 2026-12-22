@@ -389,6 +389,31 @@ def test_a_capability_card_that_claims_everything_is_refused():
     assert store.add(ok) is not None and len(store.capabilities(clock.now())) == 1
 
 
+def test_what_was_read_already_does_not_stand_in_the_way_of_a_request():
+    """A free note that the person has seen fits the request best of all, and reading it again meets nothing. In
+    v0.3 it was picked every time, and the request was never met. (Found by counting why requests stay open.)"""
+    async def scenario(w):
+        def media(name, price):
+            return w.seller(name, {"news": {"kind": INFORMATION, "unit_cost": 0.0, "base_price": 3.0}}, lambda cat, paid, p: Listing(
+                sku=f"{name}-1", kind=INFORMATION, title=f"harvest news by {name}", description="the harvest this week", category=cat,
+                tags=["harvest"], list_price=price, content=f"what {name} knows", teaser="how much rain fell", min_quantity=1))
+        free, paid = media("free", 0.0), media("paid", 3.0)
+        alice = w.person("alice", ["news"], info_price_max=5.0)
+        await w.up()
+        note = verify_offer(await free.produce("news"))
+        await w.gossip()
+        alice.profile.add_need(text="harvest news", kind=INFORMATION, category="news", max_price=4.0)
+        await alice.step()
+        assert alice.profile.needs[0].satisfied_by == note["offerId"]                    # read, for nothing
+        await paid.produce("news", paid=True)
+        await w.gossip()
+        alice.profile.add_need(text="harvest news", kind=INFORMATION, category="news", max_price=4.0)
+        clock.get_clock().advance(8 * 3600)
+        rep = await alice.step()
+        assert [o["status"] for o in rep["purchases"]] == ["completed"] and alice.profile.needs[1].status == "satisfied"
+    run(scenario)
+
+
 # --------------------------------------------------------------------------- information before a purchase
 
 
