@@ -244,6 +244,8 @@ def buyers_view(b: ConsumerAgent, node) -> dict:
 
     def item(oid: str, w: dict) -> dict:
         o = jws_decode_unverified(w["offer"])[1]
+        if (cur := b.store.current(o)) is not None:      # its price has changed while it was waiting
+            o = cur[1]
         out = {"offerId": oid, "title": o["title"], "description": o.get("description", ""), "kind": o["kind"],
                "category": o["category"], "price": o["price"]["amount"], "currency": o["price"].get("currency", "USD"),
                "producer": o["producer"], "producerName": names.get(o["producer"], ""), "source": w["source"], "pitch": w["pitch"],

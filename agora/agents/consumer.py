@@ -881,6 +881,8 @@ class ConsumerAgent(AgoraAgent):
             if outcome["status"] == "completed" and it.kind == INFORMATION:
                 self.memory.read.add(text_of(it.offer))
         report["purchases"].append(outcome)
+        if outcome.get("escrowId"):
+            self._no_longer_waiting(it)      # else they would buy it a second time, thinking it is what they asked for
         if outcome.get("escrowId") not in self.open_orders or outcome["status"] == "returning":
             # the order is closed, one way or the other; or what arrived is on its way back, and the need is as
             # unmet as before
@@ -953,11 +955,15 @@ class ConsumerAgent(AgoraAgent):
             self.examples.append(Example(user, hist, cand, labels[looked], dwell[looked]))
             self._examples_seen += 1
 
-    def _wait_for_a_look(self, it: Candidate, d: Decision) -> None:
-        for oid, w in list(self.unseen.items()):   # the same thing again, in a newer offer: once is enough
+    def _no_longer_waiting(self, it: Candidate) -> None:
+        """The same thing is there in a newer offer, or has just been bought: once is enough."""
+        for oid, w in list(self.unseen.items()):
             o = jws_decode_unverified(w["offer"])[1]
             if (o["producer"], o["kind"], o["title"]) == (it.producer, it.kind, it.offer["title"]):
                 del self.unseen[oid]
+
+    def _wait_for_a_look(self, it: Candidate, d: Decision) -> None:
+        self._no_longer_waiting(it)
         self.unseen[it.offer_id] = {"offer": it.token, "source": it.source, "pitch": str(it.meta.get("pitch", ""))[:240],
                                     "from": it.meta.get("from"), "visibility": it.visibility, "need": d.args.get("need"),
                                     "endorsement": it.endorsement_token, "endorsers": list(it.endorsers),
@@ -998,7 +1004,8 @@ class ConsumerAgent(AgoraAgent):
             signal = 0.0
             self.memory.producers[it.producer]["negative"] += 1
         cat = it.offer["category"]
-        self._came_of("accept", it.offer_id, "reaction", signal - 0.4)   # (an item nobody cares for has cost them time)
+        # (an item nobody cares for has cost them time)
+        self._came_of("accept", it.meta.get("shown_as", it.offer_id), "reaction", signal - 0.4)
         self.profile.learn(cat, signal)
         self.memory.categories[cat]["shown"] += 1
         self.memory.categories[cat]["positive"] += signal >= 0.8
@@ -1031,13 +1038,14 @@ class ConsumerAgent(AgoraAgent):
         w = self.unseen.get(offer_id)
         if w is None:
             return None
-        offer = jws_decode_unverified(w["offer"])[1]   # verified when it came in
         report: dict = {"purchases": [], "needs_satisfied": [], "forwards": 0, "shown": []}
-        if r.wants_buy and offer["expiresAt"] < clock.now():
+        it = self.as_on_sale_now(Candidate(
+            offer_id, w["offer"], jws_decode_unverified(w["offer"])[1], w["source"], visibility=w["visibility"],     # (verified when it came in)
+            meta={"from": w.get("from"), "shown_as": offer_id}, endorsement_token=w.get("endorsement"), endorsers=list(w.get("endorsers") or [])))
+        if r.wants_buy and it.offer["expiresAt"] < clock.now():
             r = Reaction(r.actions | {"click"})        # too late to buy it: that they wanted it is worth knowing
         self.unseen.pop(offer_id, None)
-        it = Candidate(offer_id, w["offer"], offer, w["source"], visibility=w["visibility"], meta={"from": w.get("from")},
-                       endorsement_token=w.get("endorsement"), endorsers=list(w.get("endorsers") or []))
+        self.memory.decided.add(it.offer_id)
         await self._take_reaction(it, r, report, need_id=w.get("need"), near=bool(w.get("near")), explore=bool(w.get("explore")))
         return report
 

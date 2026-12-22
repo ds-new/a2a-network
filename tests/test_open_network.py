@@ -15,6 +15,7 @@ import ipaddress
 import json
 import re
 import ssl
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -29,10 +30,10 @@ from agora.mind.profile import Need
 from agora.node import store as st
 from agora.node.config import ConfigError, parse_config
 from agora.node.localnet import free_ports
-from agora.node.page import Page
+from agora.node.page import Page, buyers_view
 from agora.node.principal import HumanPrincipal
 from agora.node.runtime import Node, serve_app
-from agora.protocol.schema import INFORMATION, PHYSICAL, make_offer
+from agora.protocol.schema import INFORMATION, PHYSICAL, make_offer, verify_offer
 from agora.ranking.pipeline import Candidate
 from agora.sim.mock_llm import MockLLM
 from agora.skills.market import telling_words, words_found
@@ -459,6 +460,41 @@ def test_what_was_let_through_waits_for_the_person_and_so_does_the_money():
         ((_, out),) = await alice.judge(eid, True, 3)
         assert out["status"] == "completed" and out["rating"] == 3 and need.status == "satisfied" and w.bank.balances[shop.did] > 0
         assert tok
+    run(scenario)
+
+
+def test_what_waits_for_a_look_is_what_is_on_sale_now_and_nothing_that_was_bought():
+    """The person looks in the evening. What the shop has made cheaper since the morning is there at the new price (and
+    can be had although the first offer has run out by then); what the agent has bought for a request meanwhile is not
+    there to be bought again."""
+    async def scenario(w):
+        shop, other, alice = shop_of(w), shop_of(w, "other"), human(w)
+        await w.up()
+        await alice.ingest([await shop.produce("coffee")])
+        await alice.step()
+        (oid,) = alice.unseen
+        clock.get_clock().advance(40 * 3600.0)
+        assert await shop.markdown("coffee") == 1
+        tok, cheap = next(iter(shop.offer_of_sku.values()))
+        await alice.ingest([tok])
+        clock.get_clock().advance(10 * 3600.0)
+        node = SimpleNamespace(library=lambda n: [])
+        (shown,) = buyers_view(alice, node)["inbox"]
+        assert shown["offerId"] == oid and shown["price"] == cheap["price"]["amount"] < 30.0 and not shown["expired"]
+        (deal,) = (await alice.reacted(oid, Reaction({"click"}, wants_buy=True, reservation=40.0)))["purchases"]
+        assert deal["status"] == "delivered" and deal["offerId"] == cheap["offerId"] and deal["amount"] <= cheap["price"]["amount"]
+        await alice.judge(deal["escrowId"], True)
+        shelf(shop).inventory = 0
+        # one from another shop waits, and then she asks for coffee: her agent buys that one
+        tok = await other.produce("coffee")
+        await alice.ingest([tok])
+        clock.get_clock().advance(3600.0)
+        await alice.step()
+        assert len(alice.unseen) == 1
+        alice.profile.add_need(text=verify_offer(tok)["title"], kind=PHYSICAL, category="coffee", max_price=40.0)
+        rep = await alice.step()
+        assert [d["offerId"] for d in rep["purchases"]] == [verify_offer(tok)["offerId"]] and not alice.unseen
+        assert [a["title"] for a in buyers_view(alice, node)["arrived"]] == [verify_offer(tok)["title"]]
     run(scenario)
 
 

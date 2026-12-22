@@ -440,7 +440,7 @@ def test_a_network_with_you_in_it(tmp_path):
         end = time.monotonic() + 40
         while time.monotonic() < end:
             p = net.get_state(mine)["principal"]
-            if p["inbox"] and p["people"]["suggestions"]:
+            if p["inbox"] and p["people"]["suggestions"] and {"coffee", "tea"} <= set(p["onSale"]):
                 break
             time.sleep(0.3)
         assert p["inbox"] and p["people"]["suggestions"] and {"coffee", "tea"} <= set(p["onSale"])
