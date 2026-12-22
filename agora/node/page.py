@@ -260,6 +260,9 @@ def buyers_view(b: ConsumerAgent, node) -> dict:
                 "producer": o["producer"], "producerName": names.get(o["producer"], ""), "deliveredAt": o.get("deliveredAt"),
                 "takenAsGoodAt": o["deliveredAt"] + b.confirm_within_s if o.get("deliveredAt") else None}
 
+    on_sale: dict[str, str] = {}             # what one can ask for by name around here
+    for card in b.store.capabilities(now):
+        on_sale.update({c: x["kind"] for c, x in card["categories"].items() if not x.get("trade") or b.profile.trade})
     turned = []
     for d in reversed(b.decision_log):
         if d.get("action") == "reject" and d.get("title"):
@@ -283,7 +286,7 @@ def buyers_view(b: ConsumerAgent, node) -> dict:
         "arrived": [arrived(e, o) for e, o in b.open_orders.items() if o.get("deliveredAt") and not o.get("gaveUp")],
         "openOrders": len(b.open_orders), "friends": [{"did": d, "name": names.get(d, "")} for d in b.friends], "people": people,
         "likes": {c: round(w, 2) for c, w in sorted(b.profile.likes.items(), key=lambda kv: -kv[1])[:30]},
-        "dislikes": sorted(b.profile.dislikes), "blocked": [{"did": d, "name": names.get(d, "")} for d in sorted(b.blocked)][:100],
+        "dislikes": sorted(b.profile.dislikes), "onSale": dict(sorted(on_sale.items())[:200]), "blocked": [{"did": d, "name": names.get(d, "")} for d in sorted(b.blocked)][:100],
         "library": node.library(20), "attentionPerDay": b.profile.attention_per_day,
         "mandates": {"budget": b.budget, "maxItemPrice": b.max_item_price, "maxOrderAmount": b.max_order_amount}}
 

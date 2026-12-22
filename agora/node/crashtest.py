@@ -207,7 +207,8 @@ class Market:
     async def run(self) -> None:
         for h in self.hosts.values():
             await h.boot()
-        for self.round in range(1, self.rounds + 1):
+        for r in range(1, self.rounds + 1):
+            self.round = r
             clock.get_clock().advance(self.hours * 3600)
             for h in self.hosts.values():
                 if h.dead and self.round >= h.back_at:

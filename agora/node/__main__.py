@@ -1,5 +1,6 @@
 """``python -m agora.node --config roaster.toml [--ticks N] [--hold] [--log-level info]``: run a node.
-``python -m agora.node --config roaster.toml --page``: print the address of a running node's page."""
+``python -m agora.node --config roaster.toml --page``: print the address of a running node's page.
+``python -m agora.node --config roaster.toml --whoami``: print the node's DIDs (what a bank needs to open an account)."""
 
 from __future__ import annotations
 
@@ -22,6 +23,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--page", action="store_true",
                     help="print the address of the principal's page of this node, which must be running, and exit. The "
                          "address holds the key to it: do not pass it on")
+    ap.add_argument("--whoami", action="store_true",
+                    help="print the DIDs of the agent and its principal (made up now if this is a new node) and exit. "
+                         "A bank opens an account for the principal's")
     args = ap.parse_args(argv)
     logging.basicConfig(level=getattr(logging, args.log_level.upper()),
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -32,6 +36,15 @@ def main(argv: list[str] | None = None) -> int:
     except (ConfigError, OSError) as exc:
         print(f"config error: {exc}", file=sys.stderr)
         return 2
+    if args.whoami:
+        from ..crypto import KeyPair  # noqa: PLC0415
+        from .store import ensure_dir, load_or_create_identity  # noqa: PLC0415
+        who = load_or_create_identity(ensure_dir(cfg.state_dir), with_principal=cfg.has_principal, seed=cfg.seed,
+                                      principal_seed=cfg.principal_seed)
+        for name in ("agent", "principal"):
+            if who.get(f"{name}_seed"):
+                print(f"{name:<9} {KeyPair.from_seed(who[f'{name}_seed']).did}")
+        return 0
     if args.page:
         from .runtime import load_local  # noqa: PLC0415
         try:

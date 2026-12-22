@@ -864,7 +864,7 @@ class World:
                 continue
             meta["gone"] = True   # it still answers for orders it was paid for, and offers nothing any more
 
-            async def gone() -> dict:
+            async def gone(m=m) -> dict:
                 m.housekeeping()
                 return {"produced": 0, "proposed": 0, "blocked": 0}
             self.sell_steps[i] = gone

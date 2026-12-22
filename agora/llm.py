@@ -174,6 +174,11 @@ class LLMClient:
         return await (self.http or self._own).post(f"{cfg['base_url']}/chat/completions", json=body, headers=headers,
                                                    timeout=timeout)
 
+    async def aclose(self) -> None:
+        if self._own is not None:
+            await self._own.aclose()
+            self._own = None
+
     def _read(self, resp) -> str | None:
         try:
             d = resp.json()

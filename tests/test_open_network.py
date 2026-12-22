@@ -27,9 +27,10 @@ from agora.node.config import ConfigError, parse_config
 from agora.node.localnet import free_ports
 from agora.node.page import Page
 from agora.node.principal import HumanPrincipal
-from agora.node.runtime import Node
+from agora.node.runtime import Node, serve_app
 from agora.protocol.schema import INFORMATION, PHYSICAL, make_offer
 from agora.ranking.pipeline import Candidate
+from agora.sim.mock_llm import MockLLM
 from agora.skills.market import telling_words, words_found
 from tests.test_hardening import cand, shelf, shop_of
 from tests.test_node import doc
@@ -185,9 +186,13 @@ def test_nodes_talk_over_https_with_their_own_ca(tmp_path):
 
 def test_a_public_address_needs_tls_or_a_proxy_or_a_decision(tmp_path):
     base = {"name": "b", "role": "bank", "port": 9001, "state_dir": "s"}
+    with pytest.raises(ConfigError, match=r"agent\.host: 10\.0\.0\.5 can be reached by others"):
+        parse_config({"agent": {**base, "host": "10.0.0.5"}})
+    assert parse_config({"agent": {**base, "host": "10.0.0.5", "allow_plain_http": True}}).base_url == "http://10.0.0.5:9001"
+    with pytest.raises(ConfigError, match=r"agent\.public_url: is required"):      # nobody can be told to call 0.0.0.0
+        parse_config({"agent": {**base, "host": "0.0.0.0", "allow_plain_http": True}})
     with pytest.raises(ConfigError, match=r"agent\.host: 0\.0\.0\.0 can be reached by others"):
-        parse_config({"agent": {**base, "host": "0.0.0.0"}})
-    assert parse_config({"agent": {**base, "host": "0.0.0.0", "allow_plain_http": True}}).base_url == "http://0.0.0.0:9001"
+        parse_config({"agent": {**base, "host": "0.0.0.0", "public_url": "http://shop.example.org"}})
     cfg = parse_config({"agent": {**base, "host": "0.0.0.0", "public_url": "https://shop.example.org/"}})
     assert cfg.base_url == "https://shop.example.org" and not cfg.is_local
     with pytest.raises(ConfigError, match=r"tls\.key: a certificate and its key go together"):
@@ -488,3 +493,83 @@ def test_settings_for_a_person_and_for_meeting_people():
             parse_config({**d, "buy": {**d["buy"], "social": social}})
     ok = parse_config({**d, "buy": {**d["buy"], "social": {"adult": True, "contact": {"email": "a@example.org"}}}})
     assert ok.buy.social.contact == {"email": "a@example.org"} and ok.buy.social.seeking == ("friends",)
+
+
+# --------------------------------------------------------------------------- a model
+
+
+def test_settings_for_a_model(monkeypatch):
+    d = doc("consumer")
+    model = {"base_url": "http://127.0.0.1:8000/v1", "name": "m"}
+    assert parse_config(d).model is None and parse_config({**d, "model": model}).model.calls_per_day == 200
+    away = {**model, "base_url": "http://10.0.0.8:8000/v1"}
+    with pytest.raises(ConfigError, match=r"model\.base_url.*in the clear"):
+        parse_config({**d, "model": away})
+    assert parse_config({**d, "model": {**away, "allow_plain_http": True}}).model.base_url == away["base_url"]
+    monkeypatch.delenv("NO_SUCH_KEY", raising=False)
+    with pytest.raises(ConfigError, match=r"model\.api_key_env.*NO_SUCH_KEY"):
+        parse_config({**d, "model": {**model, "api_key_env": "NO_SUCH_KEY"}})
+    with pytest.raises(ConfigError, match=r"model\.api_key: unknown key"):       # the key itself does not go in the file
+        parse_config({**d, "model": {**model, "api_key": "sk-1"}})
+    with pytest.raises(ConfigError, match="not for a model"):
+        parse_config({**doc("bank"), "model": model})
+
+
+def test_a_node_whose_agent_asks_a_model(tmp_path, monkeypatch):
+    monkeypatch.setenv("TEST_MODEL_KEY", "sk-very-secret")
+
+    async def scenario():
+        mock, keys = MockLLM(seed=1), set()
+
+        async def app(scope, receive, send):
+            keys.update(v for k, v in scope["headers"] if k == b"authorization")
+            await mock.app(scope, receive, send)
+        server, task, port = await serve_app(app, "127.0.0.1", 0)
+        names = ["bank", "carrier", "escrow", "shop", "alice"]
+        ports = dict(zip(names, free_ports(len(names))))
+        url = {n: f"http://127.0.0.1:{p}" for n, p in ports.items()}
+        svc = {"bank": url["bank"], "escrows": [url["escrow"]], "logistics": url["carrier"]}
+        pd = {n: KeyPair.from_seed(st.load_or_create_identity(tmp_path / n, with_principal=True)["principal_seed"]).did for n in ("shop", "alice")}
+        model = {"base_url": f"http://127.0.0.1:{port}/v1", "name": "mock", "api_key_env": "TEST_MODEL_KEY", "record": True}
+
+        def cfg(n, role, **t):
+            return parse_config({"agent": {"name": n, "role": role, "port": ports[n], "state_dir": n, "tick_seconds": 0,
+                                           "bootstrap": [url["bank"], url["escrow"], url["carrier"]]}, **t}, base_dir=tmp_path)
+        nodes = [Node(c) for c in (
+            cfg("bank", "bank", bank={"account": [{"did": d, "balance": 200.0} for d in pd.values()]}),
+            cfg("carrier", "logistics", services={"escrows": [url["escrow"]]}),
+            cfg("escrow", "escrow", services={"bank": url["bank"], "logistics": url["carrier"]}),
+            cfg("shop", "producer", services=svc, model=model, sell={"regions": ["SG"], "capability": [
+                {"category": "tea", "kind": "physical", "unit_cost": 6.0, "base_price": 15.0}],
+                "product": [{"category": "tea", "title": "oolong tea", "inventory": 5}]}),
+            cfg("alice", "consumer", services=svc, model=model, buy={
+                "region": "SG", "likes": {"tea": 0.9}, "use_evidence": False,
+                "need": [{"text": "oolong tea", "kind": "physical", "category": "tea", "max_price": 20.0}]}))]
+        shop, alice = nodes[-2], nodes[-1]
+        try:
+            for n in nodes:
+                await n.start()
+            for _ in range(3):
+                for n in nodes:
+                    await n.tick()
+            view = await alice.state_view()
+            assert [d["status"] for d in alice.deals] == ["completed"] and view["model"]["requests"] > 0 and view["model"]["answering"]
+            assert alice.agent.metrics.counters["llm_decisions"] > 0 and shop.agent.metrics.counters["llm_calls"] > 0
+            assert keys == {b"Bearer sk-very-secret"} and "sk-very-secret" not in json.dumps(view, default=str)
+            # the model goes away: the rules carry on
+            server.should_exit = True
+            await task
+            alice.agent.profile.add_need(text="oolong tea again", kind=PHYSICAL, category="tea", max_price=20.0)
+            alice.model.client.backoff_s = shop.model.client.backoff_s = 0.0
+            for _ in range(3):
+                for n in nodes:
+                    await n.tick()
+            assert [d["status"] for d in alice.deals] == ["completed"] * 2 and alice.agent.metrics.counters["llm_fallbacks"] > 0
+        finally:
+            for n in reversed(nodes):
+                await n.close()
+        kept = [json.loads(x) for x in (alice.state_dir / st.TRAJECTORIES).read_text().splitlines()]
+        assert kept and any(d["action"] == "buy" and d["kept"] and d["reward"] > 0 for r in kept for d in r["decisions"])
+        assert (alice.state_dir / st.TRAJECTORIES).stat().st_mode & 0o777 == 0o600
+        assert not any("sk-very-secret" in p.read_text(errors="replace") for p in tmp_path.rglob("*") if p.is_file())
+    asyncio.run(scenario())

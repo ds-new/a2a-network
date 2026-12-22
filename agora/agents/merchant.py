@@ -541,9 +541,9 @@ class MerchantAgent(AgoraAgent):
         # whole is bounded as well: when it is full the oldest entry goes, unaccepted ones first. Losing an entry
         # loses nobody's money: an order whose payment is in escrow is filled from the escrow's record and the
         # buyer's documents (on_funded), not from here.
-        mine = sorted((n["at"], t) for t, n in self.negotiations.items() if n["buyer"] == buyer)
+        mine = [t for t, n in self.negotiations.items() if n["buyer"] == buyer]   # oldest first, as they were opened
         while len(mine) >= self.max_open_per_buyer:
-            await self._drop_negotiation(mine.pop(0)[1], "replaced by a newer one of the same buyer")
+            await self._drop_negotiation(mine.pop(0), "replaced by a newer one of the same buyer")
         if len(self.negotiations) >= self.max_open_total:
             # who goes first: strangers before customers, those who have not accepted before those who have, the
             # oldest first. Identities cost nothing, so whoever floods this table is a crowd of strangers

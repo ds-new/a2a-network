@@ -1,6 +1,6 @@
 [project]
 name = "a2a-agora"
-version = "0.3.0"
+version = "0.4.0"
 description = "A de-platformized network of agents that actively sell what they have and actively get what they need, goods and information alike, over A2A v1.0; the X recommender stack is one optional skill"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -16,11 +16,16 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8"]
+dev = ["pytest>=8", "ruff>=0.6"]
 
 [project.scripts]
 agora-sim = "agora.sim.run:main"
 agora-node = "agora.node.__main__:main"
+
+[tool.ruff.lint]
+# only what finds mistakes, nothing about style
+select = ["E9", "F", "B"]
+ignore = ["B904", "B905", "B007", "B017"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

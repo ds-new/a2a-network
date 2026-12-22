@@ -44,9 +44,12 @@ from ..agents.infra import BankAgent, EscrowAgent, LabelerAgent, LogisticsAgent
 from ..agents.merchant import Listing, MerchantAgent
 from ..agents.prosumer import ProsumerAgent
 from ..crypto import KeyPair
+from ..llm import LLMClient
+from ..mind.brain import Brain, LLMBrain
 from ..mind.consumer_brain import ConsumerRuleBrain
 from ..mind.producer_brain import ProducerRuleBrain
 from ..mind.profile import UserProfile
+from ..mind.trajectory import Trajectories
 from ..protocol.records import sign_instruction
 from ..protocol.schema import INFORMATION, PHYSICAL
 from ..protocol.store import GOSSIP_KINDS
@@ -187,7 +190,29 @@ def _checkout_items(cfg: NodeConfig, profile: UserProfile) -> list[dict] | None:
     return items
 
 
-def build_agent(cfg: NodeConfig, *, identity: dict, services: Services, http=None) -> AgoraAgent:
+@dataclass
+class Model:
+    """The language model a node asks, and the record of what it was asked."""
+    client: LLMClient
+    log: Trajectories | None
+
+    @classmethod
+    def of(cls, cfg: NodeConfig) -> "Model | None":
+        m = cfg.model
+        if m is None:
+            return None
+        client = LLMClient({"base_url": m.base_url, "model": m.name, "json": m.json, "concurrency": m.concurrency,
+                            "api_key": os.environ.get(m.api_key_env, "") if m.api_key_env else ""}, timeout=m.timeout_s)
+        # the last ones are held back: what comes of a decision is known later
+        return cls(client, Trajectories(limit=200, path=st.private_file(cfg.state_dir / st.TRAJECTORIES)) if m.record else None)
+
+    def mind(self, rules: Brain, cfg: NodeConfig) -> LLMBrain:
+        m = cfg.model
+        return LLMBrain(rules, cfg=self.client.cfg, client=self.client, timeout=m.timeout_s, max_items=m.max_items,
+                        calls_per_day=m.calls_per_day, log=self.log)
+
+
+def build_agent(cfg: NodeConfig, *, identity: dict, services: Services, http=None, model: Model | None = None) -> AgoraAgent:
     """The kernel agent for ``cfg.role``, wired to the resolved services. No I/O happens here."""
     kw: dict[str, Any] = dict(port=cfg.port, host=cfg.host, seed=identity["agent_seed"], rng_seed=cfg.rng_seed,
                               base_url=cfg.base_url, trusted_escrows={e.did for e in services.escrows} or None)
@@ -205,13 +230,16 @@ def build_agent(cfg: NodeConfig, *, identity: dict, services: Services, http=Non
         return LabelerAgent(cfg.name, min_refunds=cfg.labeler_min_refunds, refund_rate=cfg.labeler_refund_rate, **kw)
 
     principal_key = KeyPair.from_seed(identity["principal_seed"])
+
+    def mind(rules: Brain) -> Brain:
+        return rules if model is None else model.mind(rules, cfg)
     sell = buy = None
     if cfg.sell is not None:
         s = cfg.sell
         sell = dict(escrows=services.escrows, logistics=services.logistics, referral_bps=s.referral_bps,
                     min_margin=s.min_margin, ttl_hours=s.ttl_hours, min_batch=s.min_batch, regions=s.regions,
                     capabilities={c.category: c.as_kernel() for c in s.capabilities}, use_x_skills=False,
-                    brain=ProducerRuleBrain(seed=cfg.rng_seed), payout=principal_key.did)
+                    brain=mind(ProducerRuleBrain(seed=cfg.rng_seed)), payout=principal_key.did)
     if cfg.buy is not None:
         b = cfg.buy
         profile = _profile(cfg)
@@ -222,7 +250,7 @@ def build_agent(cfg: NodeConfig, *, identity: dict, services: Services, http=Non
         buy = dict(principal=person, social=b.social, principal_key=principal_key, profile=profile, bank=services.bank,
                    escrows=services.escrows, logistics=services.logistics, labelers={p.did for p in services.labelers},
                    reviewers={p.did for p in services.reviewers}, use_x_skills=b.use_x_skills,
-                   brain=ConsumerRuleBrain(explore_rate=0.35 if b.explore else 0.0), budget=b.budget,
+                   brain=mind(ConsumerRuleBrain(explore_rate=0.35 if b.explore else 0.0)), budget=b.budget,
                    max_item_price=b.max_item_price, max_order_amount=max_order,
                    checkout_items=_checkout_items(cfg, profile))
     if role == "consumer":
@@ -318,6 +346,7 @@ class Node:
         self.announced_at = 0.0
         self._servers: list[tuple[uvicorn.Server, asyncio.Task]] = []
         self.gate: Limits | None = None
+        self.model = Model.of(cfg)
         self.page = Page(self)
         self.turn = asyncio.Lock()      # a tick, or something the principal asked for: one at a time
         self.stop_event = asyncio.Event()
@@ -361,7 +390,7 @@ class Node:
         Returns (first start?, objects reloaded, objects dropped)."""
         cfg = self.cfg
         self.services = services
-        agent = self.agent = build_agent(cfg, identity=identity, services=services, http=self.http)
+        agent = self.agent = build_agent(cfg, identity=identity, services=services, http=self.http, model=self.model)
         # The kernel agent gets the principal's two signed mandates and never the key. This node does keep
         # the key, in its own object, to read the balance and to sign fresh mandates at the next start
         # (docs/NODE.md, limits): whoever runs the node is the principal.
@@ -590,6 +619,10 @@ class Node:
             log.exception("final snapshot failed")
         self.journal.close()
         self.ahead.close()
+        if self.model is not None:
+            if self.model.log is not None:
+                self.model.log.flush()
+            await self.model.client.aclose()
         for server, _ in self._servers:
             server.should_exit = True
         await asyncio.gather(*(t for _, t in self._servers), return_exceptions=True)
@@ -631,6 +664,8 @@ class Node:
                          for name, m in zip(self._ledger_names(), a.ledgers())},
             "lastTick": self.last_tick,
         }
+        if self.model is not None:
+            out["model"] = {"name": self.cfg.model.name, "answering": not self.model.client.down, **self.model.client.summary()}
         if b is not None:
             out["needs"] = [{**n.brief(), "status": n.status, "purpose": n.purpose, "satisfiedBy": n.satisfied_by}
                             for n in b.profile.needs]

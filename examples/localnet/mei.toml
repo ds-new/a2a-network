@@ -1,0 +1,52 @@
+# A person who decides for herself (mode = "human"). Her agent lets things in, turns things away and goes looking
+# for what she asks for; what it lets in waits on a page in her browser, and so does everything that arrives,
+# with the money still in escrow, until she keeps it or sends it back.
+#   python -m agora.node --config examples/localnet/mei.toml
+#   python -m agora.node --config examples/localnet/mei.toml --page       # prints the address of her page
+# The easiest way to see it is a whole network with you in it:
+#   python -m agora.node.localnet --dir /tmp/agora-me --with-me
+
+[agent]
+name = "mei"
+role = "consumer"
+port = 9202
+state_dir = "./state/mei"
+bootstrap = ["http://127.0.0.1:9001", "http://127.0.0.1:9002", "http://127.0.0.1:9003"]
+tick_seconds = 30.0          # nobody needs to look around every two seconds for a person
+
+[services]
+bank = "http://127.0.0.1:9001"
+escrows = ["http://127.0.0.1:9003"]
+logistics = "http://127.0.0.1:9002"
+
+[principal]
+mode = "human"
+confirm_within_hours = 48    # goods that arrived count as fine after this long without a word (at most 71)
+
+[buy]
+region = "SG"
+disclosure = "public"
+budget = 300.0
+max_item_price = 80.0
+likes = { coffee = 0.8, books = 0.6 }
+dislikes = ["sports"]
+attention_per_day = 12       # no more than this many things a day, whoever sends them
+exact_words = true           # buy for a need only what its words describe; what is merely close is put to her
+
+[buy.social]                 # leave this table out, and the agent looks for nobody and answers nobody
+adult = true                 # required: this is for adults
+seeking = ["friends", "activity-partner"]   # also: professional, language-exchange
+languages = ["zh", "en"]
+about = "Weekend climber, strong coffee, weak at chess and looking to change that."   # everyone can read this line
+tags = ["climbing", "hiking"]
+contact = { email = "mei@example.org" }     # sent, encrypted, only to a person when both have said yes
+
+# A language model may take the agent's decisions, within what the code allows. Without this table the rules do.
+# What she likes and is looking for is sent to it with every question.
+# [model]
+# base_url = "http://127.0.0.1:8000/v1"     # any OpenAI-compatible server, e.g. vLLM
+# name = "Qwen3-8B"
+# api_key_env = "MODEL_KEY"                 # the name of an environment variable; the key itself does not go in here
+# json = "schema"                           # have the server enforce the reply format (off if it cannot)
+# calls_per_day = 200
+# record = true                             # keep what it saw, decided and what came of it: state/mei/trajectories.jsonl

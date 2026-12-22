@@ -3,13 +3,15 @@
     python -m agora.node.localnet --dir /tmp/agora-localnet --ticks 12
     python -m agora.node.localnet --dir /tmp/agora-100 --ticks 12 --agents 100    # a generated network
     python -m agora.node.localnet --dir /tmp/agora-kill --ticks 20 --kill 15      # kill -9 at random, 15 times
+    python -m agora.node.localnet --dir /tmp/agora-me --with-me                   # you are in it, with a page in your browser
 
 Writes one config per agent into ``--dir``, starts each agent as its own ``python -m agora.node``
 subprocess on free ports, waits until every node has run ``--ticks`` ticks, then reads every node's
 local control API and prints who sold and bought what. All children are stopped with SIGTERM and
 killed if they do not exit in time. At the end the books of the bank and the escrow are compared order by
 order (agora/node/audit.py). With ``--kill N``, N times during the run a process is picked at random, bank and
-escrow included, killed with SIGKILL and started again a moment later.
+escrow included, killed with SIGKILL and started again a moment later. With ``--with-me`` one more agent joins, and
+its principal is you: the address of its page is printed, and the network runs until Ctrl-C.
 
 The cast: bank, carrier (logistics), escrow; one wholesale supplier of green coffee and tea leaves
 (sells lots of 30+ to businesses only); two makers (prosumers: sell coffee / tea to people, buy
@@ -112,6 +114,27 @@ def cast(*, small: bool = False) -> list[dict]:
     if small:
         return [supplier, roaster, alice]
     return [supplier, roaster, teahouse, media, alice, bob, carol]
+
+
+def me() -> dict:
+    """The agent of whoever sits at this machine: it asks them, instead of answering by fixed rules."""
+    return {"name": "me", "role": "consumer", "funds": 500.0, "principal": {"mode": "human"},
+            "buy": {"region": "SG", "disclosure": "public", "budget": 300.0, "max_item_price": 150.0,
+                    "likes": {"coffee": 0.7, "tea": 0.6, "coffee-news": 0.5}, "info_price_max": 6.0, "use_evidence": False}}
+
+
+# what the others say about themselves when there is somebody to meet (addresses that belong to nobody)
+ABOUT = [("alice", "Weekend climber, strong coffee, weak at chess and looking to change that.", ["climbing", "hiking"]),
+         ("bob", "I roast at home and get up too early. Always up for a long walk.", ["hiking", "roasting"])]
+
+
+def sociable(specs: list[dict]) -> None:
+    """``me``, and two others if they are in the cast, are open to meeting people through their agents."""
+    for name, about, tags in [("me", "New here. Coffee, tea and long walks.", ["hiking"]), *ABOUT]:
+        for s in specs:
+            if s["name"] == name:
+                s["buy"]["social"] = {"adult": True, "seeking": ["friends", "activity-partner"], "languages": ["en", "zh"], "about": about,
+                                      "tags": tags, "contact": {"email": f"{name}@example.org"}, "min_match": 0.4}
 
 
 # --------------------------------------------------------------------------- a larger cast, generated
@@ -258,8 +281,7 @@ def dump_toml(doc: dict) -> str:
     lines: list[str] = []
 
     def table(prefix: str, t: dict) -> None:
-        scalars = {k: v for k, v in t.items() if not (isinstance(v, list) and v and isinstance(v[0], dict))
-                   and not (isinstance(v, dict) and k in ("services",))}
+        scalars = {k: v for k, v in t.items() if not (isinstance(v, list) and v and isinstance(v[0], dict))}
         arrays = {k: v for k, v in t.items() if isinstance(v, list) and v and isinstance(v[0], dict)}
         if prefix:
             lines.append(f"\n[{prefix}]")
@@ -334,11 +356,15 @@ def free_ports(n: int) -> list[int]:
     return ports
 
 
-def write_configs(base: Path, *, small: bool = False, tick_seconds: float = 1.0, agents: int = 0) -> list[dict]:
+def write_configs(base: Path, *, small: bool = False, tick_seconds: float = 1.0, agents: int = 0,
+                  with_me: bool = False) -> list[dict]:
     """Create state dirs, identities and config files; returns [{name, role, config, state_dir, funds, did...}].
     ``agents`` > 0 asks for a generated network of that many processes instead of the small cast."""
     base.mkdir(parents=True, exist_ok=True)
     specs = cast_scaled(agents) if agents else cast(small=small)
+    if with_me:
+        specs.append(me())
+        sociable(specs)
     names = [*INFRA, *(s["name"] for s in specs)]
     ports = free_ports(2 * len(names))   # an A2A port and a local control port each: nothing is left to "any free port"
     url = {name: f"http://127.0.0.1:{p}" for name, p in zip(names, ports)}
@@ -361,7 +387,7 @@ def write_configs(base: Path, *, small: bool = False, tick_seconds: float = 1.0,
                 doc[key] = spec[key]
         if "input" in spec:
             doc["input"] = spec["input"]
-        doc["principal"] = {"mode": "auto"}
+        doc["principal"] = spec.get("principal", {"mode": "auto"})
         nodes.append({"name": spec["name"], "role": spec["role"], "doc": doc, "funds": spec["funds"],
                       "principal": principal, "state_dir": sd})
     infra = [
@@ -462,9 +488,8 @@ class LocalNet:
         with opener.open(req, timeout=30) as r:
             return json.loads(r.read())
 
-    def run(self, until: Callable[[dict], bool] | None = None) -> dict[str, dict]:
-        """Start everything, wait for the end, return every node's state. The end is when each process has run its
-        ticks, or, with ``until``, as soon as that is true of the states."""
+    def start(self) -> float:
+        """Start everything and wait until it serves. Returns when to give up on the rest (time.monotonic)."""
         deadline = time.monotonic() + self.timeout
         infra = [n for n in self.nodes if n["name"] in INFRA]
         for n in infra:
@@ -477,6 +502,29 @@ class LocalNet:
             if many and i % 10 == 9:   # a hundred interpreters starting at once would starve the first ones
                 self.wait_ready([x["name"] for x in rest[: i + 1]], deadline)
         self.wait_ready([n["name"] for n in self.nodes], deadline)
+        return deadline
+
+    def page(self, name: str) -> str:
+        """The address of the principal's page of one node, key included."""
+        from .runtime import load_local  # noqa: PLC0415
+
+        url, tok = load_local(next(n for n in self.nodes if n["name"] == name)["state_dir"])
+        return f"{url}/local/ui#{tok}"
+
+    def serve(self) -> None:
+        """Keep it running until somebody presses Ctrl-C (see ``_stop_when_told``)."""
+        try:
+            while True:
+                self._check_alive()
+                time.sleep(0.5)
+        except KeyboardInterrupt:
+            pass
+
+    def run(self, until: Callable[[dict], bool] | None = None) -> dict[str, dict]:
+        """Start everything, wait for the end, return every node's state. The end is when each process has run its
+        ticks, or, with ``until``, as soon as that is true of the states."""
+        deadline = self.start()
+        many = len(self.nodes) > MANY
         states: dict[str, dict] = {}
         while many:
             # Asking a hundred nodes for their full state twice a second would be most of the load (each
@@ -644,6 +692,17 @@ def format_summary(summary: dict) -> str:
     return "\n".join(out)
 
 
+def _stop_when_told() -> None:
+    """Ctrl-C and SIGTERM both end the run in the ordinary way. The nodes have sessions of their own: were this
+    process just to die, they would go on without it."""
+    def told(*_):
+        for s in (signal.SIGINT, signal.SIGTERM):
+            signal.signal(s, signal.SIG_IGN)      # once is enough: from here on the nodes are being stopped
+        raise KeyboardInterrupt
+    for s in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(s, told)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="agora-localnet", description="Run a small Agora network as local processes.")
     ap.add_argument("--dir", default="/tmp/agora-localnet", help="where configs, state and logs go")
@@ -656,11 +715,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--kill", type=int, default=0, metavar="N",
                     help="N times during the run, kill -9 a random process (bank and escrow included) and start it again")
     ap.add_argument("--seed", type=int, default=0, help="which processes --kill picks, and when")
+    ap.add_argument("--with-me", action="store_true",
+                    help="one more agent whose principal is you: prints the address of your page and runs until Ctrl-C")
     ap.add_argument("--timeout", type=float, default=None, help="give up (and kill everything) after this many seconds")
     ap.add_argument("--json", action="store_true", help="also print the summary as JSON")
     args = ap.parse_args(argv)
     if args.agents and args.small:
         ap.error("--agents and --small are two different casts")
+    if args.with_me:
+        args.ticks = 10**9
     if args.tick_seconds is None:   # every process gets a turn within a tick, whatever the number of cores
         args.tick_seconds = max(1.0, 0.12 * args.agents / (os.cpu_count() or 1))
     if args.timeout is None:
@@ -671,23 +734,35 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     t0 = time.monotonic()
     try:
-        nodes = write_configs(base, small=args.small, tick_seconds=args.tick_seconds, agents=args.agents)
+        nodes = write_configs(base, small=args.small, tick_seconds=args.tick_seconds, agents=args.agents, with_me=args.with_me)
     except ValueError as exc:
         print(f"localnet: {exc}", file=sys.stderr)
         return 2
     net = LocalNet(base, nodes, ticks=args.ticks, timeout=args.timeout, kills=args.kill, seed=args.seed)
+    _stop_when_told()
     try:
-        states = net.run()
+        if args.with_me:
+            net.start()
+            print(f"\nYour agent is in. Open this in your browser (it holds the key to your agent, do not pass it on):\n\n  "
+                  f"{net.page('me')}\n\nTry asking for: oolong tea leaves, category tea, up to 22.\n"
+                  f"{len(nodes)} processes are running. Ctrl-C stops them and checks the books.", flush=True)
+            net.serve()
+            states = {n["name"]: net.get_state(n) for n in nodes}
+        else:
+            states = net.run()
     except (RuntimeError, TimeoutError, OSError, urllib.error.URLError) as exc:
         print(f"localnet failed: {exc}", file=sys.stderr)
         net.stop()
         return 1
-    finally:
-        pass
+    except KeyboardInterrupt:
+        print("stopped", file=sys.stderr)
+        net.stop()
+        return 130
     codes = net.stop()
     summary = summarize(nodes, states)
     print(format_totals(summary) if len(nodes) > MANY else format_summary(summary))
-    print(f"\n{len(nodes)} processes, {args.ticks} ticks each, {time.monotonic() - t0:.1f}s wall; exit codes: "
+    ticks = f"up to {max(s['ticks'] for s in states.values())}" if args.with_me else args.ticks
+    print(f"\n{len(nodes)} processes, {ticks} ticks each, {time.monotonic() - t0:.1f}s wall; exit codes: "
           + ", ".join(f"{k}={v}" for k, v in codes.items()))
     if net.killed:
         print(f"killed with SIGKILL while trading, {len(net.killed)} times: " + ", ".join(net.killed))

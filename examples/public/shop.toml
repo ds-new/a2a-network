@@ -1,0 +1,47 @@
+# A shop that others can reach over the internet: HTTPS with its own certificate, and limits at the door.
+#   python -m agora.node --config examples/public/shop.toml --whoami      # the DID its bank opens an account for
+#   python -m agora.node --config examples/public/shop.toml
+# Behind a proxy that has the certificate, leave [tls] out and set host = "127.0.0.1",
+#   public_url = "https://shop.example.org"      in [agent], and   trust_forwarded_for = true   in [limits].
+
+[agent]
+name = "shop"
+role = "producer"
+host = "0.0.0.0"             # listen on every address of this machine ...
+port = 8443
+public_url = "https://shop.example.org:8443"   # ... and this is the one others are told: the name in the certificate
+state_dir = "./state/shop"
+bootstrap = ["https://bank.example.org:8443", "https://escrow.example.org:8443"]
+tick_seconds = 30.0
+
+[tls]
+cert = "fullchain.pem"       # relative to this file
+key = "privkey.pem"
+# ca = "our-ca.pem"          # a private network with a certificate authority of its own
+
+[limits]                     # what one address may ask for; this machine itself is exempt
+body_kb = 1024
+requests_per_minute = 600
+burst = 120
+concurrent = 200             # more than this many at a time are told to come back later
+peers_per_host = 4           # names are free and machines are not: no more agents than this from one of them
+
+[services]
+escrows = ["https://escrow.example.org:8443"]
+logistics = "https://carrier.example.org:8443"
+
+[sell]
+regions = ["SG", "MY"]
+
+[[sell.capability]]
+category = "coffee"
+kind = "physical"
+unit_cost = 14.0
+base_price = 26.0
+
+[[sell.product]]
+category = "coffee"
+title = "Yirgacheffe, washed, 1 kg"
+description = "Floral and light. Roasted on Monday, best from Thursday."
+tags = ["arabica", "filter"]
+inventory = 20

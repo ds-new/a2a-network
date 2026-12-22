@@ -24,6 +24,7 @@ import argparse
 import asyncio
 import json
 import statistics
+import sys
 import time
 from pathlib import Path
 
@@ -227,7 +228,7 @@ def summarize(reports: list[dict]) -> dict:
     return out
 
 
-def main() -> None:
+def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--rounds", type=int, default=0, help="default: 21 rounds of 8 hours, a week (--classic: 12 of 4)")
     ap.add_argument("--consumers", type=int, default=24)
@@ -292,7 +293,7 @@ def main() -> None:
                 print(f"{k:>40}: {v['mean']} ({v['sd']})")
             elif k != "seeds":
                 print(f"{k:>40}: {v}")
-        return
+        return 0 if summary["money_conserved_all"] else 1
     rep = reports[0]
     fp = rep["first_principle"]
     print("\n== the first principle ==")
@@ -323,7 +324,11 @@ def main() -> None:
             for name, row in (v.items() if k in ("persons", "makers") else [("", v)]):
                 print(f"{(k + ' ' + name).strip():>28}: {row}")
     print(f"report written to {args.out}/report.md ({rep['wall_seconds']}s)")
+    if not rep["totals"]["money_conserved"]:
+        print("the money in the bank is not what it was at the start", file=sys.stderr)
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

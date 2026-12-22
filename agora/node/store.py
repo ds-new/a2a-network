@@ -42,6 +42,7 @@ OBJECTS = "objects.jsonl"
 STATE = "state.json"
 AHEAD = "ahead.jsonl"
 LIBRARY = "library.jsonl"
+TRAJECTORIES = "trajectories.jsonl"
 LOCAL = "local.json"
 
 
@@ -94,6 +95,12 @@ def append_json(path: Path, entry: dict) -> None:
         os.write(fd, (json.dumps(entry, ensure_ascii=False, default=_jsonable) + "\n").encode())
     finally:
         os.close(fd)
+
+
+def private_file(path: Path) -> Path:
+    """The same path, with a file there that only its owner can read."""
+    os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600))
+    return path
 
 
 def read_jsonl(path: Path) -> list[dict]:

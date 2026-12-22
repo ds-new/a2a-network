@@ -8,10 +8,12 @@ See docs/NODE.md for the full reference.
 
 from __future__ import annotations
 
+import os
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from ..agents.social import SocialPrefs
 from ..protocol.schema import INFORMATION, PHYSICAL
@@ -168,6 +170,20 @@ class LimitsConfig:
 
 
 @dataclass
+class ModelConfig:
+    """A language model that decides, within what the code allows; without this table the built-in rules do."""
+    base_url: str                    # any OpenAI-compatible server, e.g. vLLM: http://127.0.0.1:8000/v1
+    name: str
+    api_key_env: str | None = None   # the name of the environment variable that holds the key (never the key itself)
+    json: str = "off"                # have the server enforce the reply format: schema, object, or off
+    calls_per_day: int = 200
+    concurrency: int = 4
+    max_items: int = 24              # how much it is given to read at a time; the rest goes to the rules
+    timeout_s: float = 60.0
+    record: bool = False             # keep what it saw, what it decided and what came of it: state_dir/trajectories.jsonl
+
+
+@dataclass
 class ServicesConfig:
     bank: str | None = None
     escrows: list[str] = field(default_factory=list)
@@ -207,6 +223,7 @@ class NodeConfig:
     buy: BuyConfig | None = None
     inputs: list[InputConfig] = field(default_factory=list)
     principal: PrincipalConfig = field(default_factory=PrincipalConfig)
+    model: ModelConfig | None = None
     bank_accounts: list[BankAccount] = field(default_factory=list)
     escrow_fee_bps: int = 50
     labeler_min_refunds: int = 2
@@ -226,7 +243,7 @@ class NodeConfig:
     @property
     def is_local(self) -> bool:
         """Can only this machine reach it?"""
-        return self.host in ("localhost", "::1") or self.host.startswith("127.")
+        return _on_this_machine(self.host)
 
 
 # --------------------------------------------------------------------------- field readers
@@ -326,6 +343,29 @@ class _Table:
         extra = sorted(set(self.data) - self.used)
         if extra:
             raise ConfigError(self._p(extra[0]), "unknown key" + (f" (also: {', '.join(extra[1:])})" if extra[1:] else ""))
+
+
+def _on_this_machine(host: str | None) -> bool:
+    return host in ("localhost", "::1") or (host or "").startswith("127.")
+
+
+def _model(t: _Table) -> ModelConfig:
+    m = ModelConfig(
+        base_url=_url(f"{t.path}.base_url", t.str("base_url")), name=t.str("name"), api_key_env=t.str("api_key_env", None),
+        json=t.str("json", "off", choices=("off", "object", "schema")),
+        calls_per_day=t.num("calls_per_day", 200, lo=0, integer=True), concurrency=t.num("concurrency", 4, lo=1, integer=True),
+        max_items=t.num("max_items", 24, lo=1, integer=True), timeout_s=t.num("timeout_s", 60.0, lo=1.0),
+        record=t.bool("record", False))
+    if m.base_url.startswith("http://") and not _on_this_machine(urlsplit(m.base_url).hostname) and not t.bool("allow_plain_http", False):
+        raise ConfigError(f"{t.path}.base_url", "the model is told what the principal likes and is looking for, and this would "
+                                                "go over the network in the clear. Use https, a model on this machine, or set "
+                                                "model.allow_plain_http = true")
+    t.raw("allow_plain_http")
+    if m.api_key_env and m.api_key_env not in os.environ:
+        raise ConfigError(f"{t.path}.api_key_env", f"there is no environment variable {m.api_key_env} (this is the name of one, "
+                                                   "the key itself does not belong in this file)")
+    t.done()
+    return m
 
 
 def _url(path: str, v: str) -> str:
@@ -472,6 +512,9 @@ def parse_config(data: dict, *, base_dir: Path | None = None, source: Path | Non
         public_url=_url("agent.public_url", u) if (u := a.str("public_url", None)) else None,
         allow_plain_http=a.bool("allow_plain_http", False), source=source)
     a.done()
+    if cfg.host in ("0.0.0.0", "::") and cfg.public_url is None:
+        raise ConfigError("agent.public_url", f"is required with host = \"{cfg.host}\", which means every address of this "
+                                              "machine: others have to be told one, e.g. \"https://shop.example.org:8443\"")
     if (t := root.sub("tls")) is not None:
         def file(key: str) -> Path | None:
             v = t.str(key, None)
@@ -523,6 +566,8 @@ def parse_config(data: dict, *, base_dir: Path | None = None, source: Path | Non
         if cfg.principal.mode == "human" and cfg.buy is not None and cfg.buy.attention_per_day is None:
             cfg.buy.attention_per_day = 12
         t.done()
+    if (t := root.sub("model")) is not None:
+        cfg.model = _model(t)
     if (t := root.sub("bank")) is not None:
         if role != "bank":
             raise ConfigError("bank", "only a node with role = \"bank\" may have a [bank] table")
@@ -563,6 +608,8 @@ def _check_role(cfg: NodeConfig) -> None:
         raise ConfigError("sell" if cfg.sell is None else "buy", "a producer has a [sell] table and no [buy] table")
     if role == "prosumer" and cfg.sell is None and cfg.buy is None:
         raise ConfigError("sell", "a prosumer needs a [sell] table, a [buy] table, or both")
+    if cfg.model is not None and not cfg.has_principal:
+        raise ConfigError("model", f"a {role} node goes by fixed rules: money, contracts and labels are not for a model")
     if role in ("bank", "escrow", "logistics", "labeler") and (cfg.sell or cfg.buy or cfg.inputs):
         raise ConfigError("sell" if cfg.sell else "buy" if cfg.buy else "input",
                           f"a {role} node has no sell or buy drive")
@@ -601,5 +648,5 @@ def load_config(path: str | Path) -> NodeConfig:
 
 
 __all__ = ["ConfigError", "NodeConfig", "Capability", "ProductTemplate", "SellConfig", "BuyConfig", "NeedConfig",
-           "InputConfig", "PrincipalConfig", "ServicesConfig", "TlsConfig", "LimitsConfig", "BankAccount", "parse_config",
+           "InputConfig", "PrincipalConfig", "ModelConfig", "ServicesConfig", "TlsConfig", "LimitsConfig", "BankAccount", "parse_config",
            "load_config", "ROLES"]

@@ -67,6 +67,7 @@ table { border-collapse: collapse; width: 100%; font-size: .9375rem; }
 td, th { text-align: left; padding: .35rem .75rem .35rem 0; border-top: 1px solid var(--rule); vertical-align: top; font-weight: 400; }
 th { color: var(--soft); border-top: 0; }
 td.num, th.num { text-align: right; padding-right: 0; }
+td button { padding: .1rem 0; min-height: 1.75rem; white-space: nowrap; text-align: left; }
 #said { position: fixed; left: 50%; bottom: 1.25rem; transform: translateX(-50%); background: var(--door); color: var(--paper);
         padding: .6rem 1rem; border-radius: 3px; max-width: min(90vw, 40rem); }
 #said:empty { display: none; }
@@ -230,8 +231,9 @@ function person(p, asks) {
            : [btn(t("askThem"), "yes", (b) => act(b, "person", { did: p.did, yes: true, note: note.value }, t("askedThem"))), btn(t("notNow"), "", (b) => act(b, "person", { did: p.did, yes: false }))],
       btn(t("block"), "plain", (b) => act(b, "person", { did: p.did, block: true }))));
 }
-function askForm() {
+function askForm(onSale) {
   const f = {};
+  const known = (e) => { const k = onSale[e.target.value.trim()]; if (k) f.kind.value = k; };
   const field = (k, label, node) => { f[k] = node; return el("label", {}, label, node); };
   return el("form", { class: "ask", onsubmit: (e) => { e.preventDefault();
       act(e.submitter, "need", { text: f.text.value, kind: f.kind.value, category: f.cat.value.trim(), max_price: Number(f.max.value), quantity: Number(f.qty.value) }, t("asked"));
@@ -239,7 +241,8 @@ function askForm() {
     el("h2", {}, t("ask")),
     field("text", t("askText"), el("input", { type: "text", required: true, maxlength: "200" })),
     field("kind", t("askKind"), el("select", {}, el("option", { value: "physical" }, t("physical")), el("option", { value: "information" }, t("information")))),
-    field("cat", t("askCat"), el("input", { type: "text", required: true, maxlength: "60" })),
+    field("cat", t("askCat"), el("input", { type: "text", required: true, maxlength: "60", list: "on-sale", onchange: known })),
+    el("datalist", { id: "on-sale" }, Object.keys(onSale).map((c) => el("option", { value: c }))),
     field("max", t("askMax"), el("input", { type: "number", required: true, min: "0.01", step: "0.01" })),
     field("qty", t("askQty"), el("input", { type: "number", required: true, min: "1", step: "1", value: "1" })),
     el("button", { class: "yes" }, t("askGo")));
@@ -314,7 +317,7 @@ function draw(s) {
   const p = s.principal, old = document.querySelector("form.ask"), typed = old ? [...old.querySelectorAll("input,select")].map((x) => x.value) : null;
   const parts = [];
   if (p) {
-    const form = askForm();
+    const form = askForm(p.onSale);
     if (typed) [...form.querySelectorAll("input,select")].forEach((x, i) => { x.value = typed[i]; });   // a refresh does not eat what was typed
     parts.push(form, door(p));
   }

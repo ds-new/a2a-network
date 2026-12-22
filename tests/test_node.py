@@ -73,6 +73,34 @@ def test_example_configs_parse():
     alice = load_config(EXAMPLES / "alice.toml")
     assert alice.role == "consumer" and alice.buy.needs[0].max_price == 35.0 and alice.sell is None
     assert alice.buy.likes == {"coffee": 0.8, "coffee-news": 0.6}
+    mei = load_config(EXAMPLES / "mei.toml")
+    assert mei.principal.mode == "human" and mei.buy.attention_per_day == 12 and mei.buy.social.contact == {"email": "mei@example.org"}
+    # what is commented out there is right, too
+    text = (EXAMPLES / "mei.toml").read_text(encoding="utf-8")
+    model = "\n".join(x.removeprefix("# ") for x in text[text.index("# [model]"):].splitlines())
+    import tomllib  # noqa: PLC0415
+    assert set(tomllib.loads(model)["model"]) == {"base_url", "name", "api_key_env", "json", "calls_per_day", "record"}
+
+
+def test_the_example_for_a_public_node(tmp_path):
+    for name in ("shop.toml", "fullchain.pem", "privkey.pem"):
+        (tmp_path / name).write_text((EXAMPLES.parent / "public" / "shop.toml").read_text(encoding="utf-8") if name == "shop.toml" else "-")
+    cfg = load_config(tmp_path / "shop.toml")
+    assert cfg.base_url == "https://shop.example.org:8443" and not cfg.is_local and cfg.tls.key and cfg.limits.peers_per_host == 4
+    d = doc("consumer")
+    d["agent"].update(host="0.0.0.0", allow_plain_http=True)
+    with pytest.raises(ConfigError, match="agent.public_url"):
+        parse_config(d)
+
+
+def test_a_node_can_say_who_it_is_before_it_has_an_account(tmp_path, capsys):
+    from agora.node.__main__ import main as node_main  # noqa: PLC0415
+    (tmp_path / "x.toml").write_text((EXAMPLES / "alice.toml").read_text(encoding="utf-8"), encoding="utf-8")
+    assert node_main(["--config", str(tmp_path / "x.toml"), "--whoami"]) == 0
+    said = capsys.readouterr().out
+    who = dict(line.split() for line in said.splitlines())
+    assert set(who) == {"agent", "principal"} and all(v.startswith("did:key:z") for v in who.values())
+    assert node_main(["--config", str(tmp_path / "x.toml"), "--whoami"]) == 0 and capsys.readouterr().out == said   # and it stays so
 
 
 @pytest.mark.parametrize("mutate, field", [
@@ -396,6 +424,36 @@ def test_localnet_subprocesses_trade(tmp_path):
     assert all(c == 0 for c in codes.values()), codes            # SIGTERM: graceful exit, state written
     assert json.loads((tmp_path / "state" / "roaster" / st.STATE).read_text())["ticks"] >= 5
     assert time.monotonic() - t0 < 60
+
+
+def test_a_network_with_you_in_it(tmp_path):
+    """``localnet --with-me``: one of the agents asks the person at this machine, who has a page for it."""
+    nodes = write_configs(tmp_path, tick_seconds=0.3, with_me=True)
+    assert [n["name"] for n in nodes][-1] == "me" and load_config(tmp_path / "me.toml").principal.mode == "human"
+    assert load_config(tmp_path / "alice.toml").buy.social.about.startswith("Weekend climber")
+    net = LocalNet(tmp_path, nodes, ticks=10**9, timeout=60)
+    mine = nodes[-1]
+    try:
+        net.start()
+        url, key = net.page("me").split("#")
+        assert httpx.get(url, trust_env=False).status_code == 200
+        end = time.monotonic() + 40
+        while time.monotonic() < end:
+            p = net.get_state(mine)["principal"]
+            if p["inbox"] and p["people"]["suggestions"]:
+                break
+            time.sleep(0.3)
+        assert p["inbox"] and p["people"]["suggestions"] and {"coffee", "tea"} <= set(p["onSale"])
+        assert httpx.post(url.replace("/ui", "/need"), headers={"authorization": f"Bearer {key}"}, trust_env=False, json={
+            "text": "oolong tea leaves", "kind": "physical", "category": "tea", "max_price": 22}).status_code == 201
+        while time.monotonic() < end and not net.get_state(mine)["principal"]["arrived"]:
+            time.sleep(0.3)
+        assert [a["title"] for a in net.get_state(mine)["principal"]["arrived"]] == ["oolong tea leaves"]
+    finally:
+        codes = net.stop()
+    assert all(c == 0 for c in codes.values()), codes
+    books = net.audit()
+    assert books["problems"] == []
 
 
 # --------------------------------------------------------------------------- a generated network of any size
