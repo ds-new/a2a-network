@@ -483,3 +483,30 @@ def test_people_do_not_offer_more_than_a_thing_is_worth_to_them_on_average():
                     worth.append(p.valuation({"offerId": "x", "kind": PHYSICAL, "category": n["category"]}))
                 ratio.append(sum(worth) / len(worth) / n["max_price"])
     assert len(ratio) > 500 and all(0.98 < r < 1.02 for r in ratio)
+
+
+def test_a_carrier_takes_what_is_paid_for_and_remembers_nothing_else():
+    """Fifty thousand free orders used to push every honest parcel out of its table; returns were impossible after that."""
+    async def scenario(w):
+        shop, alice, m = shop_of(w), w.person("alice", ["coffee"], funds=300.0), KeyPair.from_seed("stranger")
+        await w.up()
+        deal = await alice.buy(cand(await shop.produce("coffee")), reservation=40)
+        co = w.escrow.contracts[deal["escrowId"]]["checkout"]
+        offer = {"offerId": "o", "title": "nothing", "category": "coffee", "kind": PHYSICAL, "price": {"amount": 1.0, "currency": "USD"},
+                 "referral": {"bps": 0, "maxDepth": 0}, "shipping": {"days": 1}}
+        for i in range(30):
+            escrow = w.escrow.did if i % 2 else KeyPair.from_seed("my own escrow").did
+            token = make_checkout(m, buyer=m.did, offer={**offer, "offerId": f"o{i}"}, quantity=1, unit_price=1.0, escrow=escrow, referral_chain=[],
+                                  region="SG", round_idx=0, carrier=w.carrier.did)
+            for kind, order in (("agora.ship", {"type": "agora.ship-order", "checkout": token, "escrowId": deal["escrowId"]}),
+                                ("agora.call-off", {"type": "agora.call-off", "checkout": token, "escrowId": deal["escrowId"]})):
+                d = alice.status_data(await alice.send(w.carrier.rpc_url, {"type": kind, "order": sign_instruction(m, order)}))
+                assert d["type"] == ("agora.error" if kind == "agora.ship" else "agora.delivery.none")
+        assert len(w.carrier.shipped) == 1
+        back = sign_instruction(alice.key, {"type": "agora.return-order", "checkout": co})
+        assert alice.status_data(await alice.send(w.carrier.rpc_url, {"type": "agora.return", "order": back}))["type"] == "agora.delivery"
+        # they are remembered for as long as anybody can ask about them
+        clock.get_clock().advance(61 * DAY)
+        w.carrier.housekeeping()
+        assert w.carrier.shipped == {}
+    run(scenario)

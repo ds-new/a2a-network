@@ -427,8 +427,8 @@ def restore_buyer(b, s: dict) -> None:
     b.decoys = list(s.get("decoys") or [])
     if b.social is not None and s.get("social"):
         b.social.restore(s["social"])
-    # The bank counts spending per open payment mandate. Signing a new one at every start would give the
-    # agent a fresh budget each restart, so the saved mandates are kept while they still say the same thing.
+    # The saved mandates are kept while they still say the same thing. (What was spent does not depend on that: the bank
+    # counts it for the agent, whatever mandate it paid under.)
     m, now = s.get("mandates") or {}, clock.now()
     if m.get("checkout") and _same_mandate(m["checkout"], b.open_checkout, now):
         b.open_checkout = m["checkout"]
