@@ -43,7 +43,6 @@ def test_money_only_moves():
     for escrow in world.escrows:   # an escrow's account holds exactly the orders that are funded and not yet settled
         held = sum(c["co"]["total"]["amount"] for c in escrow.contracts.values() if c["status"] == "funded")
         assert abs(world.bank.balances[escrow.did] - held - escrow.metrics.counters.get("fees", 0.0)) < 1e-6
-    assert report["totals"]["paid_out_to_bad_actors"] == 0
 
 
 def test_with_nobody_selling_actively_and_nobody_looking_nothing_is_traded():

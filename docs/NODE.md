@@ -131,7 +131,7 @@ python -m agora.node.audit /tmp/killed/state/bank /tmp/killed/state/escrow   # �
 <!-- crash results -->
 <!-- /crash results -->
 
-`audit` 只读磁盘上的文件：银行的余额等于开户的钱，托管账户里的钱等于它还没结算的订单加手续费，每一份合约的收支和银行流水一致。
+`audit` 只读磁盘上的文件：银行的余额等于开户的钱，托管账户里的钱等于它还没结算的订单加手续费，每一份合约的收支和银行流水一致。付给了托管方、却还没有哪一单认领的钱单独列出来：买方刚付完款时是正常的，托管方一天之后会把它退回去，超过两天还在就算对不上。
 
 ## 6. 放到公网上
 
@@ -158,7 +158,7 @@ curl -s -H "Authorization: Bearer $TOKEN" $LOCAL/local/need \
 |---|---|
 | `GET /local/state` | 全部状态：身份、余额、授权额度、需求、门里门外、到货、买过的、在卖的、口味、最近的决策和理由、计数器 |
 | `POST /local/need`、`/local/need/cancel` | 提一条需求、不找了 |
-| `POST /local/react` | 对放进来的一件东西表态：buy、like、no、hide、share |
+| `POST /local/react` | 对放进来的一件东西表态：buy、like、no、hide、share。buy 可以带 `maxPrice`（每件最多出多少，不写就是页面上的现价）；东西已经换了说法的，买不成 |
 | `POST /local/judge` | 到货：`{escrowId, ok, rating?}` 留下或退回 |
 | `POST /local/complain` | 事后发现不对，记到卖家的记录上 |
 | `POST /local/taste`、`/local/unblock` | 改口味、放回来 |
@@ -183,7 +183,7 @@ python -m agora.node.localnet --dir /tmp/killed --ticks 20 --kill 15         # �
 
 ## 9. 已知限制
 
-- **密钥明文存在本机文件里**，只靠文件权限保护；委托人的种子和智能体在同一个进程里。内核智能体拿到的只是签好的授权，但拿到节点进程或 `identity.json` 的人可以签任意授权。要去掉这一条，授权得在别处（比如手机上）签好再送进来。
+- **密钥明文存在本机文件里**，只靠文件权限保护；委托人的种子和智能体在同一个进程里。内核智能体拿到的只是签好的授权，但拿到节点进程或 `identity.json` 的人可以签任意授权。要去掉这一条，授权得在别处（比如手机上）签好再送进来。同样的原因，调低额度只影响之后签的授权，之前签的那份在到期（最多 30 天）之前仍然有效。
 - **银行、托管、物流是演示用的**：一家银行，余额是本地文件；没有真实的包裹，`confirm_delivery` / `confirm_return` 没接上扫描记录之前，承运方照单签字。
 - **没有 NAT 穿透**：要让别人找到，需要一个连得到的地址或一个反向代理。
 - **磁盘坏了、换回旧备份**不在保护范围内：银行如果被换回昨天的快照，昨天之后的付款就不见了。银行和托管是单点。

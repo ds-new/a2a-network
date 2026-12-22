@@ -12,8 +12,10 @@ from __future__ import annotations
 import base64
 import logging
 import random
+import sys
 from collections import OrderedDict
 from dataclasses import dataclass, field
+from itertools import islice
 from typing import Any, Awaitable, Callable
 
 from .. import __version__, clock
@@ -76,14 +78,24 @@ def read_floors(want) -> dict[tuple[str, str], float]:
             and isinstance(r[2], (int, float))}
 
 
+_same: dict[frozenset, frozenset] = {}
+
+
+def one_of(s: frozenset) -> frozenset:
+    """The same set of topics is said by many, about many: it is kept once."""
+    if len(_same) > 20_000:
+        _same.clear()
+    return _same.setdefault(s, s)
+
+
 def read_want(want) -> tuple[frozenset | None, frozenset]:
     """What another agent says it carries: its topics (None: everything) and kinds of objects. Hostile input."""
     want = want if isinstance(want, dict) else {}
     t = want.get("topics")
-    topics = EVERYTHING if t == "*" else frozenset(x for x in t[:200] if isinstance(x, str) and len(x) <= 200) \
+    topics = EVERYTHING if t == "*" else one_of(frozenset(x for x in t[:200] if isinstance(x, str) and len(x) <= 200)) \
         if isinstance(t, list) else frozenset()
     kinds = want.get("kinds")
-    kinds = frozenset(k for k in kinds if k in GOSSIP_KINDS) if isinstance(kinds, list) else CORE_KINDS
+    kinds = one_of(frozenset(k for k in kinds if k in GOSSIP_KINDS)) if isinstance(kinds, list) else CORE_KINDS
     return topics, kinds
 
 
@@ -434,9 +446,11 @@ class AgoraAgent:
         heard = list(self.hints.items())
         pool += heard if len(heard) <= 200 else self.net_rng.sample(heard, 200)
         self.net_rng.shuffle(pool)
-        close = sorted((x for x in pool if overlap(x[1], topics) > 0), key=lambda x: -min(3, overlap(x[1], topics)))[: n - 4]
-        some = [x for x in pool if x not in close][: n - len(close)]
-        return [{"base": base, "topics": "*" if t is None else sorted(t)[:60]} for base, t in close + some]
+        common = [min(3, overlap(t, topics)) for _, t in pool]
+        close = sorted((i for i, c in enumerate(common) if c > 0), key=lambda i: -common[i])[: n - 4]
+        named = {pool[i][0] for i in close}
+        some = list(islice((i for i, x in enumerate(pool) if x[0] not in named), n - len(close)))
+        return [{"base": base, "topics": "*" if t is None else sorted(t)[:60]} for base, t in (pool[i] for i in close + some)]
 
     def hear_of(self, introductions) -> None:
         """Agents mentioned by others. Only a hint: an agent is known once its signed card has been read."""
@@ -449,7 +463,7 @@ class AgoraAgent:
                 continue
             topics, _ = read_want(i)
             self.hints.pop(base, None)
-            self.hints[base] = topics
+            self.hints[sys.intern(base)] = topics
             for t in topics or ():
                 self._hear_of_topic(t)
         while len(self.hints) > MAX_HINTS:

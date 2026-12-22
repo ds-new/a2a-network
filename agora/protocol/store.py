@@ -24,8 +24,9 @@ from __future__ import annotations
 import hashlib
 import heapq
 import math
+import weakref
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable, Iterable
 
 from .. import clock
@@ -76,30 +77,41 @@ class Parsed:
     expires: float
     gid: bytes               # its name when two agents compare what they hold
     embedded: tuple[str, ...] = ()   # the offer inside an endorsement, the settlement inside a review
+    digest: bytes = b""      # of the token
+    # the keys it goes by in every store that has it: made once, not once in each of a thousand stores
+    name: tuple[str, str] = field(init=False)              # (kind, key)
+    by: tuple[str, str] = field(init=False)                # (kind, author)
+    age: tuple[float, bytes] = field(init=False)           # (issued, gid)
+    end: tuple[float, str, str] = field(init=False)        # (expires, kind, key)
+    version: tuple[float, str] = field(init=False)         # (issued, key)
+    cls: str = field(init=False)                           # its kind; "report" for an offer that is about somebody else's goods
 
-    @property
-    def cls(self) -> str:
-        return "report" if self.kind == "offer" and self.payload.get("about") else self.kind
+    def __post_init__(self):
+        for k, v in (("name", (self.kind, self.key)), ("by", (self.kind, self.author)), ("age", (self.issued, self.gid)),
+                     ("end", (self.expires, self.kind, self.key)), ("version", (self.issued, self.key)),
+                     ("cls", "report" if self.kind == "offer" and self.payload.get("about") else self.kind)):
+            object.__setattr__(self, k, v)
 
 
 class _Shared:
-    """Objects already verified by some store in this process. One agent alone gains little from it; a
-    simulation of a thousand agents verifies, parses and stores every object once instead of a thousand
-    times. What is remembered depends on the token alone; anything that depends on who asks or when is
-    decided again by each store."""
+    """Objects already verified by some store in this process: the last few thousand, and all that some store still
+    holds. One agent alone gains little from it; a simulation of a thousand agents verifies, parses and
+    keeps every object once instead of a thousand times. What is remembered depends on the token alone;
+    anything that depends on who asks or when is decided again by each store."""
 
     def __init__(self, limit: int = 5_000):
         self.limit = limit
         self._items: dict[bytes, Parsed] = {}
+        self._held: weakref.WeakValueDictionary[bytes, Parsed] = weakref.WeakValueDictionary()
 
     def get(self, digest: bytes) -> Parsed | None:
-        return self._items.get(digest)
+        return self._items.get(digest) or self._held.get(digest)
 
     def put(self, digest: bytes, obj: Parsed) -> None:
         if len(self._items) >= self.limit:
             for old in list(self._items)[: max(1, self.limit // 4)]:
                 del self._items[old]
-        self._items[digest] = obj
+        self._items[digest] = self._held[digest] = obj
 
 
 SHARED = _Shared()
@@ -159,7 +171,7 @@ def parse(token: str, digest: bytes | None = None) -> Parsed | None:
     except (ProtocolError, SignatureError, KeyError, TypeError, ValueError, AttributeError, RecursionError):
         return None
     obj = Parsed(kind, key, token, p, author, topics, float(issued), float(expires),
-                 hashlib.blake2b(f"{kind}:{key}".encode(), digest_size=8).digest(), embedded)
+                 hashlib.blake2b(f"{kind}:{key}".encode(), digest_size=8).digest(), embedded, digest)
     SHARED.put(digest, obj)
     return obj
 
@@ -219,6 +231,7 @@ class ObjectStore:
             return None
         if wanted is not None and not wanted(obj.kind, obj.topics):
             return None
+        digest = obj.digest         # (the same bytes for everybody who has it)
         if len(token) > MAX_OF_KIND.get(obj.kind, MAX_TOKEN) or (
                 obj.kind == "interest" and obj.author != self.owner and not card_is_for(obj.payload, self.owner)):
             # (an interest card that is not public was given to somebody. It is not theirs to pass on, and whoever
@@ -256,18 +269,18 @@ class ObjectStore:
 
     def _insert(self, o: Parsed) -> bool:
         now = clock.now()
-        if o.issued > now + 300 or (o.kind, o.key) in self._objects:
+        if o.issued > now + 300 or o.name in self._objects:
             return False
         what = article(o.payload) if o.kind == "offer" else None
         if what is not None:
             # what its seller said last about an article counts, also when that has run out: what it said before does not
             # come back then (it may still be going round)
             last = self._latest.get(what)
-            if last is not None and (o.issued, o.key) < last:
+            if last is not None and o.version < last:
                 self._replaced(o, what)
                 return False
             self._latest.pop(what, None)
-            self._latest[what] = (o.issued, o.key)
+            self._latest[what] = o.version
             if len(self._latest) > 5000:
                 for k in list(self._latest)[:1000]:
                     if k not in self._article:
@@ -281,7 +294,7 @@ class ObjectStore:
             self._turn_down(o)
             return False   # the word of an escrow this agent does not trust proves nothing to it
         if o.kind in ("interest", "capability"):   # one card per agent: the newest
-            mine = self._by_author.get((o.kind, o.author))
+            mine = self._by_author.get(o.by)
             if mine:
                 cur = self._objects[(o.kind, next(iter(mine)))]
                 self._turn_down(o if cur.issued >= o.issued else cur)
@@ -320,24 +333,24 @@ class ObjectStore:
             self.interest_cards[o.author] = entry
         elif o.kind == "capability":
             self.capability_cards[o.author] = entry
-        self._objects[(o.kind, o.key)] = o
+        self._objects[o.name] = o
         self._turned.pop(o.gid, None)
         for t in topics:
             self._topics[t][o.gid] = o
             self._held[(t, cls)] += 1
-            heapq.heappush(self._ages[(t, cls)], (o.issued, o.gid))
-        self._by_author[(o.kind, o.author)][o.key] = None
+            heapq.heappush(self._ages[(t, cls)], o.age)
+        self._by_author[o.by][o.key] = None
         self._count[o.kind] += 1
         if math.isfinite(o.expires):
-            heapq.heappush(self._expiry, (o.expires, o.kind, o.key))
+            heapq.heappush(self._expiry, o.end)
         self.version += 1
         for token in o.embedded:
             self.add(token)
         self._keep_within_limits(o)
-        return (o.kind, o.key) in self._objects   # (older than everything kept on a full topic, it went straight out again)
+        return o.name in self._objects   # (older than everything kept on a full topic, it went straight out again)
 
     def _keep_within_limits(self, newest: Parsed) -> None:
-        mine, most = self._by_author[(newest.kind, newest.author)], self.per_author[newest.kind]
+        mine, most = self._by_author[newest.by], self.per_author[newest.kind]
         if len(mine) > most and newest.author != self.owner and (len(mine) > 10 * most or not self.known(newest.author)):
             oldest = min((self._objects[(newest.kind, k)] for k in mine), key=lambda o: o.issued)
             self._turn_down(oldest)
@@ -365,7 +378,7 @@ class ObjectStore:
                 self._remove(o)
 
     def _remove(self, o: Parsed) -> None:
-        if self._objects.pop((o.kind, o.key), None) is None:
+        if self._objects.pop(o.name, None) is None:
             return
         p = o.payload
 
@@ -406,11 +419,11 @@ class ObjectStore:
             self.capability_cards.pop(o.author, None)
         for t in o.topics:
             self._drop_from_topic(o, t, whole=True)
-        mine = self._by_author.get((o.kind, o.author))
+        mine = self._by_author.get(o.by)
         if mine is not None:
             mine.pop(o.key, None)
             if not mine:
-                del self._by_author[(o.kind, o.author)]
+                del self._by_author[o.by]
         self._count[o.kind] -= 1
         self.version += 1
 

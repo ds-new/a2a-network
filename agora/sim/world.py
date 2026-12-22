@@ -171,6 +171,7 @@ class SimConfig:
     seed: int = 7
     scammers: bool = True
     x_fraction: float = 0.5       # share of persons' agents that register X's ranking stack as skills
+    strict_fraction: float = 0.6  # ... that go by the strict labeler (of the others half go by the lenient one, half by none)
     friends: int = 3
     concurrency: int = 8
     starting_balance: float = 500.0   # what a person starts with when ``budgets`` is off
@@ -772,7 +773,8 @@ class World:
             name = f"c{i:02d}"
             p = Principal(self, name, random.Random(cfg.seed * 1000 + i))
             u = rng.random()
-            labelers = ({self.labelers[0].did} if u < 0.6 else {self.labelers[1].did} if u < 0.8 else set())
+            strict = cfg.strict_fraction
+            labelers = {self.labelers[0].did} if u < strict else {self.labelers[1].did} if u < (1 + strict) / 2 else set()
             v = rng.random()   # which reviewers this person chose to rely on (like labelers: their choice)
             relies_on = set(honest_labs) if v < 0.6 else set(honest_labs[:1]) if v < 0.8 else set()
             # ... and which escrow its agent names first; the seller takes the first one it trusts as well

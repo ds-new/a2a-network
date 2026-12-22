@@ -40,6 +40,10 @@ def _logit(p: float) -> float:
     return math.log(p / (1 - p))
 
 
+def _sigmoid(x: np.ndarray) -> np.ndarray:
+    return 1 / (1 + np.exp(-np.clip(x, -60, 60)))       # (beyond that it is 0 or 1 in any precision)
+
+
 class HashEmbedder:
     def __init__(self, table_size: int, n_hashes: int = 2):
         self.table_size = table_size
@@ -75,7 +79,7 @@ class PhoenixLite:
     PARAMS = ("E", "Wq", "Wk", "Wv", "Wo", "W1", "b1", "W2", "b2")
 
     def __init__(self, d: int = 24, hidden: int = 32, table_size: int = 4096, n_hashes: int = 2,
-                 lr: float = 0.02, reg_weight: float = 0.1, seed: int = 0):
+                 lr: float = 0.02, reg_weight: float = 0.1, seed: int = 0, dtype=np.float32):
         rng = np.random.default_rng(seed)
         self.d, self.hidden = d, hidden
         self.embed = HashEmbedder(table_size, n_hashes)
@@ -88,6 +92,7 @@ class PhoenixLite:
             "W2": rng.normal(0, 0.05, (hidden, N_BIN + 1)),
             "b2": np.array([_logit(PRIORS[a]) for a in BINARY_ACTIONS] + [math.log1p(20.0)]),
         }
+        self.p = {k: v.astype(dtype) for k, v in self.p.items()}
         self.lr, self.reg_weight = lr, reg_weight
         self._m = {k: np.zeros_like(v) for k, v in self.p.items()}
         self._v = {k: np.zeros_like(v) for k, v in self.p.items()}
@@ -134,7 +139,7 @@ class PhoenixLite:
         if not candidates:
             return []
         Y, _ = self._forward(user, history, candidates)
-        probs = 1 / (1 + np.exp(-Y[:, :N_BIN]))
+        probs = _sigmoid(Y[:, :N_BIN])
         dwell = np.expm1(np.clip(Y[:, N_BIN], 0, 8))
         out = []
         for i in range(len(candidates)):
@@ -152,7 +157,7 @@ class PhoenixLite:
         bce = np.logaddexp(0, logits) - lab * logits
         loss = bce.mean()
         dY = np.zeros_like(Y)
-        dY[:, :N_BIN] = (1 / (1 + np.exp(-logits)) - lab) / bce.size
+        dY[:, :N_BIN] = (_sigmoid(logits) - lab) / bce.size
         valid = ~np.isnan(ex.dwell)
         if valid.any():
             target = np.log1p(np.where(valid, ex.dwell, 0.0))

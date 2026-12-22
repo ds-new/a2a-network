@@ -14,7 +14,7 @@ def _example(rng, n_hist=3, n_cand=4):
 
 def test_gradients_match_finite_differences():
     rng = np.random.default_rng(1)
-    m = PhoenixLite(d=4, hidden=5, table_size=64, seed=3)
+    m = PhoenixLite(d=4, hidden=5, table_size=64, seed=3, dtype=np.float64)
     ex = _example(rng)
     _, grads = m.loss_and_grads(ex)
     eps = 1e-6
@@ -37,7 +37,7 @@ def test_gradients_match_finite_differences():
 
 
 def test_candidate_isolation_scores_do_not_depend_on_batch():
-    m = PhoenixLite(seed=0)
+    m = PhoenixLite(seed=0, dtype=np.float64)
     user, hist = ["user:a"], [["offer:h1", "act:click"]]
     target = ["offer:t", "cat:coffee"]
     alone = m.predict(user, hist, [target])[0]

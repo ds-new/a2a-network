@@ -40,7 +40,8 @@ ARMS = {
     "no-evidence": ("买方不看评测", "buyers ignore test reports"),
     "no-compare": ("一条需求只问一家", "one seller asked per request"),
     "wash": ("假货商给自己刷 4 个假买家", "the counterfeiter invents 4 customers"),
-    "all-x": ("人人带 X 技能", "everybody has X's skills"),
+    "same-tools": ("人人有平台那套工具", "everybody has the platform's tools"),
+    "slow-gossip": ("8 小时只交换 1 次信息", "notes compared once in 8 hours"),
 }
 MEASURES: dict[str, tuple[str, str, int]] = {
     "deals": ("成交笔数（全部）", "deals (all)", 1),
@@ -188,7 +189,7 @@ class Page:
         return self.table([self.t("类型", "kind"), self.t("卖方 → 买方", "seller → buyer"), self.t("成交笔数", "deals"), self.t("成交额", "value")], rows)
 
     def aids(self) -> list[str]:
-        arms = [a for a in ("no-evidence", "no-compare", "wash", "all-x") if a in self.heads]
+        arms = [a for a in ("no-evidence", "no-compare", "wash", "same-tools", "slow-gossip") if a in self.heads]
         keys = ["need_fulfilment", "welfare.to_persons", "welfare.to_sellers", "needs_paid_over_list", "mean_true_quality_bought", "safety.paid_to_bad_actors"]
         return self.table(["", self.arm("full"), *(self.t("差：", "change: ") + self.arm(a) for a in arms)],
                           [[self.label(k), self.col("full", k), *(self.diff("full", a, k) for a in arms)] for k in keys])

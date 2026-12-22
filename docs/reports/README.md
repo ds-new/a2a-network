@@ -9,5 +9,7 @@
 | `verify-round3.md` | 第三轮验收：攻击第二轮新增的机制 | 第 6 节 |
 | `verify-round4.md` | 第四轮验收：攻击第三轮的修复 | 第 7 节 |
 | `analysis.md` | 结果分析：核对 README 的结论，判断与改进建议 | 第 8 节 |
+| `v0.4-verification.md` | v0.4 第一次验收：39 个问题 | 同一个文件的前半部分；`docs/DESIGN-v0.4.md` 第 8 节 |
+| `v0.4-verification-2.md` | v0.4 第二次验收：攻击第一次的修复和之后写的代码，30 个问题 | 同一个文件的前半部分；`docs/DESIGN-v0.4.md` 第 8 节 |
 
 第四轮报告里有一处笔误：它写种子 7 的 `passed_between_bad_actors` 为 0，实际是 67.67（串通的评测方买下假货商的两件货）；`paid_out_to_bad_actors` 为 0 是对的。

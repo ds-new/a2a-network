@@ -23,8 +23,11 @@ show them to.
 
 Which of these it is can be told apart with two more baselines: ``platform_bargain`` lets the agents on the
 platform ask several sellers for a price and bargain with them, exactly as in the network, and with
-``platform_commission_bps=0`` as well the platform takes nothing. What is then left between that and the network
-is matching alone: one place that knows everything against agents that know what they came across.
+``platform_commission_bps=0`` as well the platform takes nothing. What is then left between that and the network is one
+place that knows everything (who likes what, what is still in stock, what everybody was shown) against agents that
+know what they came across; and what comes with it: here everybody has X's skills and the strict labeler, in the
+network half and three in five do; there, friends pass things on. A network in which everybody has the platform's
+tools (``x_fraction=1, strict_fraction=1``) shows how much of the difference is tools.
 """
 
 from __future__ import annotations

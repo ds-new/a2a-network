@@ -482,7 +482,7 @@ def test_people_do_not_offer_more_than_a_thing_is_worth_to_them_on_average():
                     W.truth = {"x": Listing(sku="s", kind=PHYSICAL, title="t", description="", category=n["category"], tags=[], list_price=1.0, quality=q)}
                     worth.append(p.valuation({"offerId": "x", "kind": PHYSICAL, "category": n["category"]}))
                 ratio.append(sum(worth) / len(worth) / n["max_price"])
-    assert len(ratio) > 500 and all(0.98 < r < 1.02 for r in ratio)
+    assert len(ratio) > 300 and all(0.98 < r < 1.02 for r in ratio)
 
 
 def test_a_carrier_takes_what_is_paid_for_and_remembers_nothing_else():

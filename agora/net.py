@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import importlib.util
 import socket
+import sys
 
 try:
     import httpx  # type: ignore
@@ -15,6 +17,11 @@ except ImportError:  # pragma: no cover
     import httpx2 as httpx  # type: ignore
 
 import uvicorn
+
+if "sniffio" not in sys.modules and importlib.util.find_spec("sniffio") is None:
+    # httpx tries to import it with every request to an ASGI app, and each time the whole path is searched for it in
+    # vain, which took a twentieth of a simulation. This says "not there" without looking
+    sys.modules["sniffio"] = None  # type: ignore[assignment]
 
 
 class MemoryNetwork(httpx.AsyncBaseTransport):

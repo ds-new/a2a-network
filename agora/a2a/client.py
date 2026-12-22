@@ -14,7 +14,6 @@ except ImportError:  # pragma: no cover
 from .card import jsonrpc_url, verify_agent_card
 from .types import A2A_VERSION, AGENT_CARD_PATH, A2AError, InvalidAgentResponseError, checked_answer
 
-_ids = itertools.count(1)
 
 
 class A2AClient:
@@ -23,6 +22,7 @@ class A2AClient:
         self.http = http or httpx.AsyncClient(timeout=timeout, trust_env=False)
         self.extensions = list(extensions)
         self.bytes_sent = self.bytes_received = 0
+        self._ids = itertools.count(1)
         self.max_response: int | None = None   # bytes; a node on the open network sets it (whom it asks may be anyone)
 
     async def aclose(self) -> None:
@@ -44,7 +44,7 @@ class A2AClient:
     async def call(self, rpc_url: str, method: str, params: dict, *, extensions: list[str] | None = None,
                    auth: str | None = None) -> Any:
         """``auth``: the Authorization header, for agents that show a task only to the one it belongs to."""
-        payload = {"jsonrpc": "2.0", "id": next(_ids), "method": method, "params": params}
+        payload = {"jsonrpc": "2.0", "id": next(self._ids), "method": method, "params": params}
         headers = self._headers(extensions)
         if auth:
             headers["Authorization"] = auth
@@ -101,7 +101,7 @@ class A2AClient:
 
     async def _sse(self, rpc_url: str, method: str, params: dict, extensions: list[str] | None,
                    auth: str | None = None) -> AsyncIterator[dict]:
-        payload = {"jsonrpc": "2.0", "id": next(_ids), "method": method, "params": params}
+        payload = {"jsonrpc": "2.0", "id": next(self._ids), "method": method, "params": params}
         headers = {**self._headers(extensions), "Accept": "text/event-stream"}
         if auth:
             headers["Authorization"] = auth

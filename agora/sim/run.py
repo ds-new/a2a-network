@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import gc
 import json
 import statistics
 import sys
@@ -137,6 +138,9 @@ def markdown(rep: dict) -> str:
 
 
 async def run_world(cfg: SimConfig, out_dir: Path, verbose: bool = True) -> dict:
+    # what a large population keeps lives long: going through all of it for garbage after every few thousand
+    # allocations, as is the default, takes a tenth of the time
+    gc.set_threshold(100_000, 20, 50)
     world = World(cfg)
     t0 = time.time()
     await world.setup()
@@ -226,7 +230,7 @@ def summarize(reports: list[dict]) -> dict:
                  "switches": {k: reports[0]["config"][k] for k in ("seller_push", "buyer_pull", "browse", "evidence", "compare_quotes",
                                                                    "suppliers", "data_vendors", "reviewers", "creators",
                                                                    "platform", "platform_bargain", "platform_commission_bps", "wash", "budgets",
-                                                                   "x_fraction")}}
+                                                                   "x_fraction", "strict_fraction", "gossip")}}
     for k in sorted({k for h in heads for k in h}):
         out[k] = ms([h.get(k) for h in heads])
     out["money_conserved_all"] = all(r["totals"]["money_conserved"] for r in reports)
@@ -262,6 +266,7 @@ def main() -> int:
     ap.add_argument("--wash", type=int, default=0, help="customers the counterfeit seller invents for itself")
     ap.add_argument("--social", type=float, default=None, help="share of persons open to meeting people (default 0.6)")
     ap.add_argument("--x-share", type=float, default=0.5, help="share of persons whose agent has X's ranking skills (on a platform: all)")
+    ap.add_argument("--strict-share", type=float, default=0.6, help="share of persons who go by the strict labeler (on a platform: all)")
     ap.add_argument("--v02-economy", action="store_true",
                     help="the v0.2 population: no suppliers, data vendors, reviewers or creators")
     ap.add_argument("--out", default="runs/latest")
@@ -279,7 +284,8 @@ def main() -> int:
                   scammers=not args.no_scammers, llm=args.llm, trajectories=args.trajectories,
                   producer_learning=not args.no_producer_learning, seller_push=not args.no_seller_push,
                   buyer_pull=not args.no_buyer_pull, evidence=not args.no_evidence,
-                  compare_quotes=not args.no_compare, browse=not args.no_browse, x_fraction=args.x_share, gossip=args.gossip)
+                  compare_quotes=not args.no_compare, browse=not args.no_browse, x_fraction=args.x_share,
+                  strict_fraction=args.strict_share, gossip=args.gossip)
         cfg = SimConfig.scaled(args.agents, **kw) if args.agents else SimConfig(consumers=args.consumers, **kw)
         if args.classic:
             cfg = cfg.classic()

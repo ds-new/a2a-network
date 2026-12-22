@@ -870,3 +870,20 @@ def test_a_checkout_names_accounts():
     for bad in (dict(escrow="e", referral_chain=[]), dict(escrow=escrow.did, referral_chain=["x"]), dict(escrow=escrow.did, referral_chain=[], pay_to="x")):
         with pytest.raises(ProtocolError):
             verify_checkout(make_checkout(shop, **bad, **kw))
+
+
+def test_the_button_goes_by_the_price_on_the_page():
+    """What had been free when it came had a "buy" button once it cost something, and the button did nothing: it went by the old price."""
+    async def scenario(w):
+        shop, paper, alice = shop_of(w), paper_of(w), human(w)
+        alice.profile.likes["news"] = 0.8
+        await w.up()
+        await alice.ingest([await shop.publish(thing("n1", 20.0)), await paper.publish(text("l", 0.0))])
+        await alice.step()
+        later(60)
+        await alice.ingest([await shop.publish(thing("n1", 24.0)), await paper.publish(text("l", 2.0))])
+        mug, letter = (next(x for x in inbox(alice) if x["title"] == t) for t in ("mug", "letter"))
+        assert mug["price"] == 24.0 and (letter["price"], letter["content"]) == (0.0, "text")      # what came free stays free
+        out = await page_of(alice).react({"offerId": mug["offerId"], "what": "buy"})               # no limit named: what the page says
+        assert out["purchases"][0]["status"] == "delivered" and out["purchases"][0]["amount"] <= 24.0
+    run(scenario)
