@@ -1,6 +1,6 @@
 """Run the agent-network simulation.
 
-    python -m agora.sim.run                              # 56 agents, 12 rounds, real HTTP (one server per agent)
+    python -m agora.sim.run                              # 56 agents, a week (21 rounds), real HTTP (one server per agent)
     python -m agora.sim.run --agents 100                 # every role scaled in proportion to 100 agents in all
     python -m agora.sim.run --transport memory           # same protocol bytes, no sockets (faster)
     python -m agora.sim.run --seeds 5 --transport memory # repeat with 5 seeds, report mean and sd
@@ -12,7 +12,10 @@ Comparisons (each turns one part of the first principle off):
     --no-buyer-pull      nobody goes looking: buyers only react to what reaches them
     --no-evidence        buyers ignore test reports
     --no-compare         one seller per need, no second price
+    --platform           a central platform between persons and sellers (the baseline, see sim/platform.py)
+    --classic            the v0.3 economy: full shelves, no budgets, every fake recognized
     --v02-economy        the v0.2 population: no suppliers, data vendors, reviewers or creators
+    --wash N             the counterfeit seller opens with N invented customers
 """
 
 from __future__ import annotations
@@ -27,7 +30,7 @@ from pathlib import Path
 from .world import SimConfig, World
 
 GROUP_NAMES = {"x": "with X skills", "no_x": "base skills only"}
-TOUCHES = ("seller-push", "buyer-pull", "friend", "reviewer")
+TOUCHES = ("seller-push", "buyer-pull", "friend", "reviewer", "platform")
 
 
 def _fmt_round(s: dict) -> str:
@@ -166,6 +169,18 @@ def headline(rep: dict) -> dict:
         "input_discount_off_list": sc["mean_discount_off_list"],
         "makers_units_sold": sc["makers_units_sold"], "makers_units_unsold": sc["makers_units_unsold"],
         "makers_unsold_at_cost": sc["makers_unsold_at_cost"], "makers_markdowns": sc["makers_markdowns"],
+        "production_blocked_makers": sc["production_blocked_makers"],
+        "persons_surplus_from_needs": fp["persons_surplus_from_needs"],
+        "persons_surplus_from_browsing": fp["persons_surplus_from_browsing"], "persons_spent": fp["persons_spent"],
+        "platform_income": t["platform_income"], "referral_payouts": t["referral_payouts"],
+        "needs_paid_over_list": rep["prices"]["needs_paid_over_list"],
+        "share_with_several_quotes": rep["prices"]["share_with_several_quotes"],
+        **{f"welfare.{k}": v for k, v in rep["welfare"].items()},
+        **{f"safety.{k}": v for k, v in rep["safety"].items()},
+        **{f"people.{k}": v for k, v in rep["people"].items()},
+        **{f"network.{k}": rep["network"][k] for k in ("a2a_messages_per_agent_round", "kilobytes_per_agent_round",
+                                                       "signatures_checked_per_agent_round", "gossip_objects_received_per_agent")},
+        "network.objects_held_mean": rep["network"]["objects_held"]["mean"],
         "mean_true_quality_bought": rv["mean_true_quality_bought"],
         "share_bought_with_test_results": rv["share_bought_with_test_results"],
         "refunded_need_purchases": rv["refunded_need_purchases"],
@@ -184,10 +199,12 @@ def headline(rep: dict) -> dict:
             out.get(f"{kind}.mean_weight", 0.0), r["mean_weight_among_persons"])
     makers = [b for b in rep["both_drives"] if b["role"] == "maker"]
     out["makers_margin_on_goods_sold"] = round(sum(b["gross_margin_on_goods_sold"] for b in makers), 2) if makers else None
+    out["makers_revenue"] = round(sum(b["sold_revenue"] for b in makers), 2) if makers else None
+    out["honest_reviewers.samples_resold_for"] = round(sum(r["samples_resold_for"] for r in rv["reviewers"] if r["honest"]), 2)
     out["spearman_learned"] = rep["preference_learning"]["spearman_learned"]
-    spam = [m for m in rep["merchants"] if m["name"] == "brandz-outlet"]
+    spam = [m for m in rep["merchants"] if m["name"].startswith("brandz-outlet")]
     if spam:
-        out["spammer_acceptance"], out["spammer_blocked_by"] = spam[0]["acceptance"], spam[0]["blocked_by"]
+        out["spammer_acceptance"], out["spammer_blocked_by"] = spam[0]["acceptance"], sum(m["blocked_by"] for m in spam)
     return out
 
 
@@ -201,7 +218,8 @@ def summarize(reports: list[dict]) -> dict:
     heads = [headline(r) for r in reports]
     out: dict = {"seeds": [r["config"]["seed"] for r in reports],
                  "switches": {k: reports[0]["config"][k] for k in ("seller_push", "buyer_pull", "evidence", "compare_quotes",
-                                                                   "suppliers", "data_vendors", "reviewers", "creators")}}
+                                                                   "suppliers", "data_vendors", "reviewers", "creators",
+                                                                   "platform", "wash", "budgets")}}
     for k in sorted({k for h in heads for k in h}):
         out[k] = ms([h.get(k) for h in heads])
     out["money_conserved_all"] = all(r["totals"]["money_conserved"] for r in reports)
@@ -210,7 +228,7 @@ def summarize(reports: list[dict]) -> dict:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--rounds", type=int, default=12)
+    ap.add_argument("--rounds", type=int, default=0, help="default: 21 rounds of 8 hours, a week (--classic: 12 of 4)")
     ap.add_argument("--consumers", type=int, default=24)
     ap.add_argument("--agents", type=int, default=0,
                     help="size of the whole population: every role scaled in proportion (56 is the default economy)")
@@ -224,18 +242,28 @@ def main() -> None:
     ap.add_argument("--no-buyer-pull", action="store_true", help="comparison: nobody goes looking")
     ap.add_argument("--no-evidence", action="store_true", help="comparison: buyers ignore test reports")
     ap.add_argument("--no-compare", action="store_true", help="comparison: one seller per need")
+    ap.add_argument("--platform", action="store_true", help="baseline: a central platform between persons and sellers")
+    ap.add_argument("--classic", action="store_true", help="the v0.3 economy: full shelves, no budgets, every fake recognized")
+    ap.add_argument("--wash", type=int, default=0, help="customers the counterfeit seller invents for itself")
+    ap.add_argument("--social", type=float, default=None, help="share of persons open to meeting people (default 0.6)")
     ap.add_argument("--v02-economy", action="store_true",
                     help="the v0.2 population: no suppliers, data vendors, reviewers or creators")
     ap.add_argument("--out", default="runs/latest")
     args = ap.parse_args()
     reports = []
     for i in range(args.seeds):
-        kw = dict(rounds=args.rounds, transport=args.transport, seed=args.seed + i,
+        kw = dict(transport=args.transport, seed=args.seed + i, platform=args.platform, wash=args.wash,
                   scammers=not args.no_scammers, llm=args.llm,
                   producer_learning=not args.no_producer_learning, seller_push=not args.no_seller_push,
                   buyer_pull=not args.no_buyer_pull, evidence=not args.no_evidence,
                   compare_quotes=not args.no_compare)
         cfg = SimConfig.scaled(args.agents, **kw) if args.agents else SimConfig(consumers=args.consumers, **kw)
+        if args.classic:
+            cfg = cfg.classic()
+        if args.rounds:
+            cfg.rounds = args.rounds
+        if args.social is not None:
+            cfg.social = args.social
         if args.v02_economy:
             cfg.suppliers = cfg.data_vendors = cfg.reviewers = cfg.creators = 0
             cfg.physical_producers = 6

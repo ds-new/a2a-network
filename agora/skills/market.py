@@ -12,7 +12,7 @@ from collections import defaultdict
 from .. import clock
 from ..mind.skills import Skill
 from ..protocol.records import sign_instruction, verify_settlement
-from ..protocol.schema import PHYSICAL, card_price_cap, endorsement_chain, verify_offer
+from ..protocol.schema import INFORMATION, PHYSICAL, card_price_cap, endorsement_chain, verify_offer
 from ..protocol.store import topic
 from ..ranking.pipeline import Candidate
 from ..ranking.retrieval import text_vector
@@ -46,6 +46,19 @@ async def match_needs(agent, items: list[Candidate]) -> dict[str, tuple]:
     return out
 
 
+def track_record(st: dict) -> float:
+    """What a seller's verifiable history says, in 0..1.
+
+    Good news and bad news do not weigh the same, because they do not cost the same to fake. Purchases by
+    strangers are cheap to stage: a seller can be its own customer for the price of the escrow's fee. So they
+    raise this from 0.5 to 0.75 at most, which four of them do. Refunds and complaints take a real purchase
+    each, paid to the seller, and the seller cannot hide them. So their share of all orders (with a weak prior
+    of one in twenty) pulls this down without a floor: at two in five nothing is left."""
+    n, bad = st["sales"] + st["refunds"], st["refunds"] + st["complaints"]
+    share = (bad + 0.1) / (n + 2)
+    return (0.5 + 0.0625 * min(4, st["buyers"])) * max(0.0, 1.0 - 2.5 * share)
+
+
 async def trust(agent, items: list[Candidate]) -> dict[str, float]:
     """First-hand experience + verified settlement stats (+ UserCred if the agent has the X skill) + labels."""
     dids = sorted({it.producer for it in items})
@@ -54,9 +67,7 @@ async def trust(agent, items: list[Candidate]) -> dict[str, float]:
     now = clock.now()
     out = {}
     for d in dids:
-        st = agent.store.merchant_stats(d)
-        verified = (1 + st["buyers"]) / (2 + st["buyers"] + 3 * st["refunds"])
-        t = 0.5 * agent.memory.trust(d) + 0.5 * verified
+        t = 0.5 * agent.memory.trust(d) + 0.5 * track_record(agent.store.merchant_stats(d))
         if d in rep:
             t = 0.6 * t + 0.4 * (0.3 + 0.7 * rep[d])
         for lab in agent.store.labels_for(d, agent.labelers, now):
@@ -378,7 +389,7 @@ async def demand_scan(agent) -> dict[str, dict]:
                     and int(cap.get("min_quantity", 1)) <= int(card.get("maxQuantity", 2)) \
                     and (not cap.get("trade") or card.get("trade")):  # no lots or inputs to someone who buys for own use
                 out[cat]["audience"][did] = {"url": card["agentUrl"], "weight": w,
-                                             "priceMax": card_price_cap(card, cap["kind"], cat),
+                                             "priceMax": {k: card_price_cap(card, k, cat) for k in (PHYSICAL, INFORMATION)},
                                              "maxPerDay": card["maxPerDay"], "region": card.get("region"),
                                              "source": "subscriber" if did in agent.subscribers else "card"}
     for _, it in agent.store.intents.values():
@@ -388,7 +399,7 @@ async def demand_scan(agent) -> dict[str, dict]:
                 and int(cap.get("min_quantity", 1)) <= int(it.get("quantity") or 1)):
             out[it["category"]]["intents"].append(it)
             out[it["category"]]["audience"][it["consumer"]] = {
-                "url": it["consumerUrl"], "weight": 1.0, "priceMax": it["maxPrice"], "maxPerDay": 1,
+                "url": it["consumerUrl"], "weight": 1.0, "priceMax": {it["kind"]: it["maxPrice"]}, "maxPerDay": 1,
                 "region": it.get("region"), "source": "intent", "intentId": it["intentId"]}
     for cat, d in out.items():
         fb = agent.feedback_stats[cat]

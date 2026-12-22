@@ -492,7 +492,7 @@ class ObjectStore:
                 row["who"].add(p["buyer"])
             elif p["status"] == "refunded":
                 row["refunds"] += 1
-        sales = refunds = buyers = 0
+        sales = refunds = buyers = complaints = 0
         gmv = 0.0
         told = self.records.get(did) or {}
         for esc in set(by_escrow) | set(told):
@@ -500,14 +500,21 @@ class ObjectStore:
             if says is not None and (here is None or says["sales"] + says["refunds"] >= here["sales"] + here["refunds"]):
                 sales, refunds = sales + says["sales"], refunds + says["refunds"]
                 buyers, gmv = buyers + says["buyers"], gmv + says["gmv"]
+                complaints += says["complaints"]
             elif here is not None:
                 sales, refunds = sales + here["sales"], refunds + here["refunds"]
                 buyers, gmv = buyers + len(here["who"]), gmv + here["gmv"]
-        ratings = [self.reviews[k][1]["rating"] for k in self.reviews_by_subject.get(did, ())]
+        newest: dict[str, dict] = {}   # one review per order counts: the latest (a buyer may find out later)
+        for k in self.reviews_by_subject.get(did, ()):
+            r = self.reviews[k][1]
+            if r["escrowId"] not in newest or r["at"] >= newest[r["escrowId"]]["at"]:
+                newest[r["escrowId"]] = r
+        ratings = [r["rating"] for r in newest.values()]
         # "buyers": distinct paying buyers. Trust is built on this, not on "sales": one partner buying
         # again and again (or a second identity of the seller) must not look like a crowd.
-        return {"sales": sales, "buyers": buyers, "refunds": refunds, "gmv": round(gmv, 2),
-                "refund_rate": refunds / max(1, sales + refunds),
+        # "complaints": buyers who confirmed an order and found out later; only the escrow's record has them.
+        return {"sales": sales, "buyers": buyers, "refunds": refunds, "complaints": complaints, "gmv": round(gmv, 2),
+                "refund_rate": min(1.0, (refunds + complaints) / max(1, sales + refunds)),
                 "rating": sum(ratings) / len(ratings) if ratings else None, "n_ratings": len(ratings)}
 
     def offer_popularity(self, offer_id: str) -> dict:

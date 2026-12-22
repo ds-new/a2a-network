@@ -357,7 +357,7 @@ def test_an_escrows_record_stands_in_for_the_settlements():
 
 def test_a_record_counts_only_from_the_escrow_that_was_asked_and_is_trusted():
     good, other = KeyPair.from_seed("escrow"), KeyPair.from_seed("elsewhere")
-    row = {"sales": 5, "buyers": 4, "refunds": 0, "gmv": 99.0}
+    row = {"sales": 5, "buyers": 4, "refunds": 0, "complaints": 0, "gmv": 99.0}
     s = ObjectStore({good.did})
     assert not s.add_record(make_record(other, {"m": row}))             # not one this agent pays through
     assert not s.add_record(make_record(good, {"m": row}), escrow=other.did)
@@ -366,7 +366,7 @@ def test_a_record_counts_only_from_the_escrow_that_was_asked_and_is_trusted():
     clock.get_clock().advance(10)
     newer = make_record(good, {"m": {**row, "refunds": 3}})
     assert s.add_record(newer) and s.merchant_stats("m")["refunds"] == 3
-    for bad in ({**row, "sales": -1}, {**row, "buyers": 9}, {**row, "gmv": "much"}, {"sales": 1}):
+    for bad in ({**row, "sales": -1}, {**row, "buyers": 9}, {**row, "gmv": "much"}, {**row, "complaints": 5}, {"sales": 1}):
         with pytest.raises(ProtocolError):
             verify_record(make_record(good, {"m": bad}))
 

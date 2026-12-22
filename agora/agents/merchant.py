@@ -169,6 +169,7 @@ class MerchantAgent(AgoraAgent):
         self.negotiations: dict[str, dict] = {}
         self.answered_intents: set[str] = set()
         self._feedback_from: set[tuple[str, str, str]] = set()
+        self.anyones_feedback = False              # True where a platform stands between and says who saw what
         self.tick_no = 0
         self.crowded: dict[str, tuple[int, int]] = {}   # agent -> (times in a row it had no attention left, tick until which it is left alone)
         self.on_publish: Callable[[str, dict, Listing], None] | None = None  # simulation hook (ground truth)
@@ -354,10 +355,14 @@ class MerchantAgent(AgoraAgent):
     def batch_size(self, category: str) -> int | None:
         """How many units of retail goods to make next: one and a half times what a batch has sold so far,
         plus a small buffer, so that inputs are bought for what sells and not for what sits on the shelf.
-        None (the maker's usual batch) before there is any history, and for wholesale."""
+        The first batch goes by who is known to be interested. None (the maker's usual batch) for wholesale,
+        and before anything at all is known about demand."""
         cap, n = self.capabilities.get(category, {}), self.batches[category]
-        if cap.get("kind") != PHYSICAL or int(cap.get("min_quantity", 1)) > 1 or n == 0:
+        if cap.get("kind") != PHYSICAL or int(cap.get("min_quantity", 1)) > 1:
             return None
+        if n == 0:
+            interested = len(((self.last_demand or {}).get(category) or {}).get("audience", ()))
+            return int(min(self.max_batch, self.min_batch + round(0.5 * interested))) if interested else None
         return int(max(self.min_batch, min(self.max_batch, round(1.5 * self.sold_units[category] / n) + self.min_batch)))
 
     async def produce(self, category: str, paid: bool = False, units: int | None = None) -> str | None:
@@ -905,7 +910,7 @@ class MerchantAgent(AgoraAgent):
         # with made-up feedback. (Nothing is remembered about feedback that does not count: junk must not
         # fill memory.)
         pair, once = (fb["from"], fb["offerId"]), (fb["from"], fb["offerId"], fb["decision"])
-        if (pair not in self.proposed and pair not in self.shown) or once in self._feedback_from:
+        if (pair not in self.proposed and pair not in self.shown and not self.anyones_feedback) or once in self._feedback_from:
             self.metrics.inc("feedback_ignored")
             return
         self._feedback_from.add(once)

@@ -74,7 +74,7 @@ def reputation_scores(store, viewer: str, following: set[str]) -> dict[str, floa
     the money at stake scaled by how satisfied that verified buyer said they were: volume alone would
     reward whoever sells the most, not whoever serves buyers best."""
     rating_of: dict[str, int] = {}
-    for _, r in store.reviews.values():  # reviews were fully verified on intake
+    for _, r in sorted(store.reviews.values(), key=lambda e: e[1]["at"]):   # verified on intake; the latest one counts
         rating_of[r["escrowId"]] = r["rating"]
     edges: list[tuple[str, str, float]] = []
     spend: dict[str, float] = defaultdict(float)

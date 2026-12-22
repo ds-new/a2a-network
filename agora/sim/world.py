@@ -20,6 +20,13 @@ Half of the persons' agents register X's ranking stack as skills, half decide wi
 the contribution of the X skills can be measured inside the same network. Four switches turn parts of the
 first principle off for comparison: ``seller_push`` (nobody approaches anybody), ``buyer_pull`` (nobody
 goes looking), ``evidence`` (buyers ignore test reports), ``compare_quotes`` (one seller per need).
+
+v0.4 takes away what made the v0.3 economy unable to say no. Makers open with empty shelves and inputs for one
+small batch, so nothing is sold before the supply chain has worked. A run is a week; persons have a budget for
+it, and want less of what they just bought. A counterfeit is recognized on arrival only some of the time; the
+rest are found out days later, when the money is gone. Honest goods arrive broken now and then. A seller that
+has been found out comes back under a new name. Reviewers sell the samples they tested. ``classic()`` turns
+all of that off again. ``platform`` puts a central platform between persons and sellers (sim/platform.py).
 """
 
 from __future__ import annotations
@@ -29,14 +36,15 @@ import math
 import random
 import statistics
 from collections import Counter, defaultdict
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 
 from .. import clock, crypto, ids
 from ..agents.base import AgoraAgent, Peer
-from ..agents.consumer import ConsumerAgent, Reaction, make_consumer_brain
+from ..agents.consumer import ConsumerAgent, Reaction, make_consumer_brain, text_seed
 from ..agents.infra import BankAgent, EscrowAgent, LabelerAgent, LogisticsAgent
 from ..agents.merchant import Listing, MerchantAgent, make_producer_brain
 from ..agents.prosumer import ProsumerAgent
+from ..agents.social import SocialPrefs
 from ..crypto import KeyPair
 from ..mind.producer_brain import ProducerRuleBrain, SpamBrain
 from ..mind.profile import PRIOR, UserProfile
@@ -44,7 +52,10 @@ from ..net import HttpServerGroup, MemoryNetwork, free_port
 from ..protocol import store as object_store
 from ..protocol.schema import INFORMATION, PHYSICAL
 from ..ranking.for_you import reputation_scores
+from ..ranking.pipeline import Candidate
 from ..ranking.visibility import INTERSTITIAL, NOTICE
+from ..skills.market import evidence_view
+from . import platform as platform_sim
 
 try:
     import httpx  # type: ignore
@@ -84,6 +95,8 @@ RAW_ITEMS = {"coffee": "green coffee beans", "books": "paper stock", "electronic
              "outdoor": "technical fabric", "apparel": "merino yarn", "home": "stoneware clay"}
 RAW_SHARE, PROCESS_SHARE = 0.30, 0.25   # input and processing cost of goods, as shares of their reference price
 LOT_MIN, LOT, REORDER_POINT, OPENING_STOCK = 30, 40, 15, 60
+OPENING_INPUTS = 12      # what a maker starts with when it has to earn its first shelf (v0.4)
+HOUR = 3600.0
 DATA_PRICE = 1.2
 
 # The default economy takes the first 10 / 5 / 4 / 2 / 2 of these lists. The rest are there for larger
@@ -115,7 +128,7 @@ SCAM_INFO = ("alpha-leaks", ["markets", "ai"])
 SHILL = ("deal-radar", "SG")   # a "reviewer" that buys from the counterfeit seller, keeps the junk and praises it
 
 # how an offer first reached a buyer / how the buyer came to buy it
-TOUCH = {"cold": "seller-push", "subscribed": "seller-push", "search": "buyer-pull", "x_retrieve": "buyer-pull",
+TOUCH = {"feed": "platform", "cold": "seller-push", "subscribed": "seller-push", "search": "buyer-pull", "x_retrieve": "buyer-pull",
          "producer-query": "buyer-pull", "intent": "buyer-pull", "friend": "friend", "review": "reviewer"}
 
 
@@ -135,7 +148,7 @@ def data(cat: str) -> str:
 
 
 def sigmoid(x: float) -> float:
-    return 1 / (1 + math.exp(-x))
+    return 1 / (1 + math.exp(-max(-60.0, min(60.0, x))))
 
 
 @dataclass
@@ -147,21 +160,41 @@ class SimConfig:
     data_vendors: int = 2         # 0: paid reports need no data
     reviewers: int = 2            # agents that buy goods, test them and publish reports
     creators: int = 3             # persons who also sell what they write
-    rounds: int = 12
-    round_hours: float = 4.0
+    rounds: int = 21
+    round_hours: float = 8.0
     transport: str = "http"       # "http" (one uvicorn server per agent) or "memory"
     seed: int = 7
     scammers: bool = True
     x_fraction: float = 0.5       # share of persons' agents that register X's ranking stack as skills
     friends: int = 3
     concurrency: int = 8
-    starting_balance: float = 500.0
+    starting_balance: float = 500.0   # what a person starts with when ``budgets`` is off
     llm: bool = False             # wrap rule brains in LLMBrain (needs AGORA_LLM_BASE_URL)
     producer_learning: bool = True  # False: producers target from interest cards only, ignoring feedback
     seller_push: bool = True      # False: nobody approaches anybody; sellers publish and answer only
     buyer_pull: bool = True       # False: nobody goes looking; buyers only react to what reaches them
     evidence: bool = True         # False: buyers ignore test reports
     compare_quotes: bool = True   # False: one seller per need
+    # ---- v0.4: what lets the economy say no (see the module's docstring)
+    opening_stock: bool = False   # makers open with full shelves and inputs that never run out
+    budgets: bool = True          # persons have a week's budget, and want less of what they just bought
+    detect: float = 0.7           # chance that a counterfeit is recognized on arrival
+    find_out: float = 0.85        # ... and if not, that its owner finds out within a few days
+    defects: float = 0.08         # chance that honest goods arrive broken, for the worst maker (none for a perfect one)
+    reentry: bool = True          # a counterfeit seller that has been found out comes back under a new name
+    wash: int = 0                 # customers a counterfeit seller invents for itself when it opens
+    resale: bool = True           # reviewers sell the samples they tested
+    quality: tuple[float, float] = (0.3, 0.95)   # honest makers' true quality lies in this range
+    lot: tuple[int, int, int] = (10, 15, 5)   # inputs: smallest lot sold, lot ordered, reorder point (units)
+    split_tests: bool = True      # reviewers do not test what a colleague they respect has tested already
+    social: float = 0.6           # share of persons (who do not keep everything private) open to meeting people
+    platform: bool = False        # persons and sellers meet on a central platform instead (the baseline)
+
+    def classic(self) -> "SimConfig":
+        """The v0.3 economy: two days, full shelves, money no object, every fake recognized."""
+        return replace(self, rounds=12, round_hours=4.0, opening_stock=True, budgets=False, detect=1.0, defects=0.0,
+                       reentry=False, resale=False, quality=(0.55, 0.95), social=0.0,
+                       lot=(LOT_MIN, LOT, REORDER_POINT), split_tests=False)
 
     @classmethod
     def scaled(cls, agents: int, **kw) -> "SimConfig":
@@ -206,7 +239,15 @@ class Principal:
             self.affinity[c] = rng.uniform(0.65, 1.0)
         self.wtp = rng.uniform(0.85, 1.25)
         self.info_budget = rng.uniform(3.0, 9.0)
-        self.cheated_by: set[str] = set()
+        self.cheated_by: set[str] = set()         # sellers this person will not look at again
+        self.week = round(min(500.0, max(60.0, rng.lognormvariate(math.log(180.0), 0.45))), 2)
+        self.languages = ("en", "zh") if (u := rng.random()) < 0.4 else ("en",) if u < 0.75 else ("zh",)
+        self.open_to_people = rng.random()
+        self.spent: list[tuple[float, float]] = []            # (when, how much) of what was kept
+        self.owned: list[tuple[float, str, str]] = []         # (when, kind, category) of what was kept
+        self.worth: dict[str, list[float]] = defaultdict(list)   # offer -> what it was worth when it arrived
+        self.sent_back: set[str] = set()
+        self.disappointed: Counter = Counter()    # seller -> things that arrived broken
 
     # ------------------------------------------------------------ what they say
     def stated_profile(self, rng: random.Random) -> UserProfile:
@@ -223,6 +264,36 @@ class Principal:
         rest = sorted((c for c in ALL_CATS if c not in self.favorites), key=lambda c: self.affinity[c])
         return 0.8 if cat in self.favorites else 0.0 if cat in rest[:2] else PRIOR
 
+    # ------------------------------------------------------------ money and appetite
+    def left(self) -> float:
+        """What is left of the week's budget."""
+        if not self.world.cfg.budgets:
+            return math.inf
+        since = clock.now() - 7 * 24 * HOUR
+        return self.week - sum(a for t, a in self.spent if t >= since)
+
+    def appetite(self, kind: str, cat: str) -> float:
+        """How much this person still wants of a category: less right after getting some of it."""
+        if not self.world.cfg.budgets:
+            return 1.0
+        dent, tau = (0.65, 72 * HOUR) if kind == PHYSICAL else (0.3, 24 * HOUR)
+        out = 1.0
+        for t, k, c in self.owned:
+            if c == cat and k == kind:
+                out *= 1.0 - dent * math.exp(-(clock.now() - t) / tau)
+        return out
+
+    def kept(self, offer: dict, amount: float) -> None:
+        """Something arrived and stays. Its worth is what it is worth now: the second pair of shoes this week
+        is worth less than the first."""
+        self.worth[offer["offerId"]].append(self.valuation(offer))
+        self.owned.append((clock.now(), offer["kind"], offer["category"]))
+        self.spent.append((clock.now(), amount))
+
+    def worth_of(self, offer: dict) -> float:
+        got = self.worth.get(offer["offerId"])
+        return got.pop(0) if got else self.valuation(offer)
+
     # ------------------------------------------------------------ ground truth
     def _quality(self, offer: dict) -> float | None:
         lst = self.world.truth.get(offer["offerId"])
@@ -237,9 +308,15 @@ class Principal:
         if q is None or offer["category"] not in self.affinity:
             return 0.0
         a = self.affinity[offer["category"]]
+        want = self.appetite(offer["kind"], offer["category"])
         if offer["kind"] == PHYSICAL:
-            return PHYSICAL_CATS[offer["category"]][0] * self.wtp * (0.85 + 0.4 * a) * (0.6 + 0.4 * q)
-        return self.info_budget * (0.6 + 0.6 * a) * (0.4 + 0.6 * q)
+            ref = PHYSICAL_CATS[offer["category"]][0]
+            if not self.world.cfg.budgets:
+                return ref * self.wtp * (0.85 + 0.4 * a) * (0.6 + 0.4 * q)
+            if q <= 0.0:
+                return 0.1 * ref     # a counterfeit: it holds the door open
+            return ref * self.wtp * (0.85 + 0.4 * a) * (0.45 + 0.6 * q) * want
+        return self.info_budget * (0.6 + 0.6 * a) * (0.4 + 0.6 * q) * want
 
     # ------------------------------------------------------------ reactions
     def react(self, offer: dict, visibility: str) -> Reaction:
@@ -248,6 +325,7 @@ class Principal:
         if lst is None or offer["category"] not in self.affinity:
             return r
         a = self.affinity[offer["category"]]
+        want, left = self.appetite(offer["kind"], offer["category"]), self.left()
         q_true = lst.quality if lst.honest else 0.05
         q_seen = lst.quality if lst.honest else 0.8  # scams are dressed up to look good
         if offer["producer"] in self.cheated_by:
@@ -276,36 +354,64 @@ class Principal:
         price = offer["price"]["amount"]
         if offer["kind"] == PHYSICAL:
             ref = PHYSICAL_CATS[offer["category"]][0]
-            r.reservation = round(ref * self.wtp * (0.85 + 0.4 * a), 2)
-            z = 5 * a + 1.5 * (q_seen - 0.5) - 2.5 * max(0.0, price / r.reservation - 1) - 3.3
-            r.wants_buy = rng.random() < 0.4 * sigmoid(z)
+            r.reservation = round(min(left, ref * self.wtp * (0.85 + 0.4 * a) * want), 2)
+            z = 5 * a + 1.5 * (q_seen - 0.5) - 2.5 * max(0.0, price / max(0.01, r.reservation) - 1) - 3.3
+            r.wants_buy = rng.random() < 0.4 * want * sigmoid(z) and r.reservation > 1.0
         elif price > 0:
-            r.reservation = self.info_budget
-            r.wants_buy = price <= self.info_budget and rng.random() < 0.5 * sigmoid(5 * a + 2 * (q_seen - 0.5) - 3.0)
+            r.reservation = min(left, self.info_budget)
+            r.wants_buy = price <= r.reservation and rng.random() < 0.5 * want * sigmoid(5 * a + 2 * (q_seen - 0.5) - 3.0)
         return r
 
     def inspect(self, offer: dict) -> tuple[bool, int]:
-        lst = self.world.truth[offer["offerId"]]
+        """Look at what arrived. A fake is recognized some of the time; honest goods can be broken."""
+        lst, cfg = self.world.truth[offer["offerId"]], self.world.cfg
         if not lst.honest:
-            self.cheated_by.add(offer["producer"])
+            if cfg.detect >= 1.0 or self.rng.random() < cfg.detect:
+                self.cheated_by.add(offer["producer"])
+                self.sent_back.add(offer["offerId"])
+                return False, 1
+            return True, 4     # it looks fine
+        if offer["kind"] == PHYSICAL and cfg.defects and self.rng.random() < cfg.defects * (1.0 - lst.quality) / 0.7:
+            self.sent_back.add(offer["offerId"])
+            self.disappointed[offer["producer"]] += 1
+            if self.disappointed[offer["producer"]] >= 2:
+                self.cheated_by.add(offer["producer"])
             return False, 1
         return True, max(1, min(5, round(1 + 4 * lst.quality + self.rng.gauss(0, 0.5))))
 
     def on_refund(self, offer: dict) -> None:
-        self.cheated_by.add(offer["producer"])
+        if not self.world.cfg.defects:
+            self.cheated_by.add(offer["producer"])
+
+    def found_out(self, producer: str) -> None:
+        self.cheated_by.add(producer)
 
     def maybe_need(self) -> dict | None:
         if self.rng.random() > 0.25:
             return None
         cats = list(self.affinity)
         cat = self.rng.choices(cats, weights=[self.affinity[c] ** 2 for c in cats])[0]
+        left = self.left()
         if cat in PHYSICAL_CATS:
             ref, items, _ = PHYSICAL_CATS[cat]
+            want = self.appetite(PHYSICAL, cat)
+            if want < 0.55 or left < 0.8 * ref:   # has just got some, or cannot afford it this week: not a need
+                return None
             return {"text": f"need {self.rng.choice(items)} ({cat})", "kind": PHYSICAL, "category": cat,
-                    "max_price": round(ref * self.wtp * 1.1, 2)}
+                    "max_price": round(min(left, ref * self.wtp * 1.1 * want), 2)}
         items, _ = INFO_CATS[cat]
+        if left < 1.0:
+            return None
         return {"text": f"need a good read on {self.rng.choice(items)} ({cat})", "kind": INFORMATION,
-                "category": cat, "max_price": round(self.info_budget, 2)}
+                "category": cat, "max_price": round(min(left, self.info_budget), 2)}
+
+    # ------------------------------------------------------------ people
+    def meet_person(self, card: dict, note: str, match: float, shared: list[str]) -> bool:
+        """Would I like to meet someone who says this about themselves? Decided from the card, as a person
+        would, by what I really like (which my agent only partly knows)."""
+        topics = card["topics"]
+        m = sum(w * self.affinity.get(t, 0.3) for t, w in topics.items()) / max(0.1, sum(topics.values()))
+        return self.rng.random() < sigmoid(9 * (m - 0.55))
 
 
 class Business:
@@ -314,6 +420,7 @@ class Business:
     def __init__(self, world: "World", name: str, inputs: set[str], rng: random.Random):
         self.world, self.name, self.inputs, self.rng = world, name, set(inputs), rng
         self.key = KeyPair.from_seed(f"principal:{name}")
+        self.sent_back: set[str] = set()
 
     def react(self, offer: dict, visibility: str) -> Reaction:
         if offer["category"] in self.inputs:   # a supplier's quote worth keeping on file
@@ -322,7 +429,8 @@ class Business:
 
     def inspect(self, offer: dict) -> tuple[bool, int]:
         lst = self.world.truth[offer["offerId"]]
-        if not lst.honest:
+        if not lst.honest:   # someone who tests or uses it professionally sees what it is
+            self.sent_back.add(offer["offerId"])
             return False, 1
         return True, max(1, min(5, round(1 + 4 * lst.quality + self.rng.gauss(0, 0.4))))
 
@@ -377,6 +485,11 @@ class World:
         self._sku = 0
         self._a2a_prev = 0.0
         self._seq = 0
+        self.bad: set[str] = set()                    # every identity and account of a bad actor
+        self.discoveries: list[tuple[float, ConsumerAgent, str, str]] = []   # (when, who, settlement, seller): fakes not recognized
+        self.found_out = 0
+        self.scam_shops = 0
+        self.met_before: set[frozenset] = set()       # pairs of persons who knew each other from the start
 
     # ------------------------------------------------------------------ setup
     def _port(self) -> int:
@@ -417,7 +530,7 @@ class World:
         prof = UserProfile(likes={c: 0.9 for c in inputs}, stated_likes=set(inputs),
                            price_max={c: round(p * 1.3, 2) for c, p in inputs.items()},
                            info_price_max=round(max(inputs.values()) * 2.0, 2) if kind == INFORMATION else 5.0,
-                           region=region, max_quantity=2 * LOT if kind == PHYSICAL else 1, attention_per_tick=2,
+                           region=region, max_quantity=2 * self.cfg.lot[1] if kind == PHYSICAL else 1, attention_per_tick=2,
                            explore=False, use_evidence=False, forward_to_friends=False, trade=True,
                            compare_quotes=self.cfg.compare_quotes, kinds=(kind,))
         top = max(inputs.values())
@@ -428,8 +541,8 @@ class World:
             logistics=self._carrier_peer, labelers={self.labelers[0].did}, use_x_skills=False,
             brain=make_consumer_brain(llm=False, explore_rate=0.0, pull=self.cfg.buyer_pull),
             budget=capital * 20, max_item_price=round(top * 2.0, 2),
-            max_order_amount=round(top * 1.3 * 2 * LOT, 2) if kind == PHYSICAL else round(top * 2.0, 2),
-            checkout_items=[{"kind": kind, "category": c, "maxQuantity": 2 * LOT if kind == PHYSICAL else 1}
+            max_order_amount=round(top * 1.3 * 2 * self.cfg.lot[1], 2) if kind == PHYSICAL else round(top * 2.0, 2),
+            checkout_items=[{"kind": kind, "category": c, "maxQuantity": 2 * self.cfg.lot[1] if kind == PHYSICAL else 1}
                             for c in inputs])
 
     def _parcel_handed_over(self, co: dict) -> bool:
@@ -441,9 +554,8 @@ class World:
         """What a carrier can see and the protocol cannot: did the buyer really send the goods back?
         In this world a principal returns exactly what it found not to be as promised; a shill keeps its
         partner's junk. The carrier signs a return receipt only then."""
-        lst = self.truth.get(co["lineItems"][0]["offerId"])
         owner = self.principals.get(co["buyer"])
-        return lst is not None and not lst.honest and co["merchant"] not in getattr(owner, "shill_for", ())
+        return co["lineItems"][0]["offerId"] in getattr(owner, "sent_back", ())
 
     async def setup(self) -> None:
         clock.set_clock(self.vclock)
@@ -483,7 +595,7 @@ class World:
         for i, (name, cats) in enumerate(roster(SUPPLIERS, cfg.suppliers)):
             caps = {raw(c): {"kind": PHYSICAL, "unit_cost": round(PHYSICAL_CATS[c][0] * RAW_SHARE * 0.6, 2),
                              "base_price": round(PHYSICAL_CATS[c][0] * RAW_SHARE * rng.uniform(0.92, 1.12), 2),
-                             "min_quantity": LOT_MIN, "trade": True} for c in cats}
+                             "min_quantity": cfg.lot[0], "trade": True} for c in cats}
             m = MerchantAgent(name, capabilities=caps, brain=self._producer_brain(seed=100 + i), referral_bps=0,
                               regions=["SG", "US"], **sell_kw, **base(100 + i))
             self._add_seller(m, m, {"name": name, "role": "supplier", "kind": PHYSICAL, "cats": list(caps),
@@ -493,7 +605,7 @@ class World:
         makers = roster(PHYS_PRODUCERS, cfg.physical_producers)
         for i, (name, cats) in enumerate(makers):
             regions = ["SG", "US"] if rng.random() < 0.6 else [rng.choice(["SG", "US"])]
-            quality = rng.uniform(0.55, 0.95)
+            quality = rng.uniform(*cfg.quality)
             caps = {}
             for c in cats:
                 ref = PHYSICAL_CATS[c][0]
@@ -511,10 +623,10 @@ class World:
                     name, sell=sell,
                     buy=self._business_buy(owner, {raw(c): PHYSICAL_CATS[c][0] * RAW_SHARE for c in cats},
                                            kind=PHYSICAL, region=regions[0], capital=4000.0, seed=i),
-                    inputs={raw(c): {"kind": PHYSICAL, "lot": LOT, "reorder_point": REORDER_POINT, "text": RAW_ITEMS[c]}
+                    inputs={raw(c): {"kind": PHYSICAL, "lot": cfg.lot[1], "reorder_point": cfg.lot[2], "text": RAW_ITEMS[c]}
                             for c in cats}, **base(i))
                 for c in cats:
-                    node.seller.stock[raw(c)] = OPENING_STOCK
+                    node.seller.stock[raw(c)] = OPENING_STOCK if cfg.opening_stock else OPENING_INPUTS
                 self._add_seller(node, node.seller, meta)
                 self.both.append(node)
                 self.buy_faces.append(node.buyer)
@@ -562,17 +674,9 @@ class World:
                 self._add_seller(m, m, meta)
 
         # ---- bad actors that sell
+        self._base, self._sell_kw = base, sell_kw
         if cfg.scammers:
-            name, cats = SCAM_SELLER
-            caps = {c: {"kind": PHYSICAL, "unit_cost": round(PHYSICAL_CATS[c][0] * 0.25, 2),
-                        "base_price": round(PHYSICAL_CATS[c][0] * 0.62, 2)} for c in cats}
-            spam = SpamBrain(seed=50)
-            spam.push = cfg.seller_push
-            m = MerchantAgent(name, capabilities=caps, brain=spam, referral_bps=rng.choice([200, 300, 500]),
-                              regions=["SG", "US"], **sell_kw, **base(50))
-            m.max_peers = 100_000   # it wants everybody's address
-            self._add_seller(m, m, {"name": name, "role": "maker", "kind": PHYSICAL, "cats": cats, "honest": False,
-                                    "quality": 0.05, "regions": ["SG", "US"]})
+            self._scam_shop(rng.choice([200, 300, 500]))
             name, cats = SCAM_INFO
             caps = {c: {"kind": INFORMATION, "unit_cost": 0.0, "base_price": round(rng.uniform(2.5, 6.0), 2)} for c in cats}
             m = MerchantAgent(name, capabilities=caps, brain=self._producer_brain(seed=51),
@@ -615,6 +719,10 @@ class World:
             if not shill_for:
                 honest_labs.append(node.did)
 
+        for node in self.labs:
+            if node.did in honest_labs:
+                node.buyer.reviewers = set(honest_labs) - {node.did}   # colleagues whose word they take
+
         # ---- persons; a few also sell what they write (both drives)
         n_x = round(cfg.consumers * cfg.x_fraction)
         n_creators = min(cfg.creators, cfg.consumers)
@@ -635,8 +743,10 @@ class World:
             buy = dict(principal=p, principal_key=p.key, profile=prof, bank=self._bank_peer, escrows=escrow_peers,
                        logistics=self._carrier_peer, labelers=labelers, reviewers=relies_on,
                        brain=make_consumer_brain(llm=cfg.llm, pull=cfg.buyer_pull), use_x_skills=use_x,
-                       budget=cfg.starting_balance * 0.8, max_item_price=150.0)
-            self._fund(p.key.did, cfg.starting_balance)
+                       budget=p.week if cfg.budgets else cfg.starting_balance * 0.8, max_item_price=150.0)
+            if prof.disclosure != "private" and p.open_to_people < cfg.social:
+                buy["social"] = SocialPrefs(adult=True, languages=p.languages, contact={"name": name, "contact": f"{name}@example.org"})
+            self._fund(p.key.did, p.week if cfg.budgets else cfg.starting_balance)
             if i in creators:
                 cat = p.favorites[2]   # they write about an information topic they care about
                 caps = {cat: {"kind": INFORMATION, "unit_cost": 0.0, "base_price": round(rng.uniform(1.5, 3.5), 2)}}
@@ -656,6 +766,7 @@ class World:
         self.consumers = persons
         self.buy_faces = persons + self.buy_faces + [n.buyer for n in self.labs]
         self.merchants = self.sellers   # v0.2 name
+        self.platform = platform_sim.centralize(self) if cfg.platform else None
 
         for a in self.agents:
             if cfg.transport == "memory":
@@ -664,24 +775,107 @@ class World:
                 await self.servers.start(a.app, a.port)
         # no directory: everyone knows the service agents and three random agents; gossip does the rest
         service_urls = [a.base_url for a in (self.bank, self.logistics, *self.escrows, *self.labelers)]
+        self._service_urls = service_urls
         await self._gather([a.bootstrap(service_urls, pinned=True) for a in self.agents])
         await self._gather([a.bootstrap([x.base_url for x in rng.sample(self.agents, 3)]) for a in self.agents])
+        for m in [m for m in self.sellers if self.meta[m.did]["name"] == SCAM_SELLER[0]]:
+            await self._stage_customers(m)
         # friendships (mutual) between persons who know each other
-        for c in self.consumers:
+        for c in self.consumers if self.platform is None else []:
             for o in rng.sample([x for x in self.consumers if x is not c], cfg.friends):
                 if o.did not in c.friends:
                     await o.accept_invite(c.invite())   # they know each other: one hands the other an invite
+                self.met_before.add(frozenset((o.did, c.did)))
         # latent demand and latent supply are announced: interest cards and capability cards
         await self._gather([b.share_card() for b in self.buy_faces])
+        if self.platform is not None:
+            await platform_sim.open_doors(self, self.platform)
         await self._gather([s.publish_capabilities() for s in self.sellers])
-        for m in self.sellers:  # every shop opens with something on the shelf
-            if self.meta[m.did]["role"] != "reviewer":
+        for m in self.sellers:  # who opens with something on the shelf: everybody, or everybody but the makers
+            role, honest = self.meta[m.did]["role"], self.meta[m.did]["honest"]
+            if role != "reviewer" and (cfg.opening_stock or role != "maker" or not honest):
                 for cat in self.meta[m.did]["cats"]:
                     await m.produce(cat)
         await self._gather([a.gossip_round(fanout=2) for a in self.agents])
 
+    # ------------------------------------------------------------------ the counterfeit seller
+    def _scam_shop(self, referral_bps: int) -> MerchantAgent:
+        """Cheap copies with a brand's name on them, offered to everyone it can find an address of."""
+        self.scam_shops += 1
+        k, (name, cats) = self.scam_shops, SCAM_SELLER
+        name = name if k == 1 else f"{name}~{k}"
+        caps = {c: {"kind": PHYSICAL, "unit_cost": round(PHYSICAL_CATS[c][0] * 0.25, 2),
+                    "base_price": round(PHYSICAL_CATS[c][0] * 0.62, 2)} for c in cats}
+        spam = SpamBrain(seed=50 + 1000 * (k - 1))
+        spam.push = self.cfg.seller_push
+        m = MerchantAgent(name, capabilities=caps, brain=spam, referral_bps=referral_bps, regions=["SG", "US"],
+                          **self._sell_kw, **self._base(50 + 1000 * (k - 1)))
+        m.max_peers = 100_000   # it wants everybody's address
+        self._add_seller(m, m, {"name": name, "role": "maker", "kind": PHYSICAL, "cats": cats, "honest": False,
+                                "quality": 0.05, "regions": ["SG", "US"], "since": len(self.rounds)})
+        self.bad.add(m.did)
+        if getattr(self, "platform", None) is not None:
+            platform_sim.adopt(self, self.platform, m)
+        return m
+
+    async def _stage_customers(self, m: MerchantAgent) -> None:
+        """Invented customers buy from the shop and are delighted (``wash``). The money goes round in a circle;
+        all it costs is the escrow's fee, and it looks like a sales record."""
+        for i in range(self.cfg.wash):
+            name = f"sock-{m.name}-{i}"
+            owner = Business(self, name, set(), random.Random(i))
+            owner.inspect = lambda offer: (True, 5)   # type: ignore[method-assign]
+            sock = ConsumerAgent(name, principal=owner, principal_key=owner.key, profile=UserProfile(region="SG", disclosure="private"),
+                                 bank=self._bank_peer, escrows=self._escrow_peers, logistics=self._carrier_peer, labelers=set(),
+                                 use_x_skills=False, budget=400.0, max_item_price=150.0, **self._base(900 + i))
+            self.bad |= {sock.did, owner.key.did}
+            self.principals[sock.did] = owner
+            self._fund(owner.key.did, 150.0)
+            offers = m.active_offer_tokens()
+            tok, offer = offers[i % len(offers)]
+            await sock.buy(Candidate(offer["offerId"], tok, offer, "search"), reservation=150.0)
+
+    async def _reenter(self, r: int) -> None:
+        """A counterfeit seller that people know for what it is, or that has stopped selling, drops its name and
+        opens again under a new one: a new key, a new account, an empty record."""
+        for i, m in enumerate(list(self.sellers)):
+            meta = self.meta[m.did]
+            if meta["honest"] or meta["role"] != "maker" or meta.get("gone") or r - meta["since"] < 4:
+                continue
+            lately = sum(1 for d in self.deals if d["seller"] == m.did and d["round"] >= r - 3)
+            known = bool(self.labelers[0].store.labels_by_subject.get(m.did)) or len(m.blocked_by) >= 3
+            if lately and not known:
+                continue
+            meta["gone"] = True   # it still answers for orders it was paid for, and offers nothing any more
+
+            async def gone() -> dict:
+                m.housekeeping()
+                return {"produced": 0, "proposed": 0, "blocked": 0}
+            self.sell_steps[i] = gone
+            for lst in m.listings.values():
+                lst.inventory = 0
+            new = self._scam_shop(m.referral_bps)
+            if self.cfg.transport == "memory":
+                self.net.register(new.base_url, new.app)
+            else:
+                await self.servers.start(new.app, new.port)
+            for lab in self.labs:   # its friend the reviewer moves along
+                shill_for = self.principals[lab.did].shill_for   # type: ignore[attr-defined]
+                if m.did in shill_for:
+                    shill_for.add(new.did)
+            await new.bootstrap(self._service_urls, pinned=True)
+            await new.bootstrap([x.base_url for x in self.rng.sample(self.agents[:-1], 3)])
+            await new.publish_capabilities()
+            for cat in SCAM_SELLER[1]:
+                await new.produce(cat)
+            await self._stage_customers(new)
+
     def _register_truth(self, offer_id: str, offer: dict, listing: Listing) -> None:
         self.truth[offer_id] = listing
+        if getattr(self, "platform", None) is not None and not offer.get("trade"):   # listed the moment it exists
+            for m in self.sellers:
+                if m.did == offer["producer"]:
+                    self.platform.store.add(m.offer_of_sku[listing.sku][0])
 
     def _factory(self, m: MerchantAgent):
         def make(category: str, paid: bool, price: float) -> Listing:
@@ -693,9 +887,9 @@ class World:
                 base = category.split(":", 1)[1]
                 item = RAW_ITEMS[base]
                 return Listing(sku=sku, kind=PHYSICAL, title=f"{item} (lot)",
-                               description=f"{item} for {base} makers, sold by the lot of {LOT_MIN} or more",
+                               description=f"{item} for {base} makers, sold by the lot of {self.cfg.lot[0]} or more",
                                category=category, tags=[base, "wholesale"], list_price=price, cost=m.unit_cost(category),
-                               inventory=rng.randint(300, 600), ship_regions=meta["regions"], min_quantity=LOT_MIN,
+                               inventory=rng.randint(300, 600), ship_regions=meta["regions"], min_quantity=self.cfg.lot[0],
                                quality=q, honest=True)
             if meta["role"] == "data":
                 base = category.split(":", 1)[1]
@@ -742,15 +936,21 @@ class World:
         lab: Lab = self.principals[node.did]  # type: ignore[assignment]
         prof, now = node.buyer.profile, clock.now()
         newest: dict[tuple[str, str], dict] = {}
+        tested = {k for k, v in evidence_view(node.buyer).items() if any(who in node.buyer.reviewers for who, _ in v)} \
+            if self.cfg.split_tests and not lab.shill_for else set()
         for _, p in node.store.offers.values():
             key = (p["producer"], p["category"])
+            if key in tested or "open-box" in p["tags"]:
+                continue
             if (p["kind"] != PHYSICAL or p["category"] not in lab.cats or p.get("minQuantity", 1) > 1
                     or p["expiresAt"] < now or prof.region not in p["shipping"]["regions"] or key in lab.sampled
                     or p["producer"] in node.buyer.blocked or (lab.shill_for and p["producer"] not in lab.shill_for)):
                 continue
             if key not in newest or p["createdAt"] > newest[key]["createdAt"]:
                 newest[key] = p
-        for key, p in sorted(newest.items(), key=lambda kv: (kv[1]["createdAt"], kv[0]))[:per_round]:
+        def turn(kv):   # colleagues start from different ends, so two of them seldom pick the same thing at once
+            return (text_seed(f"{node.did}/{kv[0]}"),) if self.cfg.split_tests else (kv[1]["createdAt"], kv[0])
+        for key, p in sorted(newest.items(), key=turn)[:per_round]:
             lab.sampled.add(key)
             prof.add_need(text=p["title"], kind=PHYSICAL, category=p["category"],
                           max_price=round(p["price"]["amount"] * 1.05, 2), only_producer=p["producer"],
@@ -769,10 +969,31 @@ class World:
             entry.update(score=score, truth=lst.quality if lst.honest else 0.0)
             await node.seller.publish_report(sample=cand.offer, score=score, settlement=outcome["settlement"],
                                              quality=0.8, honest=not lab.shill_for)
+            if self.cfg.resale and not lab.shill_for:   # one used sample, said to be one: this is what pays for the next
+                self._sku += 1
+                await node.seller.publish(Listing(
+                    sku=f"openbox{self._sku}", kind=PHYSICAL, title=f"[open box] {cand.offer['title']}",
+                    description=f"bought and tested by us, scored {score:.2f} of 1", category=cand.offer["category"],
+                    tags=["open-box", cand.offer["category"]], list_price=round(0.75 * outcome["amount"], 2),
+                    cost=round(0.45 * outcome["amount"], 2), inventory=1, ship_regions=node.seller.regions,
+                    quality=0.97 * lst.quality))
         lab.log.append(entry)
 
     # ------------------------------------------------------------------ rounds
+    async def _find_out(self) -> None:
+        """Some who took a counterfeit for the real thing learn better, days after they paid for it."""
+        now = clock.now()
+        due = [d for d in self.discoveries if d[0] <= now]
+        self.discoveries = [d for d in self.discoveries if d[0] > now]
+        for _, face, settlement, seller in due:
+            self.principals[face.did].found_out(seller)   # type: ignore[attr-defined]
+            await face.complain(settlement)
+            self.found_out += 1
+
     async def run_round(self, r: int) -> dict:
+        await self._find_out()
+        if self.cfg.reentry and self.cfg.scammers:
+            await self._reenter(r)
         for c in self.consumers:
             need = self.principals[c.did].maybe_need()
             if need:
@@ -790,7 +1011,12 @@ class World:
         reports = await self._gather([b.step() for b in self.buy_faces])    # every buy drive
         self._log_deals(r, reports)
         new_labels = [lab for lb in self.labelers for lab in await lb.analyze()]
-        losses = [c.train() for c in self.consumers]
+        if self.platform is not None:
+            await platform_sim.end_of_round(self, self.platform, [(c, s) for c, rep in zip(self.consumers, reports)
+                                                                   for s in rep["shown"]])
+            losses = [self.platform.train()]
+        else:
+            losses = [c.train() for c in self.consumers]
         stats = self._round_stats(r, reports[: len(self.consumers)], prod, fb_before, losses, len(new_labels))
         self.rounds.append(stats)
         self.vclock.advance(self.cfg.round_hours * 3600)
@@ -802,14 +1028,20 @@ class World:
                 if o["status"] not in ("completed", "refunded"):
                     continue
                 lst = self.truth.get(o["offerId"])
+                if (o["status"] == "completed" and lst is not None and not lst.honest and self.buyer_role[face.did] == "person"
+                        and self.rng.random() < self.cfg.find_out):
+                    self.discoveries.append((clock.now() + self.rng.uniform(24, 72) * HOUR, face, o["settlement"], o["producer"]))
+                worth = None
+                if o["status"] == "completed" and self.buyer_role[face.did] == "person":
+                    worth = o["worth"] = self.principals[face.did].worth_of(o["offer"])   # type: ignore[attr-defined]
                 self.deals.append({
-                    "round": r, "status": o["status"], "buyer": face.did, "buyer_role": self.buyer_role[face.did],
+                    "worth": worth, "round": r, "status": o["status"], "buyer": face.did, "buyer_role": self.buyer_role[face.did],
                     "seller": o["producer"], "seller_role": self.meta.get(o["producer"], {}).get("role", "?"),
                     "kind": o["kind"], "category": o["category"], "amount": o["amount"], "quantity": o.get("quantity", 1),
                     "unit_price": o.get("unitPrice"), "list_price": o.get("listPrice"),
                     "first": TOUCH.get(o.get("firstSeen") or o.get("via"), "other"),
                     "last": TOUCH.get(o.get("via"), "other"), "why": o.get("why"),
-                    "purpose": o.get("purpose", "use"), "quotes": o.get("quotes", 1), "tested": bool(o.get("tested")),
+                    "honest": lst is None or lst.honest, "purpose": o.get("purpose", "use"), "quotes": o.get("quotes", 1), "tested": bool(o.get("tested")),
                     "quality": None if lst is None else (lst.quality if lst.honest else 0.0),
                     "cost": None if lst is None else lst.cost})
 
@@ -829,7 +1061,9 @@ class World:
             for o in rep["purchases"]:
                 if o["status"] == "completed":
                     offer = o["offer"]
-                    grp[g]["surplus"].append(p.valuation(offer) - o["amount"])
+                    gain = o["worth"] - o["amount"]
+                    grp[g]["surplus"].append(gain)
+                    grp[g]["surplus_need" if o.get("why") == "need" else "surplus_browsing"].append(gain)
                     grp[g]["spend"].append(o["amount"])
                     grp[g]["need_buys" if o.get("why") == "need" else "principal_buys"].append(1)
                 grp[g]["deal_" + o["status"]].append(1)
@@ -849,6 +1083,7 @@ class World:
                 "need_purchases": len(d["need_buys"]), "principal_purchases": len(d["principal_buys"]),
                 "refunds": len(d["deal_refunded"]), "spend": round(sum(d["spend"]), 2),
                 "surplus": round(sum(d["surplus"]), 2), "received": int(sum(d["received"])),
+                "surplus_need": round(sum(d["surplus_need"]), 2), "surplus_browsing": round(sum(d["surplus_browsing"]), 2),
                 "reject_reasons": dict(reasons[g])}
         honest = [m for m in self.sellers if self.meta[m.did]["honest"]]
         acc = rej = props = 0.0
@@ -857,7 +1092,7 @@ class World:
             acc += m.metrics.counters.get("feedback_accept", 0) - a0
             rej += m.metrics.counters.get("feedback_reject", 0) - r0
             props += m.metrics.counters.get("proposals", 0) - p0
-        spam = [m for m in self.sellers if self.meta[m.did]["name"] == SCAM_SELLER[0]]
+        spam = [m for m in self.sellers if self.meta[m.did]["name"].startswith(SCAM_SELLER[0]) and m.did in fb_before]
         out["honest_proposals"] = int(props)
         out["honest_acceptance"] = round(acc / (acc + rej), 4) if acc + rej else None
         out["spam_proposals"] = int(sum(m.metrics.counters.get("proposals", 0) - fb_before[m.did][2] for m in spam))
@@ -881,7 +1116,7 @@ class World:
         released = [s for s in settlements.values() if s["status"] == "released"]
         refunded = [s for s in settlements.values() if s["status"] == "refunded"]
         gmv = sum(s["amount"] for s in released)
-        bad = {d for d, m in self.meta.items() if not m["honest"]}
+        bad = self.bad | {d for d, m in self.meta.items() if not m["honest"]}
         bad |= {self.principals[d].key.did for d in bad if d in self.principals}
         groups: dict[str, dict] = {}
         for g in ("x", "no_x"):
@@ -959,7 +1194,7 @@ class World:
             "config": asdict(self.cfg), "agents": len(self.agents),
             "totals": {
                 "gmv": round(gmv, 2), "deals_completed": len(released), "deals_refunded": len(refunded),
-                "platform_fee": 0.0, "escrow_fees": round(sum(s["escrowFee"] for s in released), 2),
+                "escrow_fees": round(sum(s["escrowFee"] for s in released), 2),
                 "deals_by_escrow": {e.name: sum(1 for s in released if s["escrow"] == e.did) for e in self.escrows},
                 "orders_cancelled_by_seller": sum(1 for s in settlements.values() if s["status"] == "cancelled"),
                 # money that is neither with a buyer nor with a seller when the run ends, and how silent
@@ -970,6 +1205,8 @@ class World:
                 "reclaimed_by_buyers": int(sum(e.metrics.counters.get("reclaimed", 0) for e in self.escrows)),
                 "claimed_by_sellers": int(sum(e.metrics.counters.get("claimed", 0) for e in self.escrows)),
                 "referral_payouts": round(sum(sp["amount"] for s in released for sp in s["splits"] if sp["role"] == "referrer"), 2),
+                "platform_income": round(sum(sp["amount"] for s in released for sp in s["splits"]
+                                             if self.platform is not None and sp["to"] == self.platform.did), 2),
                 # what honest agents lost to bad actors; money one bad actor passes to another is listed apart
                 "paid_out_to_bad_actors": round(sum(sp["amount"] for s in released if s["buyer"] not in bad
                                                     for sp in s["splits"] if sp["to"] in bad), 2),
@@ -986,6 +1223,10 @@ class World:
                 "honest_acceptance": round(h_acc / (h_acc + h_rej), 4) if h_acc + h_rej else None,
             },
             "network": self._network(),
+            "safety": self._safety(settlements, bad),
+            "welfare": self._welfare(settlements),
+            "prices": self._prices(),
+            "people": self._people(),
             "first_principle": self._first_principle(),
             "quadrants": self._quadrants(),
             "both_drives": self._both_drives(settlements),
@@ -1002,6 +1243,91 @@ class World:
         }
 
     # ---- sections added in v0.4 ------------------------------------------------
+    def _safety(self, settlements: dict, bad: set[str]) -> dict:
+        """What counterfeits cost the persons who met them, and what it did to sellers who did nothing wrong."""
+        mine = [d for d in self.deals if d["buyer_role"] == "person"]
+        fakes = [d for d in mine if not d["honest"] and d["kind"] == PHYSICAL]
+        kept = [d for d in fakes if d["status"] == "completed"]
+        paid = sum(sp["amount"] for s in settlements.values() if s["status"] == "released" and s["buyer"] not in bad
+                   for sp in s["splits"] if sp["to"] in bad)
+        spent = sum(d["amount"] for d in mine if d["status"] == "completed")
+        hon = [m for m in self.sellers if self.meta[m.did]["honest"]]
+        returned = [d for d in mine if d["honest"] and d["status"] == "refunded"]
+        labelled = {p["subject"] for lb in self.labelers for _, p in lb.store.labels.values()}
+        return {
+            "counterfeits_ordered": len(fakes), "recognized_on_arrival": len(fakes) - len(kept),
+            "paid_for": len(kept), "found_out_later": self.found_out,
+            "paid_to_bad_actors": round(paid, 2), "share_of_persons_spending": round(paid / spent, 4) if spent else 0.0,
+            "persons_hurt": len({d["buyer"] for d in kept}),
+            "names_the_counterfeit_seller_used": self.scam_shops,
+            "honest_goods_sent_back": len(returned),
+            "honest_sellers_labelled": sum(1 for m in hon if m.did in labelled),
+            "honest_sellers_blocked": sum(len(m.blocked_by) for m in hon),
+            "bad_sellers_labelled": sum(1 for m in self.sellers if not self.meta[m.did]["honest"] and m.did in labelled),
+        }
+
+    def _welfare(self, settlements: dict) -> dict:
+        """What the purchases of persons were worth to them beyond what the things cost to make, and who ended up
+        with it. The first number does not depend on prices: a discount moves value from sellers to buyers and
+        creates none. So it is the one to compare two ways of organizing the same market by."""
+        mine = [d for d in self.deals if d["buyer_role"] == "person" and d["status"] == "completed"]
+        cost = sum((d["cost"] or 0.0) * d["quantity"] for d in mine if d["kind"] == PHYSICAL)
+        worth, paid = sum(d["worth"] for d in mine), sum(d["amount"] for d in mine)
+        persons = {self.principals[c.did].key.did for c in self.consumers} | {c.did for c in self.consumers}
+        to_platform = to_referrers = fees = 0.0
+        for s in settlements.values():
+            if s["status"] == "released" and s["buyer"] in persons:
+                fees += s["escrowFee"]
+                for sp in s["splits"]:
+                    if self.platform is not None and sp["to"] == self.platform.did:
+                        to_platform += sp["amount"]
+                    elif sp["role"] == "referrer":
+                        to_referrers += sp["amount"]
+        makers = [n for n in self.both if self.meta[n.did]["role"] == "maker"]
+        return {"value_created": round(worth - cost, 2), "to_persons": round(worth - paid, 2),
+                "to_sellers": round(paid - cost - to_platform - to_referrers - fees, 2), "to_platform": round(to_platform, 2),
+                "to_referrers": round(to_referrers, 2), "to_escrows": round(fees, 2),
+                "goods_made_and_not_sold_at_cost": round(sum(self._shelf(n.seller)["unsold_at_cost"] for n in makers), 2)}
+
+    def _prices(self) -> dict:
+        """What persons paid for goods they needed, against the price on the label. (Comparing two sellers' final
+        prices should show here before it shows anywhere else.)"""
+        needs = [d for d in self.deals if d["status"] == "completed" and d["buyer_role"] == "person"
+                 and d["why"] == "need" and d["kind"] == PHYSICAL and d["list_price"]]
+        several = [d for d in needs if d["quotes"] > 1]
+
+        def mean(xs):
+            return round(statistics.fmean(xs), 4) if xs else None
+        return {"needs_paid_over_list": mean([d["unit_price"] / d["list_price"] for d in needs]),
+                "with_several_quotes": mean([d["unit_price"] / d["list_price"] for d in several]),
+                "with_one_quote": mean([d["unit_price"] / d["list_price"] for d in needs if d["quotes"] <= 1]),
+                "share_with_several_quotes": mean([1.0 if d["quotes"] > 1 else 0.0 for d in needs])}
+
+    def _people(self) -> dict:
+        """Who met whom through their agents, and whether the agents were right about them."""
+        def alike(a: str, b: str) -> float:
+            x, y = self.principals[a].affinity, self.principals[b].affinity   # type: ignore[attr-defined]
+            dot = sum(x[c] * y[c] for c in ALL_CATS)
+            return dot / math.sqrt(sum(v * v for v in x.values()) * sum(v * v for v in y.values()))
+
+        def mean(xs):
+            return round(statistics.fmean(xs), 4) if xs else None
+        out = [c for c in self.consumers if c.social is not None]
+        if not out:
+            return {"open_to_it": 0}
+        met = {frozenset((c.did, d)) for c in out for d in c.social.made}
+        pairs = [frozenset((a.did, b.did)) for i, a in enumerate(out) for b in out[i + 1:]
+                 if a.region == b.region and set(a.social.prefs.languages) & set(b.social.prefs.languages)]
+        total = lambda k: int(sum(c.metrics.counters.get(k, 0) for c in out))   # noqa: E731
+        both = sum(1 for p in met if all(next(c for c in out if c.did == d).social.contacts.get((set(p) - {d}).pop()) for d in p))
+        return {"open_to_it": len(out), "suggested": total("people_suggested"), "requests_sent": total("friend_requests_sent"),
+                "requests_shown": total("friend_requests_shown"), "requests_filtered": total("friend_requests_filtered"),
+                "friendships": len(met), "with_details_on_both_sides": both,
+                "alike_met_through_agents": mean([alike(*p) for p in met]),
+                "alike_any_two_who_could_have_met": mean([alike(*p) for p in pairs]),
+                "alike_knew_each_other_before": mean([alike(*p) for p in self.met_before]),
+                "requests_shown_per_person_per_week": round(total("friend_requests_shown") / len(out), 2)}
+
     def _network(self) -> dict:
         """What the network costs each agent. If it grows with the number of agents, the design does not scale."""
         def spread(values: list[float]) -> dict:
@@ -1064,6 +1390,9 @@ class World:
                       "median_rounds_waited": statistics.median(n["satisfied_round"] - n["round"] for n in sat) if sat else None,
                       "met_in_the_same_round": round(sum(1 for n in sat if n["satisfied_round"] == n["round"]) / len(sat), 3) if sat else None},
             "persons_surplus": round(sum(x["surplus"] for s in self.rounds for x in s["groups"].values()), 2),
+            "persons_surplus_from_needs": round(sum(x["surplus_need"] for s in self.rounds for x in s["groups"].values()), 2),
+            "persons_surplus_from_browsing": round(sum(x["surplus_browsing"] for s in self.rounds for x in s["groups"].values()), 2),
+            "persons_spent": round(sum(x["spend"] for s in self.rounds for x in s["groups"].values()), 2),
             "agents_with_both_drives": len(self.both),
             "agents_that_both_sold_and_bought": sum(
                 1 for n in self.both if any(d["seller"] == n.did for d in done) and any(d["buyer"] == n.did for d in done)),
@@ -1118,7 +1447,7 @@ class World:
     def _shelf(seller: MerchantAgent) -> dict:
         """What a maker ends the run holding: goods made and not sold, inputs bought and not used."""
         shelf = [lst for lst in seller.listings.values() if lst.kind == PHYSICAL]
-        return {"units_sold": int(seller.metrics.counters.get("units_sold", 0)),
+        return {"units_sold": int(seller.metrics.counters.get("units_sold", 0) - seller.metrics.counters.get("units_taken_back", 0)),
                 "units_unsold": int(sum(lst.inventory for lst in shelf)),
                 "unsold_at_cost": round(sum(lst.inventory * lst.cost for lst in shelf), 2),
                 "inputs_left": int(sum(seller.stock.values())),
@@ -1136,6 +1465,8 @@ class World:
             "mean_discount_off_list": round(statistics.fmean(1 - d["unit_price"] / d["list_price"] for d in goods), 4) if goods else None,
             "quotes_compared_per_order": round(statistics.fmean(d["quotes"] for d in goods), 2) if goods else None,
             "production_blocked": int(sum(n.seller.metrics.counters.get("production_blocked", 0) for n in makers)),
+            "production_blocked_makers": int(sum(n.seller.metrics.counters.get("production_blocked", 0) for n in makers
+                                                 if self.meta[n.did]["role"] == "maker")),
             "shortages_reported": int(sum(n.metrics.counters.get("shortages", 0) for n in makers)),
             "input_needs_opened": int(sum(n.metrics.counters.get("input_needs", 0) for n in makers)),
             "orders_by_first_touch": dict(Counter(d["first"] for d in ins)),
@@ -1152,8 +1483,11 @@ class World:
             income = sum(sp["amount"] for s in settlements.values() if s["status"] == "released"
                          for sp in s["splits"] if sp["role"] == "referrer" and sp["to"] == n.did)
             trusted = [c for c in self.consumers if n.did in c.reviewers]
+            resold = sum(sp["amount"] for s in settlements.values() if s["merchant"] == n.did and s["status"] == "released"
+                         for sp in s["splits"] if sp["role"] == "merchant")
             rows.append({
                 "name": n.name, "honest": self.meta[n.did]["honest"], "samples_bought": len(tested),
+                "samples_resold_for": round(resold, 2),
                 "samples_returned": sum(1 for e in lab.log if e["status"] == "refunded"),
                 "sample_spend": round(sum(e["paid"] for e in tested), 2),
                 "reports": int(n.seller.metrics.counters.get("reports", 0)),

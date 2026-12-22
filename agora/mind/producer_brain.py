@@ -104,7 +104,8 @@ class ProducerRuleBrain:
                 st = agent.consumer_stats[(did, cat)] if self.learn else {"accept": 0, "reject": 0}
                 w = float(a["weight"])
                 p = self.rng.betavariate(1 + 2 * w + st["accept"], 1 + 2 * (1 - w) + st["reject"])
-                if a.get("priceMax") and offer["price"]["amount"] > 1.1 * a["priceMax"]:
+                ceiling = (a.get("priceMax") or {}).get(offer["kind"])
+                if ceiling is not None and offer["price"]["amount"] > 1.1 * ceiling:
                     p *= 0.3
                 if a["source"] == "intent":
                     p += 0.5

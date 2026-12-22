@@ -77,7 +77,7 @@ from .base import AgoraAgent, Peer, reply
 from .social import SocialLife, SocialPrefs
 
 POSITIVE_HISTORY = ("click", "favorite", "repost", "share", "follow_author", "inquire", "purchase", "reply")
-ACTIONS = {"accept", "reject", "buy", "intent", "subscribe", "block", "share_card", "noop"}
+ACTIONS = {"accept", "reject", "hold", "buy", "intent", "subscribe", "block", "share_card", "noop"}
 PUSHED = {"cold", "subscribed", "intent"}           # how something a producer proposed is filed, by its grounds
 FEEDBACK_SOURCES = PUSHED | {"producer-query"}
 MAX_STRIKES = 3        # proposals without grounds before a sender's messages are turned away unread
@@ -130,6 +130,8 @@ class ConsumerAgent(AgoraAgent):
         self.reviewers = set(reviewers or ())     # reviewers the principal chose to rely on (like labelers)
         self.max_item_price, self.budget = max_item_price, budget
         self.max_order_amount = max_order_amount or max_item_price   # most one order may cost (price x quantity)
+        self.haggle = True                        # False: takes the first price or leaves it
+        self.feedback_sources = FEEDBACK_SOURCES
         self.on_purchase = None                   # hook(candidate, outcome, need): a sell drive restocks / writes a report
         self.open_orders: dict[str, dict] = {}    # escrow id -> an order paid into escrow and not settled yet
         self.first_seen: dict[str, str] = {}      # offer id -> how it first came to the agent's attention
@@ -687,6 +689,12 @@ class ConsumerAgent(AgoraAgent):
                 if it is None or it.offer_id in self.memory.bought or it.offer_id in self.memory.unsafe:
                     continue
                 self.memory.decided.add(it.offer_id)
+            if d.action == "hold":   # not decided: it stays in the queue, and its sender hears nothing yet
+                if it is not None and it.offer_id not in self.memory.decided and all(c is not it for c in self.queue):
+                    it.meta["held"] = it.meta.get("held", 0) + 1
+                    self.queue.append(it)
+                    report["decisions"]["hold"] += 1
+                continue
             self.decision_log.append({**d.brief(), "t": clock.now(),
                                       "title": it.offer["title"] if it is not None else None})
             report["decisions"][d.action] += 1
@@ -702,13 +710,13 @@ class ConsumerAgent(AgoraAgent):
                     c = self.memory.producers[it.producer]
                     c["proposed"] -= 1
                     c["crowded"] += 1
-                if it.source in FEEDBACK_SOURCES:
+                if it.source in self.feedback_sources:
                     feedback[it.offer["producerUrl"]].append(
                         make_feedback(self.key, to=it.producer, offer_id=it.offer_id, decision="reject", reasons=reasons))
             elif d.action == "accept":
                 shown.append((it, d))
                 self.memory.producers[it.producer]["accepted"] += 1
-                if it.source in FEEDBACK_SOURCES:
+                if it.source in self.feedback_sources:
                     feedback[it.offer["producerUrl"]].append(
                         make_feedback(self.key, to=it.producer, offer_id=it.offer_id, decision="accept", reasons=["relevant"]))
             elif d.action == "buy":
@@ -884,6 +892,7 @@ class ConsumerAgent(AgoraAgent):
             f"Principal likes (0-1): {likes}. Dislikes: {sorted(p.dislikes)}. Price ceilings: {p.price_max}, "
             f"information up to {p.info_price_max}. Attention budget per tick: {p.attention_per_tick}.\n"
             f"Actions: accept (target item id), reject (target item id, args.reasons from {list(REASONS)}), "
+            "hold (target item id: relevant, but no attention left this tick; it comes back next tick), "
             "buy (target item id, args.need = need id), intent (target need id), subscribe/block (target producer did), "
             "share_card.\n"
             f"Skills: {json.dumps(self.skills.describe(), ensure_ascii=False)}\n"
@@ -948,8 +957,10 @@ class ConsumerAgent(AgoraAgent):
         for d in decisions:
             if d.action not in ACTIONS:
                 continue
-            if d.action in ("accept", "reject", "buy") and d.target not in by_id:
+            if d.action in ("accept", "reject", "hold", "buy") and d.target not in by_id:
                 continue
+            if d.action == "hold" and by_id[d.target].meta.get("held", 0) >= 3:
+                continue   # not for ever: undecided, it goes to the rules, which turn it down
             if d.action in ("accept", "buy"):
                 it = by_id[d.target]
                 why = ConsumerRuleBrain._hard_reject(self, it, safety.get(it.offer_id, ("ALLOW", None))[0], trust)
@@ -1112,7 +1123,8 @@ class ConsumerAgent(AgoraAgent):
             except Exception:  # noqa: BLE001  unsigned, expired or altered terms: nothing to bargain on
                 self.metrics.inc("bad_quotes")
                 return await walk("checkout terms changed")
-            action, price = policy.respond(r, unit, list_price, final=bool(quote.get("final") or quote.get("accepted")))
+            final = bool(quote.get("final") or quote.get("accepted") or not self.haggle)
+            action, price = policy.respond(r, unit, list_price, final=final)
             if action == "accept":
                 break
             if action == "walk":
@@ -1267,6 +1279,8 @@ class ConsumerAgent(AgoraAgent):
             if hasattr(self.principal, "on_refund"):
                 self.principal.on_refund(offer)
         settlement = st["settlement"] if st else None
+        if status == "completed" and hasattr(self.principal, "kept"):
+            self.principal.kept(offer, amount)
         if settlement:
             review = make_review(self.key, settlement_token=settlement, rating=rating)
             await self.ingest([settlement, review])
@@ -1368,6 +1382,8 @@ class ConsumerAgent(AgoraAgent):
         await self.ingest([got["settlement"], make_review(self.key, settlement_token=got["settlement"], rating=rating)])
         # goods that turn out bad after the money is gone are not a purchase that met the need
         status = "completed" if good else "dispute_rejected"
+        if good and hasattr(self.principal, "kept"):
+            self.principal.kept(c.offer, o["amount"])
         if c.kind == PHYSICAL and good:
             self._calibrate_reviewers(c, rating)
         self.metrics.inc(f"deals_{status}")
@@ -1377,6 +1393,23 @@ class ConsumerAgent(AgoraAgent):
                 "firstSeen": o["firstSeen"], "status": status, "amount": o["amount"], "unitPrice": o["unitPrice"],
                 "listPrice": o["listPrice"], "rating": rating, "referrers": len(co["referral"]["chain"]),
                 "settlement": got["settlement"], "escrowId": eid}
+
+    async def complain(self, settlement: str, reason: str = "not-as-promised") -> bool:
+        """The principal found out, after confirming, that what it bought was not what was promised. The
+        purchase stands; the agent changes its review, puts it on the seller's record at the escrow, and
+        deals with that seller no more."""
+        st = verify_settlement(settlement)
+        escrow = self.escrows.get(st["escrow"])
+        if st["buyer"] != self.did or escrow is None:
+            return False
+        await self.ingest([make_review(self.key, settlement_token=settlement, rating=1, text=reason)])
+        self.memory.producers[st["merchant"]]["refunded"] += 1     # as bad as if it had been sent back
+        self.blocked.add(st["merchant"])
+        self.subscriptions.pop(st["merchant"], None)
+        instr = sign_instruction(self.key, {"type": "agora.complain", "escrowId": st["escrowId"], "reason": reason})
+        res = await self._push(escrow.rpc_url, {"type": "agora.escrow.complain", "instruction": instr})
+        self.metrics.inc("complaints")
+        return res is not None and self.status_data(res, "agora.escrow.complaint_noted") is not None
 
     def _calibrate_reviewers(self, c: Candidate, rating: int) -> None:
         """After holding the goods: how far was each reviewer's score from what the principal found?"""

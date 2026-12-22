@@ -38,7 +38,8 @@ SOURCE_RANK = {"friend": 0, "review": 1, "intent": 2, "subscribed": 3, "producer
 class ConsumerRuleBrain:
     def __init__(self, accept_threshold: float = 0.22, need_fit_min: float = 0.55, x_blend: float = 0.5,
                  explore_slots: int = 1, explore_rate: float = 0.35, explore_max_shows: int = 2,
-                 block_after: int = 6, block_precision: float = 0.2, pull: bool = True):
+                 block_after: int = 6, block_precision: float = 0.2, pull: bool = True, hold_ticks: int = 3):
+        self.hold_ticks = hold_ticks   # how many ticks something relevant waits for attention before it is turned down
         self.pull = pull  # False: ablation "no active buying": never searches, asks or broadcasts; only reacts
         self.accept_threshold, self.need_fit_min, self.x_blend = accept_threshold, need_fit_min, x_blend
         self.explore_slots, self.explore_rate, self.explore_max_shows = explore_slots, explore_rate, explore_max_shows
@@ -70,7 +71,7 @@ class ConsumerRuleBrain:
             if need.attempts >= 1:
                 tools.append("ask_peers")
             found = []
-            for tool in tools:
+            for tool in [t for t in tools if skills.has(t)]:   # skills are optional: an agent looks where it can
                 got = await skills.call(agent, tool, need=need)
                 found += got
                 if any(need_fit(agent, g, need) >= self.need_fit_min for g in got):
@@ -203,6 +204,14 @@ class ConsumerRuleBrain:
                 decisions.append(Decision("accept", it.offer_id, {"explore": True},
                                           reason=f"exploring '{it.offer['category']}', which the principal never rated"
                                                  + (" (picked by x_rank)" if xs else "")))
+        room = 2 * prof.attention_per_tick   # relevant, and others came first: the best of it is looked at again next tick
+        for it in eligible:
+            if it.offer_id in accepted or it.source == "search":
+                continue
+            if room > 0 and it.meta.get("held", 0) < self.hold_ticks:
+                room -= 1
+                accepted.add(it.offer_id)
+                decisions.append(Decision("hold", it.offer_id, reason="relevant; waits for a tick with attention to spare"))
         for it in rest:
             if it.offer_id in accepted or it.source == "search":
                 continue

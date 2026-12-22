@@ -9,7 +9,7 @@
 import asyncio
 import json
 
-from agora.sim.world import SimConfig, World
+from agora.sim.world import PHYS_PRODUCERS, SimConfig, World, roster
 
 
 def simulate(seed: int, rounds: int = 3, **kw) -> tuple[dict, World]:
@@ -66,8 +66,10 @@ def test_a_population_of_any_size_keeps_the_mix_of_roles():
     assert hundred.agents == 100
     assert (hundred.consumers, hundred.creators, hundred.physical_producers, hundred.info_producers,
             hundred.suppliers, hundred.data_vendors, hundred.reviewers) == (46, 6, 19, 10, 8, 4, 4)
-    for n in (15, 16, 20, 33, 80, 150, 300):
-        assert SimConfig.scaled(n).agents == n                           # past the lists of names, persons fill up
+    for n in (15, 16, 20, 33, 80, 150, 300, 1000):
+        assert SimConfig.scaled(n).agents == n
+    names = [name for name, _ in roster(PHYS_PRODUCERS, 211)]            # past the list of names the trades start over
+    assert len(set(names)) == 211 and names[20] == "beanery-2" and roster(PHYS_PRODUCERS, 3) == PHYS_PRODUCERS[:3]
     assert SimConfig.scaled(100, seed=9, transport="memory").seed == 9
 
 

@@ -181,5 +181,5 @@ def verify_record(token: str) -> dict:
     _refuse_unless("record", lambda: (
         is_amount(p["at"]) and p["at"] <= clock.now() + 300 and isinstance(p["sellers"], dict) and len(p["sellers"]) <= 200
         and all(is_text(d) and is_count(r["sales"], 0) and is_count(r["buyers"], 0) and is_count(r["refunds"], 0)
-                and r["buyers"] <= r["sales"] and is_amount(r["gmv"]) for d, r in p["sellers"].items())))
+                and is_count(r["complaints"], 0) and r["complaints"] <= r["buyers"] and r["buyers"] <= r["sales"] and is_amount(r["gmv"]) for d, r in p["sellers"].items())))
     return p

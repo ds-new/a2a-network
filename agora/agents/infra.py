@@ -133,6 +133,7 @@ class EscrowAgent(AgoraAgent):
         self.fee_bps = fee_bps
         self.require_mandate = require_mandate
         self.reclaim_after_s, self.claim_after_s = reclaim_after_s, claim_after_s
+        self.complain_within_s = 60 * 86400.0
         self.bank = bank  # Peer
         self.carriers = set(carriers or ())
         self.contracts: dict[str, dict] = {}
@@ -150,6 +151,7 @@ class EscrowAgent(AgoraAgent):
                               "agora.escrow.delivered": self.on_delivered, "agora.escrow.collect": self.on_collect,
                               "agora.escrow.reclaim": self.on_reclaim, "agora.escrow.claim": self.on_claim,
                               "agora.escrow.lock": self.on_lock, "agora.record": self.on_record,
+                              "agora.escrow.complain": self.on_complain,
                               "agora.escrow.closed": self.on_closed})
 
     def roles(self):
@@ -312,7 +314,7 @@ class EscrowAgent(AgoraAgent):
 
     def _count_in(self, c: dict) -> None:
         co = c["co"]
-        row = self.books.setdefault(co["merchant"], {"sales": 0, "refunds": 0, "cancelled": 0, "gmv": 0.0, "buyers": {}})
+        row = self.books.setdefault(co["merchant"], self._blank_row())
         if c["status"] == "released":
             row["sales"] += 1
             row["gmv"] = round(row["gmv"] + co["total"]["amount"], 2)
@@ -328,10 +330,31 @@ class EscrowAgent(AgoraAgent):
         an answer too."""
         sellers = {}
         for did in [d for d in data.get("sellers", []) if isinstance(d, str)][:100]:
-            row = self.books.get(did) or {"sales": 0, "refunds": 0, "cancelled": 0, "gmv": 0.0, "buyers": {}}
-            sellers[did] = {**row, "buyers": len(row["buyers"])}
+            row = self.books.get(did) or self._blank_row()
+            sellers[did] = {**row, "buyers": len(row["buyers"]), "complaints": len(row["complaints"])}
         self.metrics.inc("records_given", len(sellers))
         return reply({"type": "agora.records", "record": make_record(self.key, sellers)})
+
+    @staticmethod
+    def _blank_row() -> dict:
+        return {"sales": 0, "refunds": 0, "cancelled": 0, "gmv": 0.0, "buyers": {}, "complaints": {}}
+
+    async def on_complain(self, ctx, data, handle):
+        """A buyer that confirmed an order finds out later that it was not what was promised. The money is
+        gone; what is left to it is to have that on the seller's record. Only who really bought can do this,
+        once per order, and a seller's record counts complaining buyers, not complaints: a rival that wants to
+        smear a seller has to be its paying customer first."""
+        instr = verify_instruction(data["instruction"], "agora.complain")
+        c = self.contracts.get(instr["escrowId"])
+        if c is None or instr["by"] != c["co"]["buyer"] or c["status"] != "released":
+            raise ProtocolError("only the buyer of a completed order can complain about it")
+        if clock.now() - c.get("settled_at", 0.0) > self.complain_within_s:
+            raise ProtocolError("too late to complain about this order")
+        if not c.get("complaint"):
+            c["complaint"] = str(instr.get("reason", ""))[:80]
+            self.books.setdefault(c["co"]["merchant"], self._blank_row())["complaints"][instr["by"]] = None
+            self.metrics.inc("complaints")
+        return reply({"type": "agora.escrow.complaint_noted", "escrowId": instr["escrowId"]})
 
     async def on_closed(self, ctx, data, handle):
         """The settlements after running number ``after``, at most 200 at once: how a labeler (or anyone who
@@ -646,9 +669,34 @@ class LabelerAgent(AgoraAgent):
             if len(refunds) >= self.min_refunds and rate >= self.refund_rate and due(merchant, "scam-risk"):
                 new.append(make_label(self.key, subject=merchant, subject_type="agent", label="scam-risk",
                                       severity=min(1.0, rate + 0.3), evidence=refunds))
+        new += await self._from_complaints(due)
         await self.ingest(new)
         self.metrics.inc("labels", len(new))
         return new
+
+    async def _from_complaints(self, due) -> list[str]:
+        """Buyers who confirmed and found out later do not show in the settlements, only on the escrow's
+        record of the seller. Several of them, making up a good part of its customers, are a reason to warn."""
+        sellers, out = sorted(self.store.settlements_by_merchant), []
+        for p in [p for p in list(self.peers.values()) if "escrow" in p.roles
+                  and (not self.store.trusted_escrows or p.did in self.store.trusted_escrows)]:
+            for i in range(0, len(sellers), 100):
+                try:
+                    d = self.status_data(await self.send(p.rpc_url, {"type": "agora.record", "sellers": sellers[i:i + 100]}),
+                                         "agora.records") or {}
+                except Exception:  # noqa: BLE001
+                    break
+                if not self.store.add_record(d.get("record", ""), p.did):
+                    continue
+                for did, row in self.store.records.items():
+                    r = row.get(p.did)
+                    if r is None or r["complaints"] < self.min_refunds:
+                        continue
+                    rate = (r["complaints"] + r["refunds"]) / max(1, r["buyers"] + r["refunds"])
+                    if rate >= self.refund_rate and due(did, "scam-risk"):
+                        out.append(make_label(self.key, subject=did, subject_type="agent", label="scam-risk",
+                                              severity=min(1.0, rate + 0.3), evidence=[d["record"]]))
+        return out
 
     async def on_query(self, ctx, data, handle):
         labels = [self.store.labels[k][0] for k in self.store.labels_by_subject.get(data["subject"], [])]
