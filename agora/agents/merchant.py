@@ -523,7 +523,11 @@ class MerchantAgent(AgoraAgent):
             await handle.reject(reply({"type": "agora.error", "error": "too many open negotiations with this buyer"}))
             return None
         if len(self.negotiations) >= self.max_open_total:
+            # who goes first: strangers before customers, those who have not accepted before those who have, the
+            # oldest first. Identities cost nothing, so whoever floods this table is a crowd of strangers
+            customers = {o["buyer"] for o in self._orders.values()} | set(self.subscribers)
             oldest = min(self.negotiations, key=lambda t: (self.negotiations[t]["accepted"] is not None,
+                                                           self.negotiations[t]["buyer"] in customers,
                                                            self.negotiations[t]["at"]))
             await self._drop_negotiation(oldest, "the seller's table was full")
             self.metrics.inc("negotiations_evicted")

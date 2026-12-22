@@ -35,7 +35,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from ..crypto import KeyPair
 from . import store as st
@@ -370,7 +370,8 @@ def write_configs(base: Path, *, small: bool = False, tick_seconds: float = 1.0,
                                                  "bank": {"account": accounts}}},
         {"name": "carrier", "role": "logistics", "doc": {"agent": {
             "name": "carrier", "role": "logistics", "port": int(url["carrier"].rsplit(":", 1)[1]),
-            "state_dir": "state/carrier", "bootstrap": [url["bank"]], "tick_seconds": tick_seconds}}},
+            "state_dir": "state/carrier", "bootstrap": [url["bank"]], "tick_seconds": tick_seconds},
+            "services": {"escrows": [url["escrow"]]}}},
         {"name": "escrow", "role": "escrow", "doc": {"agent": {
             "name": "escrow", "role": "escrow", "port": int(url["escrow"].rsplit(":", 1)[1]),
             "state_dir": "state/escrow", "bootstrap": [url["bank"], url["carrier"]], "tick_seconds": tick_seconds},
@@ -461,7 +462,9 @@ class LocalNet:
         with opener.open(req, timeout=30) as r:
             return json.loads(r.read())
 
-    def run(self) -> dict[str, dict]:
+    def run(self, until: Callable[[dict], bool] | None = None) -> dict[str, dict]:
+        """Start everything, wait for the end, return every node's state. The end is when each process has run its
+        ticks, or, with ``until``, as soon as that is true of the states."""
         deadline = time.monotonic() + self.timeout
         infra = [n for n in self.nodes if n["name"] in INFRA]
         for n in infra:
@@ -495,7 +498,8 @@ class LocalNet:
                     raise
                 time.sleep(0.1)
                 continue
-            if all(s["ticksDone"] for s in states.values()) and not self.away and not self.kills_left:
+            if (all(s["ticksDone"] for s in states.values()) or (until is not None and until(states))) \
+                    and not self.away and not self.kills_left:
                 break
             if time.monotonic() > deadline:
                 raise TimeoutError("nodes did not finish their ticks in time: "

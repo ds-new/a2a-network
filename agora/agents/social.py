@@ -228,6 +228,7 @@ class SocialLife:
                                          "note": plain_note(note), "key": key.public})
         self.outgoing[request_hash(token)] = {"to": did, "url": s["card"]["agentUrl"], "key": key.dump(),
                                               "at": clock.now()}
+        self._keep_note()
         a.metrics.inc("friend_requests_sent")
         await a._push(s["card"]["agentUrl"], {"type": "agora.friend.request", "request": token})
         return True
@@ -255,6 +256,7 @@ class SocialLife:
         elif score >= self.prefs.min_match and self._once_more("incoming", self.prefs.incoming_per_day):
             self.asked[who] = now
             self.incoming[h] = entry
+            self._keep_note()
             self.agent.metrics.inc("friend_requests_shown")
         else:
             self.agent.metrics.inc("friend_requests_filtered")
@@ -267,6 +269,7 @@ class SocialLife:
             return False
         self.granted[h] = {"to": r["from"], "url": r["url"], "key": OneTimeKey().dump(), "their_key": r["key"],
                            "at": clock.now()}
+        self._keep_note()
         await self._send_acceptance(h)
         return True
 
@@ -318,9 +321,20 @@ class SocialLife:
         self.agent.metrics.inc("friends_made")
         self.made[did] = self.asked[did] = clock.now()
         self.agent.new_friend(did, url, card)
+        self._keep_note()
 
     # ------------------------------------------------------------ what a node keeps across a restart
     STATE = ("suggestions", "incoming", "outgoing", "granted", "settled", "contacts", "made", "asked")
+
+    def _keep_note(self) -> None:
+        """What two people have agreed, or are in the middle of, must not be lost with the process."""
+        self.agent.note("social", {"set": {k: dict(getattr(self, k)) for k in self.STATE}})
+
+    def catch_up(self, tables: dict) -> None:
+        for k in self.STATE:
+            if k in tables:
+                getattr(self, k).clear()
+                getattr(self, k).update(tables[k])
 
     def state(self) -> dict:
         """Everything that is waiting for someone, with its one-time keys: a secret, like the agent's own key."""

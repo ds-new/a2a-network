@@ -17,12 +17,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import hmac
 import json
 import logging
 import os
 import signal
 import socket
+import ssl
 import time
 from collections import Counter, deque
 from dataclasses import dataclass, field
@@ -35,18 +35,15 @@ except ImportError:  # pragma: no cover
     import httpx2 as httpx  # type: ignore
 
 import uvicorn
-from starlette.applications import Starlette
-from starlette.requests import Request
-from starlette.responses import JSONResponse
-from starlette.routing import Route
 
 from .. import clock
+from ..a2a.limits import Limits
 from ..agents.base import AgoraAgent, Peer
 from ..agents.consumer import ConsumerAgent
 from ..agents.infra import BankAgent, EscrowAgent, LabelerAgent, LogisticsAgent
 from ..agents.merchant import Listing, MerchantAgent
 from ..agents.prosumer import ProsumerAgent
-from ..crypto import KeyPair, jws_decode_unverified
+from ..crypto import KeyPair
 from ..mind.consumer_brain import ConsumerRuleBrain
 from ..mind.producer_brain import ProducerRuleBrain
 from ..mind.profile import UserProfile
@@ -54,8 +51,9 @@ from ..protocol.records import sign_instruction
 from ..protocol.schema import INFORMATION, PHYSICAL
 from ..protocol.store import GOSSIP_KINDS
 from . import store as st
-from .config import Capability, ConfigError, NodeConfig, SellConfig, _need, _Table
-from .principal import AutoPrincipal
+from .config import Capability, NodeConfig, SellConfig
+from .page import Page, buyers_view
+from .principal import AutoPrincipal, HumanPrincipal
 
 log = logging.getLogger("agora.node")
 
@@ -156,7 +154,8 @@ def _profile(cfg: NodeConfig) -> UserProfile:
         trade = True
     return UserProfile(likes=likes, dislikes=set(b.dislikes), stated_likes=set(likes), price_max=price_max,
                        default_price_max=b.default_price_max, info_price_max=b.info_price_max,
-                       attention_per_tick=b.attention_per_tick, max_quantity=max_q, trade=trade, explore=b.explore,
+                       attention_per_tick=b.attention_per_tick, attention_per_day=b.attention_per_day,
+                       exact_words=b.exact_words, max_quantity=max_q, trade=trade, explore=b.explore,
                        use_evidence=b.use_evidence, compare_quotes=b.compare_quotes, region=b.region,
                        disclosure=b.disclosure)
 
@@ -179,7 +178,7 @@ def _checkout_items(cfg: NodeConfig, profile: UserProfile) -> list[dict] | None:
 def build_agent(cfg: NodeConfig, *, identity: dict, services: Services, http=None) -> AgoraAgent:
     """The kernel agent for ``cfg.role``, wired to the resolved services. No I/O happens here."""
     kw: dict[str, Any] = dict(port=cfg.port, host=cfg.host, seed=identity["agent_seed"], rng_seed=cfg.rng_seed,
-                              trusted_escrows={e.did for e in services.escrows} or None)
+                              base_url=cfg.base_url, trusted_escrows={e.did for e in services.escrows} or None)
     if http is not None:
         kw["http"] = http
     role = cfg.role
@@ -206,10 +205,10 @@ def build_agent(cfg: NodeConfig, *, identity: dict, services: Services, http=Non
         profile = _profile(cfg)
         lots = [i.lot for i in cfg.inputs if i.kind == PHYSICAL]
         max_order = b.max_order_amount or round(b.max_item_price * max([1, *lots]), 2)
-        buy = dict(principal=AutoPrincipal(profile, like_threshold=cfg.principal.like_threshold,
-                                           rating=cfg.principal.rating),
-                   principal_key=principal_key, profile=profile, bank=services.bank, escrows=services.escrows,
-                   logistics=services.logistics, labelers={p.did for p in services.labelers},
+        person = HumanPrincipal() if cfg.principal.mode == "human" else AutoPrincipal(
+            profile, like_threshold=cfg.principal.like_threshold, rating=cfg.principal.rating)
+        buy = dict(principal=person, social=b.social, principal_key=principal_key, profile=profile, bank=services.bank,
+                   escrows=services.escrows, logistics=services.logistics, labelers={p.did for p in services.labelers},
                    reviewers={p.did for p in services.reviewers}, use_x_skills=b.use_x_skills,
                    brain=ConsumerRuleBrain(explore_rate=0.35 if b.explore else 0.0), budget=b.budget,
                    max_item_price=b.max_item_price, max_order_amount=max_order,
@@ -223,9 +222,11 @@ def build_agent(cfg: NodeConfig, *, identity: dict, services: Services, http=Non
             sell.pop("payout")   # ProsumerAgent pays sales into the buy drive's principal account
         agent = ProsumerAgent(cfg.name, sell=sell, buy=buy, inputs={i.category: i.as_kernel() for i in cfg.inputs},
                               **kw)
-    seller = sell_face(agent)
+    seller, buyer = sell_face(agent), buy_face(agent)
     if seller is not None:
         seller.make_listing = listing_factory(cfg.sell, seller)
+    if buyer is not None:
+        buyer.confirm_within_s = cfg.principal.confirm_within_hours * 3600.0
     return agent
 
 
@@ -244,13 +245,18 @@ def _bind(host: str, port: int) -> socket.socket:
     return sock
 
 
-async def serve_app(app, host: str, port: int) -> tuple[uvicorn.Server, asyncio.Task, int]:
-    """Start a uvicorn server on host:port (0 = any free port) in this loop; returns the bound port.
+async def serve_app(app, host: str, port: int, *, cert: Path | None = None, key: Path | None = None,
+                    concurrent: int | None = None) -> tuple[uvicorn.Server, asyncio.Task, int]:
+    """Start a uvicorn server on host:port (0 = any free port) in this loop; returns the bound port. With ``cert``
+    and ``key`` it speaks HTTPS. ``concurrent``: more requests than this at one time are turned away (503).
 
     uvicorn's own signal capture is disabled: the Node owns SIGINT/SIGTERM."""
     sock = _bind(host, port)
     bound = sock.getsockname()[1]
-    server = uvicorn.Server(uvicorn.Config(app, log_level="warning", lifespan="off", access_log=False))
+    server = uvicorn.Server(uvicorn.Config(
+        app, log_level="warning", lifespan="off", access_log=False, server_header=False, proxy_headers=False,
+        limit_concurrency=concurrent, timeout_keep_alive=15, h11_max_incomplete_event_size=65_536,
+        ssl_certfile=str(cert) if cert else None, ssl_keyfile=str(key) if key else None))
     server.capture_signals = contextlib.nullcontext  # type: ignore[method-assign]
     server.install_signal_handlers = lambda: None  # type: ignore[method-assign]  (older uvicorn)
     task = asyncio.create_task(server.serve(sockets=[sock]))
@@ -276,7 +282,10 @@ class Node:
         self.max_ticks, self.hold = max_ticks, hold
         self.tick_seconds = cfg.tick_seconds if tick_seconds is None else tick_seconds
         self._own_http = http is None
-        self.http = http or httpx.AsyncClient(timeout=30, trust_env=False,
+        trust = ssl.create_default_context()   # what the system trusts, and the network's own CA if it has one
+        if cfg.tls.ca is not None:
+            trust.load_verify_locations(cafile=str(cfg.tls.ca))
+        self.http = http or httpx.AsyncClient(timeout=30, trust_env=False, verify=trust, follow_redirects=False,
                                               limits=httpx.Limits(max_connections=64, max_keepalive_connections=16))
         self.state_dir = st.ensure_dir(cfg.state_dir)
         self.agent: AgoraAgent | None = None
@@ -296,6 +305,9 @@ class Node:
         self.genesis: set[str] = set()
         self.announced_at = 0.0
         self._servers: list[tuple[uvicorn.Server, asyncio.Task]] = []
+        self.gate: Limits | None = None
+        self.page = Page(self)
+        self.turn = asyncio.Lock()      # a tick, or something the principal asked for: one at a time
         self.stop_event = asyncio.Event()
 
     # ------------------------------------------------------------ start
@@ -307,7 +319,11 @@ class Node:
         fresh, kept, dropped = self.open(identity, await resolve_services(cfg, self.http))
         del identity
         agent = self.agent
-        server, task, _ = await serve_app(agent.app, cfg.host, cfg.port)
+        lim = cfg.limits
+        self.gate = Limits(agent.app, max_body=lim.body_kb * 1024, per_minute=lim.requests_per_minute, burst=lim.burst,
+                           trust_forwarded_for=lim.trust_forwarded_for)
+        server, task, _ = await serve_app(self.gate, cfg.host, cfg.port, cert=cfg.tls.cert, key=cfg.tls.key,
+                                          concurrent=lim.concurrent)
         self._servers.append((server, task))
         lserver, ltask, lport = await serve_app(self.local_app(), "127.0.0.1", cfg.local_port)
         self._servers.append((lserver, ltask))
@@ -338,6 +354,11 @@ class Node:
         # the key, in its own object, to read the balance and to sign fresh mandates at the next start
         # (docs/NODE.md, limits): whoever runs the node is the principal.
         self.principal_key = KeyPair.from_seed(identity["principal_seed"]) if identity.get("principal_seed") else None
+        agent.client.max_response = cfg.limits.response_kb * 1024
+        if not cfg.is_local:
+            agent.max_peers_per_host = cfg.limits.peers_per_host   # names are free, machines are not
+        if (b := buy_face(agent)) is not None:
+            b.on_content = self._keep_content
         for p in self.services.all():
             p.pinned = True
             agent.peers.setdefault(p.did, p)
@@ -468,7 +489,7 @@ class Node:
         elif isinstance(a, ConsumerAgent):
             bought = await a.step()
         if bought is not None:
-            self._record_deals(bought)
+            self.record_deals(bought)
             report["buy"] = {"purchases": len(bought.get("purchases", [])),
                              "decisions": dict(bought.get("decisions", {}))}
         if isinstance(a, LabelerAgent):
@@ -480,16 +501,38 @@ class Node:
         self.last_tick = report
         return report
 
-    def _record_deals(self, report: dict) -> None:
+    def record_deals(self, report: dict) -> None:
+        """Purchases for the principal to look up. One entry per order: what became of it later replaces what was
+        known first."""
         names = {p.did: p.name for p in self.agent.peers.values()}
         for o in report.get("purchases", []):
-            offer = o.get("offer") or {}
-            self.deals.append({
+            offer, eid = o.get("offer") or {}, o.get("escrowId")
+            order = (buy_face(self.agent).open_orders.get(eid) or {}) if eid else {}
+            entry = {
                 "t": round(clock.now(), 3), "status": o.get("status"), "producer": o.get("producer"),
                 "producerName": names.get(o.get("producer"), ""), "category": o.get("category") or offer.get("category"),
                 "kind": o.get("kind"), "title": offer.get("title"), "quantity": o.get("quantity", 1),
                 "unitPrice": o.get("unitPrice"), "amount": o.get("amount"), "purpose": o.get("purpose"),
-                "why": o.get("why"), "error": o.get("error")})
+                "why": o.get("why"), "error": o.get("error"), "escrowId": eid, "offerId": o.get("offerId"),
+                "escrow": order.get("escrow") or (st.settled_by(o["settlement"]) if o.get("settlement") else None)}
+            before = next((d for d in self.deals if eid and d.get("escrowId") == eid), None)
+            if before is None:
+                self.deals.append(entry)
+            else:
+                before.update({k: v for k, v in entry.items() if v is not None})
+
+    # ------------------------------------------------------------ what was bought to be read
+    def _keep_content(self, eid: str, offer: dict, content: str) -> None:
+        """Information the principal paid for: kept where they find it again."""
+        st.append_json(self.state_dir / st.LIBRARY, {"escrowId": eid, "offerId": offer["offerId"], "title": offer["title"],
+                                                     "category": offer["category"], "producer": offer["producer"],
+                                                     "content": content, "at": clock.now()})
+
+    def library(self, last: int) -> list[dict]:
+        seen: dict[str, dict] = {}
+        for e in st.read_jsonl(self.state_dir / st.LIBRARY):
+            seen[e["escrowId"]] = e          # (delivered twice after a crash, it is still one)
+        return list(seen.values())[-last:][::-1]
 
     # ------------------------------------------------------------ main loop
     async def run(self) -> None:
@@ -513,7 +556,8 @@ class Node:
                 break
             t0 = time.monotonic()
             try:
-                rep = await self.tick()
+                async with self.turn:
+                    rep = await self.tick()
                 log.debug("%s tick %s: %s", self.cfg.name, rep["tick"], json.dumps(rep, default=str)[:400])
             except Exception:  # noqa: BLE001  one bad tick must not take the node down
                 self.tick_errors += 1
@@ -540,60 +584,10 @@ class Node:
         if self._own_http:
             await self.http.aclose()
 
-    # ------------------------------------------------------------ local control API
-    def local_app(self) -> Starlette:
-        def guarded(fn):
-            async def handler(request: Request):
-                auth = request.headers.get("authorization", "")
-                if not (self.token and hmac.compare_digest(auth.encode(), f"Bearer {self.token}".encode())):
-                    return JSONResponse({"error": "missing or wrong bearer token"}, status_code=401)
-                try:
-                    return await fn(request)
-                except ConfigError as exc:
-                    return JSONResponse({"error": str(exc)}, status_code=400)
-            return handler
-
-        return Starlette(routes=[Route("/local/state", guarded(self._api_state), methods=["GET"]),
-                                 Route("/local/need", guarded(self._api_need), methods=["POST"]),
-                                 Route("/local/offer", guarded(self._api_offer), methods=["POST"])])
-
-    async def _body(self, request: Request) -> dict:
-        try:
-            body = await request.json()
-        except Exception as exc:  # noqa: BLE001
-            raise ConfigError("body", "expected a JSON object") from exc
-        if not isinstance(body, dict):
-            raise ConfigError("body", "expected a JSON object")
-        return body
-
-    async def _api_state(self, request: Request) -> JSONResponse:
-        return JSONResponse(await self.state_view())
-
-    async def _api_need(self, request: Request) -> JSONResponse:
-        b = buy_face(self.agent)
-        if b is None:
-            return JSONResponse({"error": "this node has no buy drive"}, status_code=409)
-        n = _need(_Table(await self._body(request), "body"))
-        need = b.profile.add_need(text=n.text, kind=n.kind, category=n.category, max_price=n.max_price,
-                                  quantity=n.quantity, ttl_s=n.ttl_hours * 3600, purpose=n.purpose)
-        self.snapshot()
-        return JSONResponse({"need": {**need.brief(), "status": need.status}}, status_code=201)
-
-    async def _api_offer(self, request: Request) -> JSONResponse:
-        s = sell_face(self.agent)
-        if s is None:
-            return JSONResponse({"error": "this node has no sell drive"}, status_code=409)
-        body = await self._body(request)
-        cat = body.get("category")
-        if cat not in s.capabilities:
-            raise ConfigError("body.category", f"not a capability of this node: {cat!r}")
-        paid = bool(body.get("paid", s.capabilities[cat]["kind"] == INFORMATION))
-        tok = await s.produce(cat, paid=paid)
-        if tok is None:
-            return JSONResponse({"error": "not produced: inputs out of stock", "stock": dict(s.stock)}, status_code=409)
-        offer = jws_decode_unverified(tok)[1]   # our own signature, just made
-        self.snapshot()
-        return JSONResponse({"offer": _offer_brief(s, offer)}, status_code=201)
+    # ------------------------------------------------------------ the principal's side
+    def local_app(self):
+        """The page and the API behind it (agora/node/page.py). For 127.0.0.1 only."""
+        return self.page.app()
 
     async def balance(self) -> float | None:
         """The principal's balance, read from the bank with a request signed by the principal key."""
@@ -619,7 +613,7 @@ class Node:
             "a2a": a.base_url, "roles": a.roles(), "ticks": self.ticks, "ticksDone": self.ticks_done,
             "tickErrors": self.tick_errors, "uptime": round(time.time() - self.started_at, 1),
             "peers": len(a.peers), "objects": {k: a.store.count(k) for k in GOSSIP_KINDS},
-            "balance": await self.balance(),
+            "balance": await self.balance(), "turnedAwayAtTheDoor": dict(self.gate.refused) if self.gate else {},
             "counters": {name: {k: round(v, 2) for k, v in m.counters.items()}
                          for name, m in zip(self._ledger_names(), a.ledgers())},
             "lastTick": self.last_tick,
@@ -628,6 +622,7 @@ class Node:
             out["needs"] = [{**n.brief(), "status": n.status, "purpose": n.purpose, "satisfiedBy": n.satisfied_by}
                             for n in b.profile.needs]
             out["purchases"] = list(self.deals)[-100:]
+            out["principal"] = {"mode": self.cfg.principal.mode, **buyers_view(b, self)}
         if s is not None:
             out["offers"] = [_offer_brief(s, p) for _, p in s.active_offer_tokens()]
             out["stock"] = {k: v for k, v in s.stock.items() if v}

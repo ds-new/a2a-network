@@ -346,9 +346,13 @@ def test_the_crash_test_notices_a_log_that_is_not_read_back(monkeypatch):
 
 def test_real_processes_killed_while_they_trade_leave_books_that_agree(tmp_path, capsys):
     nodes = write_configs(tmp_path, small=True, tick_seconds=0.3)
-    net = LocalNet(tmp_path, nodes, ticks=16, timeout=100, kills=10, seed=3)
+    net = LocalNet(tmp_path, nodes, ticks=150, timeout=100, kills=10, seed=3)
+
+    def traded(states):   # everyone has what they wanted (on a slow machine that takes longer than on a fast one)
+        return ((states["escrow"].get("escrow") or {}).get("released", 0) >= 2
+                and all(n["status"] == "satisfied" for n in states["alice"]["needs"]))
     try:
-        states = net.run()
+        states = net.run(until=traded)
     finally:
         codes = net.stop()
     assert len(net.killed) == 10 and {"bank", "escrow"} & set(net.killed), net.killed

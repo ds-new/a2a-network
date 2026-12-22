@@ -107,11 +107,12 @@ class AgoraAgent:
     description = "Agora agent"
 
     def __init__(self, name: str, *, port: int, host: str = "127.0.0.1", seed: str | None = None,
-                 http=None, trusted_escrows: set[str] | None = None, rng_seed: int = 0):
+                 http=None, trusted_escrows: set[str] | None = None, rng_seed: int = 0, base_url: str | None = None):
+        """``base_url``: where others reach this agent, if that is not http://host:port (TLS, a proxy in front)."""
         self.name = name
         self.key = KeyPair.from_seed(seed or f"agora:{name}")
         self.did = self.key.did
-        self.base_url = f"http://{host}:{port}"
+        self.base_url = (base_url or f"http://{host}:{port}").rstrip("/")
         self.rpc_url = self.base_url + "/a2a"
         self.port = port
         self.store = ObjectStore(trusted_escrows)

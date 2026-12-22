@@ -1,0 +1,347 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agora</title>
+<style>
+/* What others say (titles, pitches, notes) is set in a serif; what your own agent says is not. The heavy green
+   line is the door: on one side what was let in, on the other what was turned away. */
+:root {
+  --paper: #fbfcfb; --ink: #14201c; --soft: #56655f; --rule: #d3dcd8; --door: #14523f; --brass: #8a5e0e; --red: #9c2f24;
+  --field: #ffffff; --press: #e9f0ed;
+  --agent: "Avenir Next", "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", "Segoe UI", Helvetica, sans-serif;
+  --others: "Iowan Old Style", "Palatino Linotype", "Songti SC", "Noto Serif CJK SC", "Source Han Serif SC", Georgia, serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --paper: #111816; --ink: #e3ebe7; --soft: #9aa9a3; --rule: #2c3a35; --door: #7cc4a8; --brass: #e0b45c;
+          --red: #f0958a; --field: #18211e; --press: #1f2b27; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--paper); color: var(--ink); font: 400 1rem/1.5 var(--agent); }
+main, header { max-width: 71rem; margin: 0 auto; padding: 0 1.25rem; }
+header { display: flex; flex-wrap: wrap; align-items: baseline; gap: .25rem 1.75rem; padding-top: 1.5rem; }
+h1 { font-size: 1.375rem; font-weight: 600; margin: 0 auto 0 0; }
+h2 { font-size: 1.0625rem; font-weight: 600; margin: 0 0 .75rem; }
+h3 { font-size: 1rem; font-weight: 600; margin: 1.5rem 0 .5rem; }
+p { margin: 0 0 .5rem; max-width: 68ch; }
+.soft { color: var(--soft); }
+.small { font-size: .875rem; }
+.others { font-family: var(--others); font-size: 1.125rem; line-height: 1.45; overflow-wrap: anywhere; }
+.others.small, td .others, .outside .others { font-size: 1rem; }
+.num { font-variant-numeric: tabular-nums; }
+.needs-you { color: var(--brass); font-weight: 600; }
+.bad { color: var(--red); }
+form.ask { display: flex; flex-wrap: wrap; gap: .5rem; align-items: end; margin: 1.5rem 0 2.25rem; padding: 1rem 0 1.25rem;
+           border-top: 1px solid var(--rule); border-bottom: 1px solid var(--rule); }
+form.ask label { display: grid; gap: .25rem; font-size: .875rem; color: var(--soft); }
+form.ask label:first-of-type { flex: 1 1 18rem; }
+form.ask h2 { flex-basis: 100%; }
+input, select, textarea { font: inherit; color: var(--ink); background: var(--field); border: 1px solid var(--soft);
+                          border-radius: 3px; padding: .45rem .55rem; min-width: 0; width: 100%; }
+input[type=number] { width: 7rem; }
+button { font: inherit; font-size: .9375rem; color: var(--door); background: none; border: 1px solid var(--door); border-radius: 3px;
+         padding: .4rem .8rem; cursor: pointer; min-height: 2.5rem; }
+button:hover { background: var(--press); }
+button.yes { background: var(--door); color: var(--paper); }
+button.yes:hover { filter: brightness(1.12); }
+button.no { color: var(--red); border-color: var(--red); }
+button.plain { border-color: transparent; padding-inline: .4rem; text-decoration: underline; text-underline-offset: .2em; }
+button:disabled { opacity: .5; cursor: default; }
+:focus-visible { outline: 3px solid var(--brass); outline-offset: 2px; }
+.door { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); margin-bottom: 2.5rem; }
+.inside { padding-right: 2rem; }
+.outside { border-left: 6px double var(--door); padding-left: 1.5rem; }
+.rooms { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 21rem), 1fr)); gap: 2.5rem 2.5rem; padding-bottom: 3rem; }
+ul { list-style: none; margin: 0; padding: 0; }
+li { padding: .9rem 0; border-top: 1px solid var(--rule); }
+li:first-child { border-top: 0; padding-top: 0; }
+.outside li, .tight li { padding: .45rem 0; }
+.answers { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; margin-top: .6rem; }
+.answers input[type=number] { width: 6.5rem; }
+.answers input[type=text] { flex: 1 1 12rem; }
+details { margin-top: .4rem; }
+summary { cursor: pointer; color: var(--door); }
+pre.others { white-space: pre-wrap; margin: .5rem 0 0; }
+table { border-collapse: collapse; width: 100%; font-size: .9375rem; }
+td, th { text-align: left; padding: .35rem .75rem .35rem 0; border-top: 1px solid var(--rule); vertical-align: top; font-weight: 400; }
+th { color: var(--soft); border-top: 0; }
+td.num, th.num { text-align: right; padding-right: 0; }
+#said { position: fixed; left: 50%; bottom: 1.25rem; transform: translateX(-50%); background: var(--door); color: var(--paper);
+        padding: .6rem 1rem; border-radius: 3px; max-width: min(90vw, 40rem); }
+#said:empty { display: none; }
+#said.bad { background: var(--red); }
+@media (max-width: 48rem) {
+  .door { grid-template-columns: 1fr; }
+  .inside { padding-right: 0; padding-bottom: 1.5rem; }
+  .outside { border-left: 0; border-top: 6px double var(--door); padding: 1.25rem 0 0; }
+}
+</style>
+</head>
+<body>
+<header id="head"></header>
+<main id="main"></main>
+<div id="said" role="status" aria-live="polite"></div>
+<script>
+"use strict";
+const WORDS = {
+  en: {
+    of: "{name}'s agent", balance: "{n} in the account", peers: "knows {n} other agents", lang: "中文",
+    ask: "What should your agent get for you?", askText: "In your words", askKind: "It is", physical: "a thing", information: "something to read",
+    askCat: "Category", askMax: "Up to, each", askQty: "How many", askGo: "Go and get it", asked: "Your agent is looking for it.",
+    waiting: "Waiting for you", nothing: "Nothing needs you. Your agent lets things in as they come; look again later.",
+    auto: "This node answers by fixed rules, so nothing waits here. To decide yourself, set mode = \"human\" under [principal] in its configuration.",
+    from: "from {who}", unknown: "a seller your agent has not met", price: "{n} {cur}", free: "Free",
+    record: "Orders so far: {sales}. Different buyers: {buyers}. Sent back: {refunds}.", noRecord: "Nothing sold on record yet.", complaints: "Buyers who complained: {n}.",
+    before: "You have bought from them before.", label: "Labelled: {what}.", caution: "Your agent is not sure about this one.",
+    expired: "The offer has run out", read: "Read it", teaser: "It promises:",
+    whyneed: "For your request: {x}", whynear: "Close to what you asked for, but not by its words: {x}", whylike: "Because you like {x}", whyexplore: "Something new for you: {x}", whyfriend: "A friend passed it on: {x}", whyintent: "They answered your request",
+    buy: "Buy, up to", like: "More like this", no: "Not for me", hide: "Never from them", share: "Tell friends",
+    arrived: "Arrived: is it what was promised?", arrivedText: "{q} × {title}, {n} paid and held in escrow. If you say nothing by {when}, it counts as fine.",
+    keep: "Keep it", back: "Send it back", asks: "Someone would like to meet you", found: "You may get along with",
+    shared: "You share {what}.", speaks: "Speaks {what}.", yesMeet: "Yes, share my details", noMeet: "No", askThem: "Ask them", notNow: "No",
+    noteToThem: "A line for them (optional)", friendsNow: "You are in touch now.", askedThem: "Asked. You will see it here if they say yes.",
+    turned: "Turned away", turnedNone: "Nothing yet.", turnedWhy: "Reasons, last {n}",
+    getting: "Getting for you", gettingNone: "No open requests.", cancel: "Stop looking", tries: "looked {n} times", onTheWay: "paid, on its way",
+    got: "got it", ranOut: "stopped", bought: "Bought", boughtNone: "No purchases yet.", what: "What", paid: "Paid",
+    wrong: "Not as promised", complainDone: "It is on the seller's record now.", library: "Yours to read", people: "People",
+    peopleOff: "Your agent does not look for people. To let it, fill in [buy.social] in its configuration.",
+    cardSays: "What others see about you: {topics}. {about}", contacts: "In touch", contactsNone: "Nobody yet.", waitingFor: "Asked, and no answer yet: {n}.",
+    block: "Block", invite: "Invite a friend", inviteText: "Give this to one person you know. It works once, for a week.",
+    join: "Take up an invite", joinText: "Paste what your friend gave you", joinGo: "Connect", joined: "You are connected.", joinFailed: "That did not work. The invite may be used or out of date.",
+    selling: "Selling", stock: "In stock: {n}", sold: "{orders} orders, {units} units, {rev} taken in", makeMore: "Make another batch of {cat}", made: "It is on offer now.",
+    tastes: "What your agent goes by", likes: "Likes", dislikes: "Never show", add: "Add", remove: "Remove", category: "Category", stops: "Your agent may spend {budget} in all, {item} on one item, {order} on one order.",
+    blocked: "Blocked sellers", unblock: "Let them in again", service: "This node serves others", done: "Done.", lost: "The node does not answer. Is it running?",
+    key: "Open this page with the link that the node prints: python -m agora.node --config your.toml --page", completed: "done", delivered: "arrived", refunded: "sent back", cancelled: "called off by the seller",
+    undelivered: "not delivered yet", unsettled: "being settled", rejected: "no deal", error: "went wrong", reclaimed: "money taken back", dispute_rejected: "the escrow sided with the seller",
+    "too-expensive": "too expensive", "off-topic": "not something you like or asked for", "disliked-category": "you said never", "low-trust": "too little known about the seller",
+    unsafe: "labelled unsafe", "attention-budget": "enough for now", duplicate: "seen already", "rate-limit": "too often", "not-shippable": "does not ship to you",
+    unsolicited: "no reason to approach you", "min-quantity": "sold in larger lots", "need-closed": "you have it already",
+  },
+  zh: {
+    of: "{name} 的智能体", balance: "账户余额 {n}", peers: "认识 {n} 个其他智能体", lang: "English",
+    ask: "想让智能体替你去找什么？", askText: "用你自己的话说", askKind: "它是", physical: "实物", information: "信息内容",
+    askCat: "类别", askMax: "单价上限", askQty: "数量", askGo: "去找", asked: "智能体已经在找了。",
+    waiting: "等你决定", nothing: "现在没有要你决定的事。有合适的东西进来时会放在这里。",
+    auto: "这个节点按固定规则替你回答，所以这里不会有东西等你。想自己决定，请在配置的 [principal] 里设置 mode = \"human\"。",
+    from: "来自 {who}", unknown: "智能体还不认识的卖家", price: "{n} {cur}", free: "免费",
+    record: "卖出 {sales} 单，买家 {buyers} 位，退货 {refunds} 单。", noRecord: "还没有成交记录。", complaints: "{n} 位买家投诉过。",
+    before: "你以前向他们买过。", label: "被标注为：{what}。", caution: "智能体对这一条不太放心。",
+    expired: "报价已经过期", read: "阅读", teaser: "它承诺：",
+    whyneed: "为了你的需求：{x}", whynear: "接近你的需求，但字面上不完全符合：{x}", whylike: "因为你喜欢 {x}", whyexplore: "给你看点新的：{x}", whyfriend: "朋友转给你的：{x}", whyintent: "他们回应了你的需求",
+    buy: "购买，最多出", like: "多来点这样的", no: "不感兴趣", hide: "不再看这个卖家", share: "告诉朋友",
+    arrived: "货到了，和承诺的一样吗？", arrivedText: "{q} × {title}，{n} 已付，由托管方保管。{when} 之前不表态，就按没问题处理。",
+    keep: "收下", back: "退回", asks: "有人想认识你", found: "你们可能合得来",
+    shared: "你们都喜欢 {what}。", speaks: "语言：{what}。", yesMeet: "同意，并告诉对方我的联系方式", noMeet: "不了", askThem: "去问问对方", notNow: "不了",
+    noteToThem: "给对方的一句话（可不填）", friendsNow: "你们已经互相认识了。", askedThem: "已经去问了。对方同意后会出现在这里。",
+    turned: "被挡在门外的", turnedNone: "还没有。", turnedWhy: "最近 {n} 条的原因",
+    getting: "正在替你找", gettingNone: "没有进行中的需求。", cancel: "不找了", tries: "找过 {n} 次", onTheWay: "已付款，在路上",
+    got: "已买到", ranOut: "已停止", bought: "买到的", boughtNone: "还没有购买记录。", what: "内容", paid: "实付",
+    wrong: "与承诺不符", complainDone: "已经记入卖家的记录。", library: "买来阅读的", people: "交友",
+    peopleOff: "智能体现在不替你找人。需要的话，在配置里填写 [buy.social]。",
+    cardSays: "别人能看到的你：{topics}。{about}", contacts: "已认识", contactsNone: "还没有。", waitingFor: "已经问过 {n} 个人，还没有答复。",
+    block: "拉黑", invite: "邀请朋友", inviteText: "把它交给一位你认识的人。只能用一次，一周内有效。",
+    join: "接受邀请", joinText: "把朋友给你的内容粘贴到这里", joinGo: "建立联系", joined: "已经建立联系。", joinFailed: "没有成功。邀请可能已被使用或已过期。",
+    selling: "在卖的", stock: "库存：{n}", sold: "{orders} 单，{units} 件，收入 {rev}", makeMore: "再做一批 {cat}", made: "已经上架。",
+    tastes: "智能体判断的依据", likes: "喜欢", dislikes: "永远不要", add: "添加", remove: "去掉", category: "类别", stops: "智能体最多总共花 {budget}，单件不超过 {item}，单笔不超过 {order}。",
+    blocked: "已拉黑的卖家", unblock: "重新放行", service: "这个节点为其他智能体提供服务", done: "好了。", lost: "节点没有回应。它在运行吗？",
+    key: "请用节点给出的链接打开本页：python -m agora.node --config your.toml --page", completed: "完成", delivered: "已送达", refunded: "已退货", cancelled: "卖家取消",
+    undelivered: "尚未送达", unsettled: "结算中", rejected: "没谈成", error: "出错了", reclaimed: "已取回货款", dispute_rejected: "托管方支持卖家",
+    "too-expensive": "太贵", "off-topic": "不是你喜欢或要找的", "disliked-category": "你说过不要", "low-trust": "对卖家了解太少",
+    unsafe: "被标注为不安全", "attention-budget": "今天看得够多了", duplicate: "已经看过", "rate-limit": "来得太频繁", "not-shippable": "不送到你所在的地区",
+    unsolicited: "没有理由来打扰你", "min-quantity": "只成批出售", "need-closed": "你已经买到了",
+  },
+};
+let current = null;
+let lang = /^zh/i.test(navigator.language || "") ? "zh" : "en", token = "", last = "", busy = false;
+const t = (k, v = {}) => (WORDS[lang][k] ?? k).replace(/\{(\w+)\}/g, (_, n) => v[n] ?? "");
+// everything goes through here: text becomes text nodes, never markup
+const el = (tag, props = {}, ...kids) => {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (k === "class") e.className = v;
+    else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else if (v === true) e.setAttribute(k, "");
+    else if (v !== false && v != null) e.setAttribute(k, v);
+  }
+  for (const kid of kids.flat(Infinity)) if (kid != null && kid !== false) e.append(kid instanceof Node ? kid : document.createTextNode(String(kid)));
+  return e;
+};
+const money = (n) => Number(n ?? 0).toFixed(2);
+const day = (s) => new Date(s * 1000).toLocaleString(lang === "zh" ? "zh-CN" : "en-GB", { weekday: "short", hour: "2-digit", minute: "2-digit" });
+const said = document.getElementById("said");
+let quiet;
+function say(text, bad = false) {
+  said.className = bad ? "bad" : ""; said.textContent = text;
+  clearTimeout(quiet); quiet = setTimeout(() => { said.textContent = ""; }, bad ? 9000 : 5000);
+}
+async function call(path, body) {
+  const r = await fetch("/local/" + path, { method: body ? "POST" : "GET", cache: "no-store",
+    headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
+  const d = await r.json();
+  if (!r.ok) throw Object.assign(new Error(d.error || r.statusText), { status: r.status });
+  return d;
+}
+async function act(button, path, body, ok) {
+  if (button) button.disabled = true;
+  try { const d = await call(path, body); say(typeof ok === "function" ? ok(d) : ok || t("done")); }
+  catch (e) { say(e.status ? e.message : t("lost"), true); }
+  finally { if (button) button.disabled = false; last = ""; await refresh(); }
+}
+const btn = (label, cls, fn) => el("button", { type: "button", class: cls || false, onclick: (e) => fn(e.currentTarget) }, label);
+const status = (s) => WORDS[lang][s] ? t(s) : s;
+
+function trust(x) {
+  const out = [];
+  if (x.sales || x.refunds) out.push(t("record", x)); else out.push(t("noRecord"));
+  if (x.complaints) out.push(t("complaints", { n: x.complaints }));
+  if (x.boughtBefore) out.push(t("before"));
+  return el("p", { class: "soft small" }, out.join(lang === "zh" ? "" : " "), x.labels.length ? el("span", { class: "bad" }, " " + t("label", { what: x.labels.join(", ") })) : null);
+}
+function letIn(o) {
+  const priced = o.price > 0, limit = el("input", { type: "number", min: "0.01", step: "0.01", value: money(o.price), "aria-label": t("buy") });
+  const react = (what, extra) => (b) => act(b, "react", { offerId: o.offerId, what, ...extra?.() }, (d) => d.purchases?.length ? status(d.purchases[0].status) : t("done"));
+  return el("li", {},
+    el("p", { class: "others" }, o.title),
+    el("p", {}, priced ? t("price", { n: money(o.price), cur: o.currency }) : t("free"), " ", t("from", { who: o.producerName || t("unknown") })),
+    o.description && o.description !== o.title ? el("p", { class: "others small" }, o.description) : null,
+    o.caution ? el("p", { class: "bad small" }, t("caution")) : null,
+    el("p", { class: "soft small" }, t("why" + o.why[0], { x: o.why[1] }).replace(/[:：]\s*$/, "")),
+    trust(o.trust),
+    o.teaser ? el("p", { class: "others small" }, t("teaser"), " ", o.teaser) : null,
+    o.content ? el("details", {}, el("summary", {}, t("read")), el("pre", { class: "others" }, o.content)) : null,
+    el("div", { class: "answers" },
+      priced && !o.expired ? [btn(t("buy"), "yes", react("buy", () => ({ maxPrice: Number(limit.value) }))), limit] : o.expired ? el("span", { class: "soft small" }, t("expired")) : null,
+      btn(t("like"), "", react("like")), btn(t("no"), "", react("no")), btn(t("share"), "plain", react("share")), btn(t("hide"), "plain", react("hide"))));
+}
+function arrived(o) {
+  return el("li", {}, el("p", { class: "needs-you" }, t("arrived")),
+    el("p", {}, t("arrivedText", { q: o.quantity, title: o.title, n: money(o.amount), when: day(o.takenAsGoodAt) })),
+    el("div", { class: "answers" }, btn(t("keep"), "yes", (b) => act(b, "judge", { escrowId: o.escrowId, ok: true, rating: 5 }, (d) => status(d.status))),
+      btn(t("back"), "no", (b) => act(b, "judge", { escrowId: o.escrowId, ok: false }, (d) => status(d.status)))));
+}
+function person(p, asks) {
+  const note = asks ? null : el("input", { type: "text", maxlength: "280", placeholder: t("noteToThem"), "aria-label": t("noteToThem") });
+  return el("li", {}, el("p", { class: "needs-you" }, t(asks ? "asks" : "found")),
+    p.about ? el("p", { class: "others" }, p.about) : null, p.note ? el("p", { class: "others" }, "“" + p.note + "”") : null,
+    el("p", { class: "soft small" }, t("shared", { what: p.shared.join(", ") }), " ", t("speaks", { what: p.languages.join(", ") })),
+    el("div", { class: "answers" }, note,
+      asks ? [btn(t("yesMeet"), "yes", (b) => act(b, "person", { request: p.request, yes: true }, t("friendsNow"))), btn(t("noMeet"), "", (b) => act(b, "person", { request: p.request, yes: false }))]
+           : [btn(t("askThem"), "yes", (b) => act(b, "person", { did: p.did, yes: true, note: note.value }, t("askedThem"))), btn(t("notNow"), "", (b) => act(b, "person", { did: p.did, yes: false }))],
+      btn(t("block"), "plain", (b) => act(b, "person", { did: p.did, block: true }))));
+}
+function askForm() {
+  const f = {};
+  const field = (k, label, node) => { f[k] = node; return el("label", {}, label, node); };
+  return el("form", { class: "ask", onsubmit: (e) => { e.preventDefault();
+      act(e.submitter, "need", { text: f.text.value, kind: f.kind.value, category: f.cat.value.trim(), max_price: Number(f.max.value), quantity: Number(f.qty.value) }, t("asked"));
+      f.text.value = ""; } },
+    el("h2", {}, t("ask")),
+    field("text", t("askText"), el("input", { type: "text", required: true, maxlength: "200" })),
+    field("kind", t("askKind"), el("select", {}, el("option", { value: "physical" }, t("physical")), el("option", { value: "information" }, t("information")))),
+    field("cat", t("askCat"), el("input", { type: "text", required: true, maxlength: "60" })),
+    field("max", t("askMax"), el("input", { type: "number", required: true, min: "0.01", step: "0.01" })),
+    field("qty", t("askQty"), el("input", { type: "number", required: true, min: "1", step: "1", value: "1" })),
+    el("button", { class: "yes" }, t("askGo")));
+}
+const room = (title, ...kids) => el("section", {}, el("h2", {}, title), ...kids);
+const list = (rows, none, cls = "") => rows.length ? el("ul", { class: cls }, rows) : el("p", { class: "soft" }, none);
+
+function door(p) {
+  const rows = [...p.arrived.map(arrived), ...(p.people?.requests ?? []).map((x) => person(x, true)), ...(p.people?.suggestions ?? []).map((x) => person(x, false)), ...p.inbox.map(letIn)];
+  const why = {};
+  for (const x of p.turnedAway) for (const r of x.reasons) why[r] = (why[r] ?? 0) + 1;
+  return el("div", { class: "door" },
+    el("section", { class: "inside" }, el("h2", {}, t("waiting"), rows.length ? ` (${rows.length})` : ""), list(rows, t(p.mode === "auto" ? "auto" : "nothing"))),
+    el("section", { class: "outside" }, el("h2", {}, t("turned")),
+      p.turnedAway.length ? [el("table", {}, el("tr", {}, el("th", {}, t("turnedWhy", { n: p.turnedAway.length })), el("th", {}, "")),
+        Object.entries(why).sort((a, b) => b[1] - a[1]).map(([r, n]) => el("tr", {}, el("td", {}, status(r)), el("td", { class: "num" }, n)))),
+        el("ul", { class: "small" }, p.turnedAway.slice(0, 12).map((x) => el("li", {}, el("span", { class: "others" }, x.title), el("br"), el("span", { class: "soft" }, x.reasons.map(status).join(", ")))))]
+        : el("p", { class: "soft" }, t("turnedNone"))));
+}
+function getting(needs) {
+  const word = { open: null, pending: "onTheWay", satisfied: "got", expired: "ranOut" };
+  return room(t("getting"), list(needs.slice().reverse().slice(0, 12).map((n) => el("li", {}, el("span", {}, n.text), " ",
+    el("span", { class: "soft small" }, "≤ " + money(n.maxPrice), " ", word[n.status] ? t(word[n.status]) : t("tries", { n: n.attempts })), " ",
+    n.status === "open" ? btn(t("cancel"), "plain", (b) => act(b, "need/cancel", { id: n.id })) : null)), t("gettingNone"), "tight"));
+}
+function bought(deals) {
+  const rows = deals.slice().reverse().filter((d) => d.status !== "rejected").slice(0, 15);
+  return room(t("bought"), rows.length ? el("table", {}, el("tr", {}, el("th", {}, t("what")), el("th", {}, ""), el("th", { class: "num" }, t("paid"))),
+    rows.map((d) => el("tr", {}, el("td", {}, el("span", { class: "others" }, d.title || d.category), d.producerName ? el("span", { class: "soft small" }, " " + t("from", { who: d.producerName.split(":").pop() })) : null),
+      el("td", { class: "small" }, status(d.status), d.status === "completed" && d.why === "need" && d.escrowId && !d.complained ? [" ", btn(t("wrong"), "plain", (b) => act(b, "complain", { escrowId: d.escrowId }, t("complainDone")))] : null),
+      el("td", { class: "num" }, money(d.amount))))) : el("p", { class: "soft" }, t("boughtNone")));
+}
+function people(p, friends) {
+  if (!p) return room(t("people"), el("p", { class: "soft" }, t("peopleOff")), invites(friends));
+  return room(t("people"), el("p", { class: "soft small" }, t("cardSays", { topics: p.myCard.topics.join(", "), about: p.myCard.about || "" })),
+    el("h3", {}, t("contacts")), list(p.contacts.map((c) => el("li", {}, Object.entries(c).filter(([k]) => k !== "did").map(([k, v]) => el("div", {}, k + ": ", el("span", { class: "others" }, v))),
+      btn(t("block"), "plain", (b) => act(b, "person", { did: c.did, block: true })))), t("contactsNone"), "tight"),
+    p.waiting ? el("p", { class: "soft small" }, t("waitingFor", { n: p.waiting })) : null, invites(friends));
+}
+let shownInvite = "";
+function invites() {
+  const join = el("textarea", { rows: "2", "aria-label": t("joinText"), placeholder: t("joinText") });
+  return [el("h3", {}, t("invite")), shownInvite ? [el("p", { class: "small" }, t("inviteText")), el("textarea", { rows: "4", readonly: true, "aria-label": t("invite"), onfocus: (e) => e.currentTarget.select() }, shownInvite)]
+      : btn(t("invite"), "", async (b) => { b.disabled = true; try { shownInvite = (await call("invite", {})).invite; draw(current); } catch (e) { say(e.message, true); b.disabled = false; } }),
+    el("h3", {}, t("join")), join, el("div", { class: "answers" }, btn(t("joinGo"), "", (b) => act(b, "join", { invite: join.value }, (d) => t(d.friends ? "joined" : "joinFailed"))))];
+}
+function library(items) {
+  return items.length ? room(t("library"), el("ul", { class: "tight" }, items.map((x) => el("li", {}, el("details", {}, el("summary", { class: "others" }, x.title), el("pre", { class: "others" }, x.content)))))) : null;
+}
+function selling(s) {
+  const cats = [...new Set(Object.keys(s.prices || {}))];
+  return room(t("selling"), el("p", {}, t("sold", { orders: s.sales.orders, units: s.sales.units, rev: money(s.sales.revenueGross) })),
+    el("ul", { class: "tight" }, s.offers.slice(0, 12).map((o) => el("li", {}, el("span", { class: "others" }, o.title), " ", el("span", { class: "soft small num" }, money(o.price), " ", o.inventory != null ? t("stock", { n: o.inventory }) : "")))),
+    el("div", { class: "answers" }, cats.map((c) => btn(t("makeMore", { cat: c }), "", (b) => act(b, "offer", { category: c }, t("made"))))));
+}
+function tastes(p) {
+  const field = el("input", { type: "text", maxlength: "60", placeholder: t("category"), "aria-label": t("category") });
+  const row = (c, extra, off) => el("li", {}, c, " ", extra ? el("span", { class: "soft small num" }, extra) : null, btn(t("remove"), "plain", (b) => act(b, "taste", { category: c, ...off })));
+  return room(t("tastes"), el("p", { class: "soft small" }, t("stops", { budget: money(p.mandates.budget), item: money(p.mandates.maxItemPrice), order: money(p.mandates.maxOrderAmount) })),
+    el("h3", {}, t("likes")), el("ul", { class: "tight" }, Object.entries(p.likes).slice(0, 12).map(([c, w]) => row(c, Math.round(w * 100) + "%", { like: null }))),
+    p.dislikes.length ? [el("h3", {}, t("dislikes")), el("ul", { class: "tight" }, p.dislikes.map((c) => row(c, "", { avoid: false })))] : null,
+    el("div", { class: "answers" }, field, btn(t("likes"), "", (b) => act(b, "taste", { category: field.value.trim(), like: 0.8, avoid: false })), btn(t("dislikes"), "", (b) => act(b, "taste", { category: field.value.trim(), avoid: true }))),
+    p.blocked.length ? [el("h3", {}, t("blocked")), el("ul", { class: "tight" }, p.blocked.slice(0, 20).map((x) => el("li", {}, x.name || x.did.slice(0, 24) + "…", " ", btn(t("unblock"), "plain", (b) => act(b, "unblock", { did: x.did })))))] : null);
+}
+function draw(s) {
+  current = s;
+  document.documentElement.lang = lang;
+  document.title = t("of", { name: s.name });
+  document.getElementById("head").replaceChildren(el("h1", {}, t("of", { name: s.name })),
+    s.balance != null ? el("span", { class: "num" }, t("balance", { n: money(s.balance) })) : null, el("span", { class: "soft" }, t("peers", { n: s.peers })),
+    btn(t("lang"), "plain", () => { lang = lang === "zh" ? "en" : "zh"; draw(s); }));
+  const p = s.principal, old = document.querySelector("form.ask"), typed = old ? [...old.querySelectorAll("input,select")].map((x) => x.value) : null;
+  const parts = [];
+  if (p) {
+    const form = askForm();
+    if (typed) [...form.querySelectorAll("input,select")].forEach((x, i) => { x.value = typed[i]; });   // a refresh does not eat what was typed
+    parts.push(form, door(p));
+  }
+  parts.push(el("div", { class: "rooms" }, p ? [getting(s.needs), bought(s.purchases), library(p.library)] : null, s.offers ? selling(s) : null,
+    p ? [people(p.people, p.friends), tastes(p)] : null,
+    !p && !s.offers ? room(t("service"), el("table", {}, Object.entries({ role: s.role, ...(s.bank || {}), ...(s.escrow || {}) }).map(([k, v]) => el("tr", {}, el("td", {}, k), el("td", { class: "num" }, v))))) : null));
+  document.getElementById("main").replaceChildren(...parts);
+}
+async function refresh() {
+  if (!token || busy) return;
+  busy = true;
+  try {
+    const s = await call("state");
+    const { uptime, counters, lastTick, decisions, objects, ticks, ...shown } = s, now = JSON.stringify(shown);
+    const typing = document.activeElement && /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName) && !document.activeElement.readOnly;
+    if (now !== last && (!typing || last === "")) { last = now; draw(s); }
+  } catch (e) { if (e.status === 401) needKey(); else say(t("lost"), true); }
+  finally { busy = false; }
+}
+function needKey() {
+  token = ""; document.getElementById("head").replaceChildren(el("h1", {}, "Agora"));
+  document.getElementById("main").replaceChildren(el("p", {}, t("key")));
+}
+const keep = (v) => { try { if (v === undefined) return sessionStorage.getItem("agora") || ""; sessionStorage.setItem("agora", v); } catch { } return v || ""; };
+if (location.hash.length > 20) { token = keep(location.hash.slice(1)); history.replaceState(null, "", location.pathname); } else token = keep();
+if (token) refresh(); else needKey();
+setInterval(() => { if (!document.hidden) refresh(); }, 4000);
+</script>
+</body>
+</html>

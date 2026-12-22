@@ -42,4 +42,19 @@ class AutoPrincipal:
         return True, self.rating
 
 
-__all__ = ["AutoPrincipal"]
+
+
+class HumanPrincipal:
+    """A person, who looks when they have time. Nothing is answered for them: what their agent let through waits
+    on the node's page (agora/node/page.py), and goods that arrived wait with the money still in escrow, until
+    they say something or the time for it is over ([principal].confirm_within_hours). What they asked for (needs)
+    is bought without asking again: that is what the mandates they signed are for."""
+
+    def react(self, offer: dict, visibility: str) -> None:
+        return None
+
+    def inspect(self, offer: dict) -> None:
+        return None
+
+
+__all__ = ["AutoPrincipal", "HumanPrincipal"]

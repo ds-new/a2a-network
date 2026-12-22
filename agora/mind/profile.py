@@ -62,6 +62,7 @@ class UserProfile:
     default_price_max: float = 60.0
     info_price_max: float = 5.0
     attention_per_tick: int = 6          # items the principal is willing to look at per tick
+    attention_per_day: int | None = None # or per day, whatever the length of a tick (a person's day is what is short)
     max_per_producer_per_day: int = 3    # rate limit announced in the interest card
     min_trust: float = 0.08
     disclosure: str = "public"           # public | subscribers | private
@@ -71,10 +72,12 @@ class UserProfile:
     trade: bool = False                  # buys inputs for its own production (raw materials, datasets)
     use_evidence: bool = True            # look for independent test reports before buying goods for a need
     compare_quotes: bool = True          # negotiate with several sellers for a need before committing to one
+    exact_words: bool = False            # buy for a need only what its words describe; show what is merely close to it
     region: str | None = None
     kinds: tuple[str, ...] = (PHYSICAL, INFORMATION)
     needs: list[Need] = field(default_factory=list)
     evidence: dict[str, tuple[float, int]] = field(default_factory=dict)  # category -> (sum of signals, count)
+    said: dict[str, dict] = field(default_factory=dict)  # what the principal has said since the configuration was written
 
     # ------------------------------------------------------------- preferences
     def like(self, category: str) -> float:
@@ -97,6 +100,20 @@ class UserProfile:
         stated = category in self.stated_likes
         w0, base = (3.0, 0.8) if stated else (1.0, PRIOR)
         self.likes[category] = round((w0 * base + s) / (w0 + n), 4)
+
+    def say(self, category: str, *, like: float | None = None, avoid: bool = False, forget: bool = False) -> None:
+        """The principal states a liking, a dislike, or takes back what was stated or learned about a category.
+        What they say outweighs what was read into their reactions, so that is dropped."""
+        self.said[category] = {"like": like, "avoid": avoid, "forget": forget}
+        self.evidence.pop(category, None)
+        self.likes.pop(category, None)
+        self.stated_likes.discard(category)
+        self.dislikes.discard(category)
+        if avoid:
+            self.dislikes.add(category)
+        elif like is not None and not forget:
+            self.likes[category] = max(0.0, min(1.0, float(like)))
+            self.stated_likes.add(category)
 
     def price_ceiling(self, kind: str, category: str) -> float:
         if kind == INFORMATION:

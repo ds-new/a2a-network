@@ -10,6 +10,7 @@
     ahead.jsonl     what has happened since that snapshot and must not be lost with the process: money that
                     moved, orders paid for, goods that left the shelf. Appended the moment it happens, before
                     anyone outside hears of it; emptied by the next snapshot.
+    library.jsonl   information the principal bought: title, content, who from.
     local.json      where the node listens (A2A and local API URLs, DID, pid); no secrets.
 
 Every whole-file write is atomic (temporary file in the same directory, fsync, rename) so a crash
@@ -40,6 +41,7 @@ TOKEN = "local_token"
 OBJECTS = "objects.jsonl"
 STATE = "state.json"
 AHEAD = "ahead.jsonl"
+LIBRARY = "library.jsonl"
 LOCAL = "local.json"
 
 
@@ -84,6 +86,31 @@ def write_json(path: Path, data: Any, mode: int = 0o600) -> None:
 def read_json(path: Path) -> Any:
     with path.open(encoding="utf-8") as f:
         return json.load(f)
+
+
+def append_json(path: Path, entry: dict) -> None:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        os.write(fd, (json.dumps(entry, ensure_ascii=False, default=_jsonable) + "\n").encode())
+    finally:
+        os.close(fd)
+
+
+def read_jsonl(path: Path) -> list[dict]:
+    """The entries of such a file; a line that was not finished is skipped."""
+    out = []
+    if path.exists():
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            try:
+                out.append(json.loads(line))
+            except ValueError:
+                continue
+    return out
+
+
+def settled_by(settlement: str) -> str:
+    from ..crypto import jws_decode_unverified  # noqa: PLC0415
+    return jws_decode_unverified(settlement)[1]["escrow"]
 
 
 def _jsonable(o: Any) -> Any:
@@ -290,13 +317,15 @@ def snapshot_buyer(b) -> dict:
         "likes": dict(prof.likes),
         "evidence": {k: list(v) for k, v in prof.evidence.items()},
         "decided": sorted(b.memory.decided), "bought": sorted(b.memory.bought), "unsafe": sorted(b.memory.unsafe),
+        "read": list(b.memory.read), "said": dict(b.profile.said),
         "blocked": sorted(b.blocked), "subscriptions": dict(b.subscriptions), "producer_urls": dict(b.producer_urls),
         "friends": dict(b.friends),
         "producers": {k: dict(v) for k, v in b.memory.producers.items()},
         "mandates": {"checkout": b.open_checkout, "payment": b.open_payment},
         # orders paid into escrow and not settled yet: without these a restart would forget money that is owed back
         "open_orders": {eid: {k: v for k, v in o.items() if k != "busy"} for eid, o in b.open_orders.items()},
-        "invites": dict(b.invites), "decoys": list(b.decoys),
+        "invites": dict(b.invites), "joined": dict(b.joined), "decoys": list(b.decoys), "unseen": list(b.unseen.items()),
+        "shown_at": list(b.shown_at),
         "social": b.social.state() if b.social is not None else None,
     }
 
@@ -318,8 +347,19 @@ def restore_buyer(b, s: dict) -> None:
     prof.needs = [Need(**n) for n in s.get("needs", [])]
     prof.likes.update(s.get("likes", {}))
     prof.evidence.update({k: (float(v[0]), int(v[1])) for k, v in s.get("evidence", {}).items()})
+    for cat, v in (s.get("said") or {}).items():   # what was said on the page is newer than the configuration
+        prof.said[cat] = v
+        prof.stated_likes.discard(cat)
+        prof.dislikes.discard(cat)
+        if v["avoid"]:
+            prof.dislikes.add(cat)
+        elif v["like"] is not None:
+            prof.stated_likes.add(cat)
+        if cat not in s.get("likes", {}):
+            prof.likes.pop(cat, None)
     b.memory.decided |= set(s.get("decided", []))
     b.memory.bought |= set(s.get("bought", []))
+    b.memory.read |= s.get("read", [])
     b.memory.unsafe |= set(s.get("unsafe", []))
     b.blocked |= set(s.get("blocked", []))
     b.subscriptions.update(s.get("subscriptions", {}))
@@ -329,6 +369,9 @@ def restore_buyer(b, s: dict) -> None:
         b.memory.producers[did].update(c)
     b.open_orders.update(s.get("open_orders", {}))
     b.invites.update(s.get("invites") or {})
+    b.joined.update(s.get("joined") or {})
+    b.unseen.update((oid, w) for oid, w in s.get("unseen") or [])
+    b.shown_at.extend(s.get("shown_at") or [])
     b.decoys = list(s.get("decoys") or [])
     if b.social is not None and s.get("social"):
         b.social.restore(s["social"])
@@ -356,6 +399,18 @@ def buyer_catches_up(b, e: dict) -> None:
         if need is not None and need.status != "satisfied":
             need.status = "satisfied" if e["status"] == "completed" else "open"
             need.satisfied_by = e["offerId"] if e["status"] == "completed" else None
+    elif e["op"] == "friend":
+        if e["url"] is None:
+            b.friends.pop(e["did"], None)
+        else:
+            b.friends[e["did"]] = e["url"]
+        if e.get("code"):
+            b.invites.pop(e["code"], None)
+            b.joined[e["code"]] = e["did"]
+    elif e["op"] == "invite":
+        b.invites[e["code"]] = float(e["until"])
+    elif e["op"] == "social" and b.social is not None:
+        b.social.catch_up(e["set"])
 
 
 def catch_up(agent, entries: list[dict]) -> None:

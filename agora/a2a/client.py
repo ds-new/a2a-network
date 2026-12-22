@@ -23,6 +23,7 @@ class A2AClient:
         self.http = http or httpx.AsyncClient(timeout=timeout, trust_env=False)
         self.extensions = list(extensions)
         self.bytes_sent = self.bytes_received = 0
+        self.max_response: int | None = None   # bytes; a node on the open network sets it (whom it asks may be anyone)
 
     async def aclose(self) -> None:
         await self.http.aclose()
@@ -35,9 +36,7 @@ class A2AClient:
         return headers
 
     async def fetch_card(self, base_url: str, *, verify: bool = True, expected_did: str | None = None) -> dict:
-        resp = await self.http.get(base_url.rstrip("/") + AGENT_CARD_PATH)
-        resp.raise_for_status()
-        card = resp.json()
+        card = json.loads(await self._request("GET", base_url.rstrip("/") + AGENT_CARD_PATH))
         if verify:
             verify_agent_card(card, expected_did)
         return card
@@ -50,16 +49,33 @@ class A2AClient:
         if auth:
             headers["Authorization"] = auth
         content = json.dumps(payload).encode()
-        resp = await self.http.post(rpc_url, content=content, headers=headers)
         self.bytes_sent += len(content)
-        self.bytes_received += len(resp.content)
-        resp.raise_for_status()
-        body = resp.json()
+        got = await self._request("POST", rpc_url, content=content, headers=headers)
+        self.bytes_received += len(got)
+        body = json.loads(got)
+        if not isinstance(body, dict):
+            raise InvalidAgentResponseError("not a JSON-RPC response")
         if "error" in body:
             raise A2AError.from_json(body["error"])
         if "result" not in body:
             raise InvalidAgentResponseError("JSON-RPC response without result")
         return body["result"]
+
+    async def _request(self, method: str, url: str, **kw) -> bytes:
+        """The body of a successful response. With ``max_response`` set, one that is larger is not read to its end."""
+        if self.max_response is None:
+            resp = await self.http.request(method, url, **kw)
+            resp.raise_for_status()
+            return resp.content
+        async with self.http.stream(method, url, **kw) as resp:
+            resp.raise_for_status()
+            chunks, size = [], 0
+            async for chunk in resp.aiter_bytes():
+                size += len(chunk)
+                if size > self.max_response:
+                    raise InvalidAgentResponseError(f"the response is larger than {self.max_response} bytes")
+                chunks.append(chunk)
+        return b"".join(chunks)
 
     async def send_message(self, rpc_url: str, message: dict, *, configuration: dict | None = None,
                            metadata: dict | None = None, extensions: list[str] | None = None) -> dict:

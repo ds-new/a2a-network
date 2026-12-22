@@ -13,7 +13,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from ..agents.social import SocialPrefs
 from ..protocol.schema import INFORMATION, PHYSICAL
+from ..protocol.social import SEEKING
 
 ROLES = ("consumer", "producer", "prosumer", "bank", "escrow", "logistics", "labeler")
 KINDS = (PHYSICAL, INFORMATION)
@@ -108,6 +110,8 @@ class BuyConfig:
     default_price_max: float = 60.0
     info_price_max: float = 5.0
     attention_per_tick: int = 6
+    attention_per_day: int | None = None   # default with a human principal: 12
+    exact_words: bool = True               # buy for a need only what its words describe; what is merely close is shown
     max_quantity: int = 2
     trade: bool = False
     explore: bool = False
@@ -116,6 +120,7 @@ class BuyConfig:
     use_x_skills: bool = False
     checkout_items: list[dict] | None = None
     needs: list[NeedConfig] = field(default_factory=list)
+    social: SocialPrefs | None = None   # [buy.social]: only if the principal wants to meet people through the agent
 
 
 @dataclass
@@ -138,9 +143,28 @@ class InputConfig:
 
 @dataclass
 class PrincipalConfig:
-    mode: str = "auto"
+    mode: str = "auto"               # auto: fixed rules answer. human: a person does, on the node's page, when they have time
     rating: int = 4
     like_threshold: float = 0.5
+    confirm_within_hours: float = 48.0   # human: how long goods that arrived wait for a word before they are taken as good
+
+
+@dataclass
+class TlsConfig:
+    cert: Path | None = None         # serve HTTPS with this certificate (chain) ...
+    key: Path | None = None          # ... and key
+    ca: Path | None = None           # trust this CA too when calling other agents (a private network)
+
+
+@dataclass
+class LimitsConfig:
+    body_kb: int = 1024
+    response_kb: int = 16_384
+    requests_per_minute: float = 600.0
+    burst: int = 120
+    concurrent: int = 200
+    peers_per_host: int = 4
+    trust_forwarded_for: bool = False
 
 
 @dataclass
@@ -174,6 +198,10 @@ class NodeConfig:
     principal_seed: str | None = None
     service_wait_s: float = 60.0
     announce_hours: float = 12.0
+    public_url: str | None = None    # where others reach this node, if it is behind a proxy
+    allow_plain_http: bool = False   # serve plain HTTP on an address others can reach
+    tls: TlsConfig = field(default_factory=TlsConfig)
+    limits: LimitsConfig = field(default_factory=LimitsConfig)
     services: ServicesConfig = field(default_factory=ServicesConfig)
     sell: SellConfig | None = None
     buy: BuyConfig | None = None
@@ -188,6 +216,17 @@ class NodeConfig:
     @property
     def has_principal(self) -> bool:
         return self.sell is not None or self.buy is not None
+
+    @property
+    def base_url(self) -> str:
+        """The URL in the Agent Card."""
+        host = f"[{self.host}]" if ":" in self.host else self.host
+        return self.public_url or f"{'https' if self.tls.cert else 'http'}://{host}:{self.port}"
+
+    @property
+    def is_local(self) -> bool:
+        """Can only this machine reach it?"""
+        return self.host in ("localhost", "::1") or self.host.startswith("127.")
 
 
 # --------------------------------------------------------------------------- field readers
@@ -354,6 +393,28 @@ def _need(t: _Table) -> NeedConfig:
     return n
 
 
+def _social(t: _Table) -> SocialPrefs:
+    contact = t.raw("contact", {})
+    if not isinstance(contact, dict) or not all(isinstance(v, str) for v in contact.values()):
+        raise ConfigError(f"{t.path}.contact", "expected a table of strings, e.g. { email = \"me@example.org\" }")
+    if not t.bool("adult", False):
+        raise ConfigError(f"{t.path}.adult", "meeting people through agents is for adults: set adult = true to state that you "
+                                             "are one, or remove this table")
+    s = SocialPrefs(
+        adult=True, seeking=tuple(t.strlist("seeking", ["friends"])), languages=tuple(t.strlist("languages", ["en"])),
+        about=t.str("about", ""), tags=tuple(t.strlist("tags")), contact=dict(contact), same_region=t.bool("same_region", True),
+        min_match=t.num("min_match", 0.55, lo=0.0, hi=1.0),
+        suggestions_per_day=t.num("suggestions_per_day", 3, lo=0, integer=True),
+        requests_per_day=t.num("requests_per_day", 3, lo=0, integer=True),
+        incoming_per_day=t.num("incoming_per_day", 5, lo=0, integer=True))
+    if not s.seeking or not set(s.seeking) <= set(SEEKING):
+        raise ConfigError(f"{t.path}.seeking", f"must be among {', '.join(SEEKING)}")
+    if not s.languages:
+        raise ConfigError(f"{t.path}.languages", "at least one language is needed")
+    t.done()
+    return s
+
+
 def _buy(t: _Table) -> BuyConfig:
     items = None
     if t.has("checkout_item"):
@@ -369,10 +430,12 @@ def _buy(t: _Table) -> BuyConfig:
         likes=t.numtable("likes", lo=0.0, hi=1.0), dislikes=t.strlist("dislikes"), price_max=t.numtable("price_max"),
         default_price_max=t.num("default_price_max", 60.0, lo=0), info_price_max=t.num("info_price_max", 5.0, lo=0),
         attention_per_tick=t.num("attention_per_tick", 6, lo=0, integer=True),
+        attention_per_day=t.num("attention_per_day", None, lo=0, integer=True), exact_words=t.bool("exact_words", True),
         max_quantity=t.num("max_quantity", 2, lo=1, integer=True), trade=t.bool("trade", False),
         explore=t.bool("explore", False), use_evidence=t.bool("use_evidence", True),
         compare_quotes=t.bool("compare_quotes", True), use_x_skills=t.bool("use_x_skills", False),
-        checkout_items=items, needs=[_need(x) for x in t.tables("need")])
+        checkout_items=items, needs=[_need(x) for x in t.tables("need")],
+        social=_social(x) if (x := t.sub("social")) is not None else None)
     for d in b.dislikes:
         if d in b.likes:
             raise ConfigError(f"{t.path}.dislikes", f"{d!r} is both liked and disliked")
@@ -406,8 +469,34 @@ def parse_config(data: dict, *, base_dir: Path | None = None, source: Path | Non
         tick_seconds=a.num("tick_seconds", 2.0, lo=0.0), gossip_fanout=a.num("gossip_fanout", 3, lo=1, integer=True),
         rng_seed=a.num("rng_seed", 0, integer=True), seed=a.str("seed", None), principal_seed=a.str("principal_seed", None),
         service_wait_s=a.num("service_wait_s", 60.0, lo=0.0), announce_hours=a.num("announce_hours", 12.0, lo=0.01),
-        source=source)
+        public_url=_url("agent.public_url", u) if (u := a.str("public_url", None)) else None,
+        allow_plain_http=a.bool("allow_plain_http", False), source=source)
     a.done()
+    if (t := root.sub("tls")) is not None:
+        def file(key: str) -> Path | None:
+            v = t.str(key, None)
+            if v is None:
+                return None
+            p = Path(v) if Path(v).is_absolute() else (base_dir or Path.cwd()) / v
+            if not p.is_file():
+                raise ConfigError(f"tls.{key}", f"no such file: {p}")
+            return p
+        cfg.tls = TlsConfig(cert=file("cert"), key=file("key"), ca=file("ca"))
+        if (cfg.tls.cert is None) != (cfg.tls.key is None):
+            raise ConfigError("tls.key" if cfg.tls.key is None else "tls.cert", "a certificate and its key go together")
+        t.done()
+    if (t := root.sub("limits")) is not None:
+        cfg.limits = LimitsConfig(
+            body_kb=t.num("body_kb", 1024, lo=16, integer=True), response_kb=t.num("response_kb", 16_384, lo=64, integer=True),
+            requests_per_minute=t.num("requests_per_minute", 600.0, lo=1.0), burst=t.num("burst", 120, lo=1, integer=True),
+            concurrent=t.num("concurrent", 200, lo=1, integer=True), peers_per_host=t.num("peers_per_host", 4, lo=1, integer=True),
+            trust_forwarded_for=t.bool("trust_forwarded_for", False))
+        t.done()
+    if not (cfg.is_local or cfg.tls.cert or (cfg.public_url or "").startswith("https://") or cfg.allow_plain_http):
+        raise ConfigError("agent.host", f"{cfg.host} can be reached by others, and without TLS anyone on the way can read what "
+                                        "is bought, and what paid content says. Give the node a certificate ([tls] cert and "
+                                        "key), or put a proxy with one in front of it (agent.public_url = \"https://...\"), or "
+                                        "set agent.allow_plain_http = true")
 
     s = root.sub("services")
     if s is not None:
@@ -427,9 +516,12 @@ def parse_config(data: dict, *, base_dir: Path | None = None, source: Path | Non
         cfg.buy = _buy(t)
     cfg.inputs = [_input(x) for x in root.tables("input")]
     if (t := root.sub("principal")) is not None:
-        cfg.principal = PrincipalConfig(mode=t.str("mode", "auto", choices=("auto",)),
+        cfg.principal = PrincipalConfig(mode=t.str("mode", "auto", choices=("auto", "human")),
                                         rating=t.num("rating", 4, lo=1, hi=5, integer=True),
-                                        like_threshold=t.num("like_threshold", 0.5, lo=0.0, hi=1.0))
+                                        like_threshold=t.num("like_threshold", 0.5, lo=0.0, hi=1.0),
+                                        confirm_within_hours=t.num("confirm_within_hours", 48.0, lo=0.0, hi=71.0))
+        if cfg.principal.mode == "human" and cfg.buy is not None and cfg.buy.attention_per_day is None:
+            cfg.buy.attention_per_day = 12
         t.done()
     if (t := root.sub("bank")) is not None:
         if role != "bank":
@@ -454,6 +546,11 @@ def parse_config(data: dict, *, base_dir: Path | None = None, source: Path | Non
         t.done()
     root.done()
     _check_role(cfg)
+    if role == "logistics":
+        # a carrier tells the escrows what it delivered. It looks for them until it finds them, and does not wait
+        # for them at start: they are waiting for the carrier then
+        cfg.bootstrap = list(dict.fromkeys([*cfg.bootstrap, *cfg.services.escrows]))
+        cfg.services.escrows = []
     return cfg
 
 
@@ -489,6 +586,8 @@ def _check_role(cfg: NodeConfig) -> None:
             raise ConfigError("services.logistics", "is required to sell physical goods")
     if role == "escrow" and sv.bank is None:
         raise ConfigError("services.bank", "is required for an escrow")
+    if role == "labeler" and not sv.escrows:
+        raise ConfigError("services.escrows", "a labeler reads what escrows have settled: name the ones it trusts")
 
 
 def load_config(path: str | Path) -> NodeConfig:
@@ -502,4 +601,5 @@ def load_config(path: str | Path) -> NodeConfig:
 
 
 __all__ = ["ConfigError", "NodeConfig", "Capability", "ProductTemplate", "SellConfig", "BuyConfig", "NeedConfig",
-           "InputConfig", "PrincipalConfig", "ServicesConfig", "BankAccount", "parse_config", "load_config", "ROLES"]
+           "InputConfig", "PrincipalConfig", "ServicesConfig", "TlsConfig", "LimitsConfig", "BankAccount", "parse_config",
+           "load_config", "ROLES"]

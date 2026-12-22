@@ -7,7 +7,9 @@ Sell drive:  demand_scan
 
 from __future__ import annotations
 
+import re
 from collections import defaultdict
+from functools import lru_cache
 
 from .. import clock
 from ..mind.skills import Skill
@@ -15,9 +17,34 @@ from ..protocol.records import sign_instruction, verify_settlement
 from ..protocol.schema import INFORMATION, PHYSICAL, card_price_cap, endorsement_chain, verify_offer
 from ..protocol.store import topic
 from ..ranking.pipeline import Candidate
-from ..ranking.retrieval import text_vector
+from ..ranking.retrieval import offer_text, text_vector
 
 # ------------------------------------------------------------------ consumer
+
+# words a request is full of and that say nothing about what is wanted
+_PLAIN = frozenset("a an and any are as at be best big buy can cheap find for from get good have help high i im in is it kg like "
+                   "looking low make me ml my need needs new nice of off on one or order other our please quality really set small "
+                   "some something that the them this to up want wants we with would you your".split())
+_PLAIN_CJK = frozenset("个一些的了我你要想买需给和与在有是请找帮点份件块元以内下最好新款只也可能用来去不贵吗呢这那及或")
+_LATIN, _CJK = re.compile(r"[a-z][a-z0-9]+"), re.compile(r"[\u4e00-\u9fff]+")
+
+
+@lru_cache(maxsize=20_000)
+def telling_words(text: str) -> frozenset[str]:
+    """The words of a text that say what a thing is: Latin words without their plural, Chinese in pairs of
+    characters, without numbers and without the words every request has."""
+    low = text.lower()
+    out = {w[:-1] if len(w) > 3 and w.endswith("s") else w for w in _LATIN.findall(low) if w not in _PLAIN}
+    for run in _CJK.findall(low):
+        out |= {run[i:i + 2] for i in range(len(run) - 1) if not set(run[i:i + 2]) & _PLAIN_CJK}
+    return frozenset(out)
+
+
+def words_found(need, offer: dict) -> float:
+    """What share of the telling words of a request (beyond its category) the offer has too. 1 if it has none:
+    "coffee" in the category coffee is any coffee; "jasmine tea" in the category tea is not oolong."""
+    wanted = telling_words(need.text) - telling_words(need.category.replace(":", " ").replace("-", " "))
+    return len(wanted & telling_words(offer_text(offer))) / len(wanted) if wanted else 1.0
 
 
 def need_fit(agent, item: Candidate, need) -> float:
@@ -35,6 +62,8 @@ def need_fit(agent, item: Candidate, need) -> float:
         fit *= 0.4
     elif price > need.max_price:        # may come down in negotiation
         fit *= 0.85
+    if agent.profile.exact_words and words_found(need, o) < 1 / 3:
+        fit = min(0.6 * fit, 0.5)       # the right kind of thing, and by its words not what was asked for
     return round(fit, 3)
 
 

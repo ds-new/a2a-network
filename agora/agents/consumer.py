@@ -25,7 +25,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-from collections import Counter, defaultdict, deque
+from collections import Counter, OrderedDict, defaultdict, deque
 from dataclasses import asdict, dataclass, field
 from typing import Protocol
 
@@ -34,7 +34,7 @@ import numpy as np
 from .. import clock
 from ..a2a.card import skill
 from ..a2a.types import A2AError, TaskState, find_data
-from ..crypto import KeyPair, jws_decode_unverified
+from ..crypto import KeyPair, jws_decode_unverified, text_hash
 from ..mind.brain import Decision, LLMBrain
 from ..mind.consumer_brain import ConsumerRuleBrain
 from ..mind.memory import Memory, Recent
@@ -93,10 +93,14 @@ class Reaction:
 
 
 class PrincipalPolicy(Protocol):
-    """The person (or business rule set) the agent works for: a UI in a product, a synthetic person in simulation."""
+    """The person (or business rule set) the agent works for: a page in a product, a synthetic person in simulation.
 
-    def react(self, offer: dict, visibility: str) -> Reaction: ...
-    def inspect(self, offer: dict) -> tuple[bool, int]: ...
+    Either answer may be None: "has not looked yet". A person looks when they have time. What was let through
+    then waits in ``ConsumerAgent.unseen`` until ``reacted`` is called; goods that arrived wait, with the money
+    still in escrow, until ``judge`` is called or ``confirm_within_s`` is over."""
+
+    def react(self, offer: dict, visibility: str) -> Reaction | None: ...
+    def inspect(self, offer: dict) -> tuple[bool, int] | None: ...
 
 
 BUY_CARD_SKILLS = [
@@ -133,7 +137,12 @@ class ConsumerAgent(AgoraAgent):
         self.haggle = True                        # False: takes the first price or leaves it
         self.feedback_sources = FEEDBACK_SOURCES
         self.on_purchase = None                   # hook(candidate, outcome, need): a sell drive restocks / writes a report
+        self.on_content = None                    # hook(escrow id, offer, content): paid information that was delivered
         self.open_orders: dict[str, dict] = {}    # escrow id -> an order paid into escrow and not settled yet
+        self.unseen: OrderedDict[str, dict] = OrderedDict()   # offer id -> let through, the principal has not looked yet
+        self.shown_at: deque = deque(maxlen=2000) # when things were put before the principal (for a budget per day)
+        self.max_unseen = 300
+        self.confirm_within_s = 48 * 3600.0       # no word about goods that arrived: after this long they are taken as good
         self.first_seen: dict[str, str] = {}      # offer id -> how it first came to the agent's attention
         self.memory = Memory()
         self.queue: list[Candidate] = []
@@ -185,6 +194,7 @@ class ConsumerAgent(AgoraAgent):
             "agora.friend.end": self.on_friend_end,
         })
         self.invites: dict[str, float] = {}       # code -> until when it can be used, for invites handed out by the principal
+        self.joined: dict[str, str] = {}          # invite code -> who used it (in case they ask again)
         self.social: SocialLife | None = None     # meeting people the principal does not know yet: off unless switched on
         if social is not None:
             self.social = SocialLife(self, social)
@@ -493,6 +503,7 @@ class ConsumerAgent(AgoraAgent):
         in person or over any channel the two of them use."""
         code, now = new_code(), clock.now()
         self.invites = {c: t for c, t in self.invites.items() if t > now}
+        self.note("invite", {"code": code, "until": now + ttl_s})
         self.invites[code] = now + ttl_s
         return make_invite(self.key, agent_url=self.rpc_url, code=code, ttl_s=ttl_s)
 
@@ -512,17 +523,24 @@ class ConsumerAgent(AgoraAgent):
 
     async def on_join(self, ctx, data, handle):
         ask = self._addressed(data["join"], "agora.friend.join")
-        until = self.invites.pop(ask.get("code"), 0.0)     # an invite works once
+        code = ask.get("code")
+        if isinstance(code, str) and self.joined.get(code) == ask["by"] and ask["by"] in self.friends:
+            return reply({"type": "agora.friend.ok", "card": self._friends_card()})   # they did not hear the first answer
+        until = self.invites.pop(code, 0.0)     # an invite works once
         if until < clock.now() or not isinstance(ask.get("rpcUrl"), str):
             raise ProtocolError("this invite is unknown, used or expired")
-        self.new_friend(ask["by"], ask["rpcUrl"], data.get("card"))
+        self.joined[code] = ask["by"]
+        while len(self.joined) > 200:
+            del self.joined[next(iter(self.joined))]
+        self.new_friend(ask["by"], ask["rpcUrl"], data.get("card"), code=code)
         return reply({"type": "agora.friend.ok", "card": self._friends_card()})
 
     def _friends_card(self) -> str | None:
         """What a friend's agent gets so that it knows what to pass on to us (nothing, for a private principal)."""
         return self.profile.interest_card(self.key, self.rpc_url)
 
-    def new_friend(self, did: str, url: str, card=None) -> None:
+    def new_friend(self, did: str, url: str, card=None, code: str | None = None) -> None:
+        self.note("friend", {"did": did, "url": url, "code": code})
         self.friends[did] = url
         try:
             c = verify_interest_card(card) if card else None
@@ -533,6 +551,7 @@ class ConsumerAgent(AgoraAgent):
 
     async def unfriend(self, did: str, *, block: bool = False) -> None:
         """End it. They are told that it is over, not why; when they are blocked they are told nothing."""
+        self.note("friend", {"did": did, "url": None})
         url = self.friends.pop(did, None)
         self.friend_cards.pop(did, None)
         if self.social is not None:
@@ -648,6 +667,10 @@ class ConsumerAgent(AgoraAgent):
     async def step(self) -> dict:
         self.housekeeping()
         now = clock.now()
+        if self.profile.attention_per_day is not None:
+            while self.shown_at and self.shown_at[0] <= now - 86400.0:
+                self.shown_at.popleft()
+            self.profile.attention_per_tick = max(0, self.profile.attention_per_day - len(self.shown_at))
         items = [c for c in self.queue if c.offer["expiresAt"] >= now and c.offer_id not in self.memory.decided]
         self.queue = []
         obs = {"now": now, "items": items, "exclude": set()}
@@ -681,6 +704,10 @@ class ConsumerAgent(AgoraAgent):
             if d.action not in ACTIONS:
                 continue
             it = by_id.get(d.target) if d.target else None
+            if it is not None and d.action in ("accept", "buy") and text_of(it.offer) in self.memory.read:
+                if d.action == "buy":
+                    continue
+                d = Decision("reject", d.target, {"reasons": ["duplicate"]}, reason="the same text in another offer")
             if d.action in ("accept", "reject"):
                 if it is None or it.offer_id in self.memory.decided:
                     continue
@@ -774,6 +801,8 @@ class ConsumerAgent(AgoraAgent):
         """What a purchase for a need changes on our side, whenever it comes to a close."""
         if outcome["status"] in ("completed", "refunded"):
             self.memory.bought.add(it.offer_id)
+            if outcome["status"] == "completed" and it.kind == INFORMATION:
+                self.memory.read.add(text_of(it.offer))
         report["purchases"].append(outcome)
         if outcome.get("escrowId") not in self.open_orders or outcome["status"] == "dispute_rejected":
             # the order is closed, one way or the other. Or the escrow turned our dispute down: what is left
@@ -809,6 +838,7 @@ class ConsumerAgent(AgoraAgent):
     # ------------------------------------------------------------ the principal sees what was let through
     async def present(self, shown: list[tuple[Candidate, Decision]], report: dict) -> None:
         items = [it for it, _ in shown]
+        self.shown_at.extend([clock.now()] * len(shown))
         x = self.skills.has("x_rank")
         if x:
             await hydrate(self, items)  # same features at training time as at ranking time
@@ -816,61 +846,130 @@ class ConsumerAgent(AgoraAgent):
         hist = [toks + [f"act:{a}"] for toks, a in self.history[-HISTORY_LEN:]]
         labels = np.zeros((len(items), len(BINARY_ACTIONS)))
         dwell = np.full(len(items), np.nan)
+        looked = []   # which of them the principal has reacted to
         for i, (it, d) in enumerate(shown):
-            r = self.principal.react(it.offer, it.visibility)
-            acts = set(r.actions)
-            if r.wants_buy:
-                acts.add("inquire")
-                outcome = await self.buy(it, r.reservation)
-                outcome.update(reservation=r.reservation, via=it.source, why="principal")
-                report["purchases"].append(outcome)
-                if outcome["status"] in ("completed", "refunded"):
-                    acts.add("purchase")
-                if outcome["status"] == "completed":
-                    self.memory.producers[it.producer]["bought_ok"] += 1
-                if outcome["status"] == "refunded":
-                    acts |= {"return", "report"}
-                    self.memory.producers[it.producer]["refunded"] += 1
-            signal = (1.0 if acts & {"repost", "share", "purchase", "follow_author"} else
-                      0.8 if "favorite" in acts or r.dwell_time >= 60 else 0.5 if "click" in acts else 0.0)
-            if acts & {"not_interested", "mute_author", "block_author", "report"}:
-                signal = 0.0
-                self.memory.producers[it.producer]["negative"] += 1
-            cat = it.offer["category"]
-            self.profile.learn(cat, signal)
-            self.memory.categories[cat]["shown"] += 1
-            self.memory.categories[cat]["positive"] += signal >= 0.8
-            if signal >= 0.8:
-                self.memory.producers[it.producer]["positive"] += 1
-            if it.source == "friend" and it.meta.get("from"):
-                self.memory.friends[it.meta["from"]]["positive"] += signal >= 0.8
-            if acts & {"block_author", "report"}:
-                self.blocked.add(it.producer)
-            self.memory.record("reaction", offerId=it.offer_id, category=cat, signal=signal, source=it.source,
-                               explore=bool(d.args.get("explore")))
-            need = next((n for n in self.profile.needs if n.need_id == d.args.get("need")), None)
-            if need is not None and need.is_open() and signal >= 0.5:  # free information: reading it meets the need
-                need.status, need.satisfied_by = "satisfied", it.offer_id
-                report["needs_satisfied"].append(need.need_id)
-            if acts & {"repost", "share"} and self.profile.forward_to_friends:
-                report["forwards"] += await self.forward(it)
-            if "follow_author" in acts:
-                self.producer_urls.setdefault(it.producer, it.offer["producerUrl"])
-                await self.subscribe(it.producer)
-            for a in POSITIVE_HISTORY:
-                if a in acts:
-                    self.history.append((item_tokens(it.offer), a))
+            r = self.principal.react(it.offer, it.visibility)   # one after the other: what they buy now they have when they see the next
+            if it.kind == INFORMATION:
+                self.memory.read.add(text_of(it.offer))
+            if r is None:
+                self._wait_for_a_look(it, d)
+                continue
+            looked.append(i)
+            acts = await self._take_reaction(it, r, report, need_id=d.args.get("need"), near=bool(d.args.get("near")),
+                                             explore=bool(d.args.get("explore")))
             for a in acts:
                 if a in BINARY_ACTIONS:
                     labels[i, BINARY_ACTIONS.index(a)] = 1.0
             if r.dwell_time > 0:
                 dwell[i] = r.dwell_time
-            report["shown"].append({"offerId": it.offer_id, "offer": it.offer, "category": cat, "producer": it.producer,
-                                    "signal": signal, "source": it.source, "explore": bool(d.args.get("explore"))})
-        if x:
-            cand = [item_tokens(it.offer) + context_tokens(it) for it in items]
-            self.examples.append(Example(user, hist, cand, labels, dwell))
+        if x and looked:
+            cand = [item_tokens(items[i].offer) + context_tokens(items[i]) for i in looked]
+            self.examples.append(Example(user, hist, cand, labels[looked], dwell[looked]))
             self._examples_seen += 1
+
+    def _wait_for_a_look(self, it: Candidate, d: Decision) -> None:
+        for oid, w in list(self.unseen.items()):   # the same thing again, in a newer offer: once is enough
+            o = jws_decode_unverified(w["offer"])[1]
+            if (o["producer"], o["kind"], o["title"]) == (it.producer, it.kind, it.offer["title"]):
+                del self.unseen[oid]
+        self.unseen[it.offer_id] = {"offer": it.token, "source": it.source, "pitch": str(it.meta.get("pitch", ""))[:240],
+                                    "from": it.meta.get("from"), "visibility": it.visibility, "need": d.args.get("need"),
+                                    "endorsement": it.endorsement_token, "endorsers": list(it.endorsers),
+                                    "near": bool(d.args.get("near")), "explore": bool(d.args.get("explore")), "at": clock.now()}
+        while len(self.unseen) > self.max_unseen:
+            self.unseen.popitem(last=False)
+
+    def awaits_look(self, need_id: str) -> bool:
+        """Is something that would meet this need waiting for the principal to look at it?"""
+        return any(w.get("need") == need_id and not w.get("near") for w in self.unseen.values())
+
+    async def _take_reaction(self, it: Candidate, r: Reaction, report: dict, *, need_id: str | None, near: bool = False,
+                             explore: bool = False) -> set[str]:
+        """What the principal made of one item: buy it if they want it, learn from it, pass it on, follow or block."""
+        acts = set(r.actions)
+        need = next((n for n in self.profile.needs if n.need_id == need_id), None)
+        if r.wants_buy:
+            acts.add("inquire")
+            if need is not None and need.is_open():   # what they asked for, and this is it, they say
+                outcome = await self.buy(it, r.reservation, need.quantity, need=need)
+                outcome.update(need=need.need_id, purpose=need.purpose, reservation=r.reservation, via=it.source, why="need")
+                await self._book_purchase(it, outcome, need, report, defaultdict(list))
+            else:
+                outcome = await self.buy(it, r.reservation)
+                outcome.update(reservation=r.reservation, via=it.source, why="principal")
+                report["purchases"].append(outcome)
+                if outcome["status"] == "completed":
+                    self.memory.producers[it.producer]["bought_ok"] += 1
+                if outcome["status"] == "refunded":
+                    self.memory.producers[it.producer]["refunded"] += 1
+            if outcome["status"] in ("completed", "refunded", "delivered"):
+                acts.add("purchase")
+            if outcome["status"] == "refunded":
+                acts |= {"return", "report"}
+        signal = (1.0 if acts & {"repost", "share", "purchase", "follow_author"} else
+                  0.8 if "favorite" in acts or r.dwell_time >= 60 else 0.5 if "click" in acts else 0.0)
+        if acts & {"not_interested", "mute_author", "block_author", "report"}:
+            signal = 0.0
+            self.memory.producers[it.producer]["negative"] += 1
+        cat = it.offer["category"]
+        self.profile.learn(cat, signal)
+        self.memory.categories[cat]["shown"] += 1
+        self.memory.categories[cat]["positive"] += signal >= 0.8
+        if signal >= 0.8:
+            self.memory.producers[it.producer]["positive"] += 1
+        if it.source == "friend" and it.meta.get("from"):
+            self.memory.friends[it.meta["from"]]["positive"] += signal >= 0.8
+        if acts & {"block_author", "report"}:
+            self.blocked.add(it.producer)
+        self.memory.record("reaction", offerId=it.offer_id, category=cat, signal=signal, source=it.source, explore=explore)
+        if (need is not None and need.is_open() and signal >= (0.8 if near else 0.5) and it.kind == INFORMATION
+                and not it.offer["price"]["amount"]):  # free information: reading it meets the need
+            need.status, need.satisfied_by = "satisfied", it.offer_id
+            report["needs_satisfied"].append(need.need_id)
+        if acts & {"repost", "share"} and self.profile.forward_to_friends:
+            report["forwards"] += await self.forward(it)
+        if "follow_author" in acts:
+            self.producer_urls.setdefault(it.producer, it.offer["producerUrl"])
+            await self.subscribe(it.producer)
+        for a in POSITIVE_HISTORY:
+            if a in acts:
+                self.history.append((item_tokens(it.offer), a))
+        report["shown"].append({"offerId": it.offer_id, "offer": it.offer, "category": cat, "producer": it.producer,
+                                "signal": signal, "source": it.source, "explore": explore})
+        return acts
+
+    async def reacted(self, offer_id: str, r: Reaction) -> dict | None:
+        """The principal has looked at something that was waiting for it (``unseen``). Returns what came of it, in
+        the form of a step's report; None if nothing by that id is waiting."""
+        w = self.unseen.get(offer_id)
+        if w is None:
+            return None
+        offer = jws_decode_unverified(w["offer"])[1]   # verified when it came in
+        report: dict = {"purchases": [], "needs_satisfied": [], "forwards": 0, "shown": []}
+        if r.wants_buy and offer["expiresAt"] < clock.now():
+            r = Reaction(r.actions | {"click"})        # too late to buy it: that they wanted it is worth knowing
+        self.unseen.pop(offer_id, None)
+        it = Candidate(offer_id, w["offer"], offer, w["source"], visibility=w["visibility"], meta={"from": w.get("from")},
+                       endorsement_token=w.get("endorsement"), endorsers=list(w.get("endorsers") or []))
+        await self._take_reaction(it, r, report, need_id=w.get("need"), near=bool(w.get("near")), explore=bool(w.get("explore")))
+        return report
+
+    async def judge(self, eid: str, ok: bool, rating: int = 5) -> list[tuple[Candidate, dict]]:
+        """The principal has seen what arrived for an open order: keep it, or send it back."""
+        if eid not in self.open_orders:
+            raise ProtocolError("no open order by that id")
+        self._order_changed(eid, verdict=[bool(ok), max(1, min(5, int(rating))) if ok else 1])
+        return await self.settle_waiting()
+
+    async def settle_waiting(self) -> list[tuple[Candidate, dict]]:
+        """Follow up open orders now, and book what comes of it as a step does."""
+        report: dict = {"purchases": [], "needs_satisfied": [], "forwards": 0, "shown": []}
+        closed = await self.follow_up_orders()
+        for it, outcome in closed:
+            need = next((n for n in self.profile.needs if n.need_id == outcome.get("need")), None)
+            if need is not None:
+                await self._book_purchase(it, outcome, need, report, defaultdict(list))
+        return closed
 
     def train(self, epochs: int = 2, window: int = 200) -> float | None:
         if not self.skills.has("x_rank") or not self.examples:
@@ -1303,7 +1402,11 @@ class ConsumerAgent(AgoraAgent):
         if c.kind == PHYSICAL:
             d = verify_delivery(fulfil["delivery"])
             ok = d["checkoutHash"] == checkout_hash(checkout_token) and d["status"] == "delivered"
-            good, rating = self.principal.inspect(offer)
+            verdict = self._verdict(eid, offer)
+            if ok and verdict is None:   # it has arrived, and the principal has not looked yet: the money stays where it is
+                return {**base, "status": "delivered", "amount": amount, "unitPrice": order["unitPrice"],
+                        "listPrice": order["listPrice"], "escrowId": eid}
+            good, rating = verdict or (False, 1)
             ok = ok and good
             evidence = None
             if not ok:  # send it back through the carrier: the signed return receipt is the evidence
@@ -1315,8 +1418,10 @@ class ConsumerAgent(AgoraAgent):
             content = verify_content(fulfil["content"])
             # what was promised is the hash in the offer; the checkout was checked to name the same one
             ok = content["contentHash"] == offer.get("contentHash") and content["offerId"] == c.offer_id
-            good, rating = self.principal.inspect(offer) if ok else (False, 1)
+            good, rating = (self.principal.inspect(offer) or (True, 4)) if ok else (False, 1)
             evidence = None if ok else fulfil["content"]  # producer-signed proof of bait-and-switch
+            if ok and self.on_content is not None:
+                self.on_content(eid, offer, content["content"])
 
         if ok:
             instr = sign_instruction(self.key, {"type": "agora.release", "escrowId": eid})
@@ -1347,6 +1452,18 @@ class ConsumerAgent(AgoraAgent):
         return {**base, "status": status, "amount": amount, "unitPrice": order["unitPrice"],
                 "listPrice": order["listPrice"], "rating": rating, "referrers": len(co["referral"]["chain"]),
                 "settlement": settlement, "escrowId": eid}
+
+    def _verdict(self, eid: str, offer: dict) -> tuple[bool, int] | None:
+        """Are the goods that arrived all right? None: the principal has not looked yet and still has time."""
+        order = self.open_orders[eid]
+        if order.get("verdict"):
+            return bool(order["verdict"][0]), int(order["verdict"][1])
+        said = self.principal.inspect(offer)
+        if said is not None:
+            return said
+        if order.get("deliveredAt") is None:
+            self._order_changed(eid, deliveredAt=clock.now())
+        return (True, 4) if clock.now() - order["deliveredAt"] > self.confirm_within_s else None
 
     async def follow_up_orders(self) -> list[tuple[Candidate, dict]]:
         """Orders paid into escrow that did not come to a close in the buying flow itself: the seller's
@@ -1405,7 +1522,8 @@ class ConsumerAgent(AgoraAgent):
                     fulfil = await self._tell_funded(offer["producerUrl"], o["producer"], None, eid, o["checkout"])
                 if fulfil is not None:
                     outcome = await self._conclude(eid, fulfil)
-                    closed.append((cand, {**outcome, **ctx, "followedUp": True}))
+                    if outcome["status"] != "delivered":
+                        closed.append((cand, {**outcome, **ctx, "followedUp": True}))
                 elif eid in self.open_orders and o["reclaimableAt"] is not None and now >= o["reclaimableAt"]:
                     instr = sign_instruction(self.key, {"type": "agora.reclaim", "escrowId": eid})
                     st = self.status_data(await self.send(escrow.rpc_url, {"type": "agora.escrow.reclaim",
@@ -1440,7 +1558,7 @@ class ConsumerAgent(AgoraAgent):
         if st["status"] != "released" or st["escrowId"] != eid or st["checkoutHash"] != checkout_hash(o["checkout"]):
             return None
         co = verify_checkout_signature(o["checkout"])
-        good, rating = self.principal.inspect(c.offer)
+        good, rating = o.get("verdict") or self.principal.inspect(c.offer) or (True, 4)
         rating = rating if good else 1
         await self.ingest([got["settlement"], make_review(self.key, settlement_token=got["settlement"], rating=rating)])
         # goods that turn out bad after the money is gone are not a purchase that met the need
@@ -1456,6 +1574,22 @@ class ConsumerAgent(AgoraAgent):
                 "firstSeen": o["firstSeen"], "status": status, "amount": o["amount"], "unitPrice": o["unitPrice"],
                 "listPrice": o["listPrice"], "rating": rating, "referrers": len(co["referral"]["chain"]),
                 "settlement": got["settlement"], "escrowId": eid}
+
+    async def settlement_of(self, eid: str, escrow_did: str) -> str | None:
+        """The signed settlement of an order of ours that is closed (the escrow keeps it for a month at least)."""
+        escrow = self.escrows.get(escrow_did)
+        if escrow is None:
+            return None
+        res = await self._push(escrow.rpc_url, {"type": "agora.escrow.status", "escrowId": eid})
+        return ((self.status_data(res, "agora.escrow.status") if res is not None else None) or {}).get("settlement")
+
+    def trust_view(self, producer: str) -> dict:
+        """What this agent goes by when it judges a producer, in numbers a person can read."""
+        st, own = self.store.merchant_stats(producer), self.memory.producers.get(producer) or {}
+        return {"sales": st["sales"], "buyers": st["buyers"], "refunds": st["refunds"], "complaints": st["complaints"],
+                "boughtBefore": int(own.get("bought_ok", 0)), "wentWrong": int(own.get("refunded", 0)),
+                "labels": sorted({p["label"] for k in self.store.labels_by_subject.get(producer, [])
+                                  if (p := self.store.labels[k][1])["labeler"] in self.labelers})}
 
     async def complain(self, settlement: str, reason: str = "not-as-promised") -> bool:
         """The principal found out, after confirming, that what it bought was not what was promised. The
@@ -1481,6 +1615,13 @@ class ConsumerAgent(AgoraAgent):
             m = self.memory.labs[lab]
             m["n"] += 1
             m["err"] += abs(score - own)
+
+
+def text_of(offer: dict) -> str | None:
+    """What an offer of information says, whatever offer it comes in: a hash of the text. None for goods."""
+    if offer["kind"] != INFORMATION:
+        return None
+    return offer.get("contentHash") or text_hash(str(offer.get("content") or offer["offerId"]))
 
 
 def text_seed(text: str) -> int:

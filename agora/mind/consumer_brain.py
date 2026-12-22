@@ -50,7 +50,7 @@ class ConsumerRuleBrain:
         prof, skills = agent.profile, agent.skills
         exclude = obs.get("exclude", set())
         items = self._dedupe([it for it in obs["items"] if it.offer_id not in exclude])
-        needs = [n for n in prof.open_needs(obs["now"]) if n.need_id not in exclude]
+        needs = [n for n in prof.open_needs(obs["now"]) if n.need_id not in exclude and not agent.awaits_look(n.need_id)]
         decisions: list[Decision] = []
 
         # 1) go and get what open needs require
@@ -155,6 +155,16 @@ class ConsumerRuleBrain:
                                              + (f", tested quality {t['q']:.2f} from {t['n']} report(s)" if t.get("n") else "")
                                              + (f"; also asking {len(others)} other seller(s) for a price" if others else "")))
             taken.add(best.offer_id)   # the others were only asked for a price: they may still be shown
+
+        # close to a need, and not by its words what was asked for: bought by nobody but the principal
+        for need in needs if prof.exact_words else []:
+            near = [it for it in ok if it.offer_id not in taken and it.offer_id not in agent.memory.decided
+                    and fits[it.offer_id][0] is need and 0.25 < fits[it.offer_id][1] < self.need_fit_min
+                    and it.offer["price"]["amount"] <= need.max_price]
+            for it in sorted(near, key=worth, reverse=True)[:min(2, prof.attention_per_tick)]:
+                taken.add(it.offer_id)
+                decisions.append(Decision("accept", it.offer_id, {"need": need.need_id, "near": True},
+                                          reason=f"close to '{need.text}', but its words say otherwise"))
 
         # 4) curation within the attention budget (only for things not decided before)
         rest = [it for it in ok if it.offer_id not in taken and it.offer_id not in agent.memory.decided]

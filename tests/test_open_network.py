@@ -1,0 +1,490 @@
+"""A node that others can reach, and that works for a person who has to be asked.
+
+  * limits at the door: size, time, how many from one address; nothing of it for this machine itself;
+  * HTTPS with the node's own certificate; no plain HTTP on a public address unless it was asked for;
+  * a full table of negotiations is cleared of strangers first;
+  * a human principal: what was let through waits, goods that arrived wait with the money in escrow;
+  * a request is bought for by its words, what is merely close is shown;
+  * the principal's page: every action, no way in without the token, nothing of others' text run as code.
+"""
+
+import asyncio
+import datetime
+import ipaddress
+import json
+import re
+
+import httpx
+import pytest
+
+from agora import clock
+from agora.a2a.limits import Limits
+from agora.agents.consumer import Reaction
+from agora.crypto import KeyPair
+from agora.mind.profile import Need
+from agora.node import store as st
+from agora.node.config import ConfigError, parse_config
+from agora.node.localnet import free_ports
+from agora.node.page import Page
+from agora.node.principal import HumanPrincipal
+from agora.node.runtime import Node
+from agora.protocol.schema import INFORMATION, PHYSICAL, make_offer
+from agora.ranking.pipeline import Candidate
+from agora.skills.market import telling_words, words_found
+from tests.test_hardening import cand, shelf, shop_of
+from tests.test_node import doc
+from tests.test_prosumer import run
+
+DAY = 86400.0
+
+
+# --------------------------------------------------------------------------- the door
+
+
+async def hello(scope, receive, send):
+    body = b""
+    while True:
+        m = await receive()
+        body += m.get("body", b"")
+        if not m.get("more_body"):
+            break
+    await send({"type": "http.response.start", "status": 200, "headers": []})
+    await send({"type": "http.response.body", "body": str(len(body)).encode()})
+
+
+def ask(gate, ip="203.0.113.7", body=b"x", headers=(), chunks=None, wait=0.0):
+    async def go():
+        got, parts = [], list(chunks if chunks is not None else [body])
+
+        async def receive():
+            if wait:
+                await asyncio.sleep(wait)
+            part = parts.pop(0)
+            return {"type": "http.request", "body": part, "more_body": bool(parts)}
+
+        async def send(m):
+            got.append(m)
+        hs = [(b"content-length", str(len(body)).encode())] if chunks is None else []
+        await gate({"type": "http", "method": "POST", "path": "/a2a", "client": (ip, 1234), "headers": hs + list(headers)}, receive, send)
+        return got[0]["status"], dict(got[0]["headers"]), got[1]["body"]
+    return go()
+
+
+def test_the_door_counts_by_address_and_turns_away_what_is_too_large_or_too_slow():
+    async def scenario():
+        gate = Limits(hello, max_body=1000, per_minute=60, burst=3, body_timeout_s=0.05)
+        assert [(await ask(gate))[0] for _ in range(4)] == [200, 200, 200, 429]
+        status, headers, _ = await ask(gate)
+        assert status == 429 and 1 <= int(headers[b"retry-after"]) <= 2
+        assert (await ask(gate, ip="203.0.113.8"))[0] == 200                    # another address is another matter
+        for i in range(3):                                                       # one IPv6 network is one address
+            assert (await ask(gate, ip=f"2001:db8:0:1::{i}"))[0] == 200
+        assert (await ask(gate, ip="2001:db8:0:1:ffff::1"))[0] == 429 and (await ask(gate, ip="2001:db8:0:2::1"))[0] == 200
+        assert (await ask(gate, ip="::ffff:203.0.113.7"))[0] == 429              # the first one again, in other clothes
+        assert all([(await ask(gate, ip=ip))[0] == 200 for ip in ("127.0.0.1", "::1") for _ in range(20)])   # this machine
+        # a header anyone can write is not believed, unless the node is told that a proxy writes it
+        fake = [(b"x-forwarded-for", b"198.51.100.1, 198.51.100.2")]
+        assert (await ask(gate, headers=fake))[0] == 429
+        behind = Limits(hello, per_minute=60, burst=1, trust_forwarded_for=True)
+        assert (await ask(behind, ip="127.0.0.1", headers=fake))[0] == 200 and behind.who(
+            {"client": ("127.0.0.1", 1), "headers": fake}) == "198.51.100.2"     # the entry the proxy added, not the ones before
+        assert (await ask(behind, ip="127.0.0.1", headers=fake))[0] == 429
+        # size, announced or not; and time
+        wide = Limits(hello, max_body=1000, body_timeout_s=0.05)
+        assert (await ask(wide, body=b"x" * 1001))[0] == 413 and (await ask(wide, chunks=[b"x" * 600, b"x" * 600]))[0] == 413
+        assert (await ask(wide, body=b"x" * 1000))[2] == b"1000" and (await ask(wide, chunks=[b"x"] * 9, wait=0.02))[0] == 408
+        assert wide.refused == {408: 1, 413: 2, 429: 0}
+        few = Limits(hello, max_clients=10)
+        for i in range(50):
+            await ask(few, ip=f"198.51.100.{i}")
+        assert len(few.buckets) == 10                                            # what it remembers has a limit too
+    asyncio.run(scenario())
+
+
+def test_a_flood_of_strangers_does_not_push_a_customer_out_of_the_table():
+    async def scenario(w):
+        shop = shop_of(w)
+        shop.max_open_total = 3
+        alice, bob = w.person("alice", ["coffee"], funds=300.0), w.person("bob", ["coffee"], funds=300.0)
+        await w.up()
+        tok = await shop.produce("coffee")
+        assert (await alice.buy(cand(tok), reservation=40))["status"] == "completed"      # a customer from now on
+        mine = await alice._negotiate(cand(tok), 40.0)
+        assert mine["status"] == "agreed"
+        for i in range(4):                                                                  # strangers: names are free
+            clock.get_clock().advance(1)
+            bob.key = KeyPair.from_seed(f"mask{i}")
+            bob.did = bob.key.did
+            await bob._negotiate(cand(tok), 40.0)
+        assert len(shop.negotiations) == 3 and any(n["buyer"] == alice.did for n in shop.negotiations.values())
+        assert (await alice._settle(mine))["status"] == "completed"
+    run(scenario)
+
+
+# --------------------------------------------------------------------------- HTTPS
+
+
+def certificates(tmp):
+    """A small CA and a certificate for 127.0.0.1."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+    ca_key, key = ec.generate_private_key(ec.SECP256R1()), ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "agora test CA")])
+
+    def build(subject, issuer, pub, signer, ca, *more):
+        b = (x509.CertificateBuilder().subject_name(subject).issuer_name(issuer).public_key(pub)
+             .serial_number(x509.random_serial_number()).not_valid_before(now - datetime.timedelta(days=1))
+             .not_valid_after(now + datetime.timedelta(days=2))
+             .add_extension(x509.BasicConstraints(ca=ca, path_length=None), critical=True)
+             .add_extension(x509.SubjectKeyIdentifier.from_public_key(pub), critical=False)
+             .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()), critical=False))
+        if ca:
+            b = b.add_extension(x509.KeyUsage(True, False, False, False, False, True, True, False, False), critical=True)
+        for ext in more:
+            b = b.add_extension(ext, critical=False)
+        return b.sign(signer, hashes.SHA256()).public_bytes(serialization.Encoding.PEM)
+    (tmp / "ca.pem").write_bytes(build(name, name, ca_key.public_key(), ca_key, True))
+    host = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "node")])
+    (tmp / "cert.pem").write_bytes(build(host, name, key.public_key(), ca_key, False,
+                                         x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1"))])))
+    (tmp / "key.pem").write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                                    serialization.NoEncryption()))
+
+
+def test_nodes_talk_over_https_with_their_own_ca(tmp_path):
+    certificates(tmp_path)
+    a, b = free_ports(2)
+    tls = {"cert": "cert.pem", "key": "key.pem", "ca": "ca.pem"}
+
+    def bank(name, port, **more):
+        return parse_config({"agent": {"name": name, "role": "bank", "port": port, "state_dir": name, "tick_seconds": 0,
+                                       "bootstrap": [f"https://127.0.0.1:{a}"] if port != a else []}, "tls": tls, **more}, base_dir=tmp_path)
+
+    async def scenario():
+        one, two = Node(bank("one", a)), Node(bank("two", b))
+        try:
+            await one.start()
+            await two.start()
+            assert one.agent.base_url == f"https://127.0.0.1:{a}" and one.agent.did in two.agent.peers
+            assert two.agent.peers[one.agent.did].rpc_url.startswith("https://")
+            async with httpx.AsyncClient(trust_env=False) as stranger:          # who does not know the CA does not trust it
+                with pytest.raises(httpx.ConnectError):
+                    await stranger.get(f"https://127.0.0.1:{a}/.well-known/agent-card.json")
+            async with httpx.AsyncClient(trust_env=False) as plain:
+                with pytest.raises(httpx.HTTPError):
+                    await plain.get(f"http://127.0.0.1:{a}/.well-known/agent-card.json")
+        finally:
+            await two.close()
+            await one.close()
+    asyncio.run(scenario())
+
+
+def test_a_public_address_needs_tls_or_a_proxy_or_a_decision(tmp_path):
+    base = {"name": "b", "role": "bank", "port": 9001, "state_dir": "s"}
+    with pytest.raises(ConfigError, match=r"agent\.host: 0\.0\.0\.0 can be reached by others"):
+        parse_config({"agent": {**base, "host": "0.0.0.0"}})
+    assert parse_config({"agent": {**base, "host": "0.0.0.0", "allow_plain_http": True}}).base_url == "http://0.0.0.0:9001"
+    cfg = parse_config({"agent": {**base, "host": "0.0.0.0", "public_url": "https://shop.example.org/"}})
+    assert cfg.base_url == "https://shop.example.org" and not cfg.is_local
+    with pytest.raises(ConfigError, match=r"tls\.key: a certificate and its key go together"):
+        (tmp_path / "c.pem").write_text("x")
+        parse_config({"agent": base, "tls": {"cert": "c.pem"}}, base_dir=tmp_path)
+    with pytest.raises(ConfigError, match=r"tls\.ca: no such file"):
+        parse_config({"agent": base, "tls": {"ca": "nowhere.pem"}}, base_dir=tmp_path)
+    with pytest.raises(ConfigError, match=r"limits\.burst"):
+        parse_config({"agent": base, "limits": {"burst": 0}})
+    # the carrier looks for its escrows and does not wait for them: they are waiting for it
+    carrier = parse_config({"agent": {**base, "role": "logistics"}, "services": {"escrows": ["http://127.0.0.1:1"]}})
+    assert carrier.services.escrows == [] and carrier.bootstrap == ["http://127.0.0.1:1"]
+
+
+def test_an_answer_that_is_too_large_is_not_read():
+    async def scenario(w):
+        shop, alice = shop_of(w), w.person("alice", ["coffee"])
+        await w.up()
+        alice.client.max_response = 2000
+        with pytest.raises(Exception, match="larger than 2000 bytes"):
+            await alice.client.fetch_card(shop.base_url)
+        alice.client.max_response = 1_000_000
+        assert (await alice.client.fetch_card(shop.base_url))["name"].endswith("shop")
+    run(scenario)
+
+
+# --------------------------------------------------------------------------- by its words
+
+
+@pytest.mark.parametrize("text, category, title, enough", [
+    ("jasmine tea", "tea", "Jasmine pearls, 150 g", True), ("jasmine tea", "tea", "Tieguanyin oolong, 250 g", False),
+    ("I need some coffee please", "coffee", "House blend", True), ("espresso beans for the office", "coffee", "single-origin espresso bean", True),
+    ("找一个茉莉花茶", "tea", "茉莉龙珠 150 克", True), ("找一个茉莉花茶", "tea", "铁观音 250 克", False), ("想要咖啡豆", "coffee", "云南咖啡豆 1 公斤", True)])
+def test_a_request_is_met_by_its_words(text, category, title, enough):
+    need = Need(text=text, kind=PHYSICAL, category=category, max_price=20.0)
+    offer = {"title": title, "description": "", "category": category, "tags": [category]}
+    assert (words_found(need, offer) >= 1 / 3) is enough, telling_words(text)
+
+
+def test_what_is_only_close_is_shown_and_not_bought():
+    async def scenario(w):
+        shop = shop_of(w)
+        alice = w.person("alice", [], funds=300.0)
+        alice.profile.exact_words = True
+        alice.principal = HumanPrincipal()
+        await w.up()
+        oolong, _ = make_offer(shop.key, producer_url=shop.rpc_url, kind=PHYSICAL, title="Tieguanyin oolong", description="tea from Anxi",
+                               category="coffee", tags=["tea"], price=18.0, inventory=5, ship_regions=["SG"])
+        await alice.ingest([oolong])
+        need = alice.profile.add_need(text="jasmine", kind=PHYSICAL, category="coffee", max_price=20.0)
+        rep = await alice.step()
+        assert rep["purchases"] == [] and need.is_open()
+        (w1,) = alice.unseen.values()
+        assert w1["near"] and w1["need"] == need.need_id and not alice.awaits_look(need.need_id)      # it goes on looking
+        alice.profile.exact_words = False                                                             # any of that kind will do
+        alice.memory.decided._items.clear()
+        assert [d.action for d in await alice.brain.decide(alice, {"now": clock.now(), "items": [cand(oolong)]})].count("buy") == 1
+    run(scenario)
+
+
+# --------------------------------------------------------------------------- someone who has to be asked
+
+
+def human(w, name="alice", **kw):
+    a = w.person(name, ["coffee"], funds=300.0, **kw)
+    a.principal = HumanPrincipal()
+    return a
+
+
+def test_what_was_let_through_waits_for_the_person_and_so_does_the_money():
+    async def scenario(w):
+        shop, alice = shop_of(w), human(w)
+        await w.up()
+        tok = await shop.produce("coffee")
+        await alice.share_card()
+        await w.gossip()
+        await shop.step()
+        rep = await alice.step()
+        (oid,) = alice.unseen
+        assert rep["decisions"]["accept"] == 1 and alice.profile.evidence == {}              # nobody has looked: nothing is learned
+        assert await alice.reacted("no-such-offer", Reaction()) is None
+        rep = await alice.reacted(oid, Reaction({"click"}, wants_buy=True, reservation=40.0))
+        (deal,) = rep["purchases"]
+        eid = deal["escrowId"]
+        assert deal["status"] == "delivered" and alice.unseen == {} and w.escrow.contracts[eid]["status"] == "funded"
+        assert await alice.follow_up_orders() == [] and w.bank.balances[shop.did] == 0.0      # no word yet: it stays where it is
+        # she sends it back: the money returns, the goods too, and the agent knows what to think of the seller
+        ((_, out),) = await alice.judge(eid, False)
+        await shop.follow_up_orders()
+        assert out["status"] == "refunded" and w.bank.balances[alice.principal_did] == 300.0 and shelf(shop).inventory == 20
+        # a need is bought for without asking again; she keeps this one and says so
+        need = alice.profile.add_need(text="coffee", kind=PHYSICAL, category="coffee", max_price=40.0)
+        alice.memory.producers.clear()
+        alice.memory.unsafe._items.clear()
+        await alice.ingest([await shop.produce("coffee")])
+        await alice.step()
+        (eid,) = alice.open_orders
+        assert need.status == "pending"
+        with pytest.raises(Exception, match="no open order"):
+            await alice.judge("other", True)
+        ((_, out),) = await alice.judge(eid, True, 3)
+        assert out["status"] == "completed" and out["rating"] == 3 and need.status == "satisfied" and w.bank.balances[shop.did] > 0
+        assert tok
+    run(scenario)
+
+
+def test_if_the_person_says_nothing_goods_count_as_fine_before_the_seller_has_to_claim():
+    async def scenario(w):
+        shop, alice = shop_of(w), human(w)
+        await w.up()
+        need = alice.profile.add_need(text="coffee", kind=PHYSICAL, category="coffee", max_price=40.0)
+        await alice.ingest([await shop.produce("coffee")])
+        await alice.step()
+        assert need.status == "pending"
+        clock.get_clock().advance(alice.confirm_within_s - 60)
+        await alice.step()
+        assert need.status == "pending"
+        clock.get_clock().advance(120)
+        rep = await alice.step()
+        assert need.status == "satisfied" and [o["status"] for o in rep["purchases"]] == ["completed"]
+        assert alice.confirm_within_s < w.escrow.claim_after_s and "orders_claimed" not in shop.metrics.counters
+    run(scenario)
+
+
+def test_the_same_text_in_a_new_offer_is_no_news_and_a_day_has_only_so_much_attention():
+    async def scenario(w):
+        alice = human(w)
+        alice.profile.attention_per_day = 3
+        await w.up()
+
+        def note(i, text, who="press"):
+            tok, offer = make_offer(KeyPair.from_seed(who), producer_url="http://127.0.0.1:1/a2a", kind=INFORMATION, title=f"note {i}",
+                                    description="d", category="coffee", tags=["coffee"], price=0.0, content=text)
+            return Candidate(offer["offerId"], tok, offer, "cold")
+
+        async def comes_in(*items):
+            alice.queue.extend(items)
+            return await alice.step()
+        await comes_in(note(1, "yields are up"))
+        assert len(alice.unseen) == 1
+        rep = await comes_in(note(2, "yields are up"), note(3, "yields are up", "copycat"))   # new offer, new title, another seller
+        assert len(alice.unseen) == 1 and rep["reasons"]["duplicate"] == 2
+        for k in range(4):
+            await comes_in(*[note(i, f"something new {i}", f"press{i}") for i in range(10 * k + 10, 10 * k + 14)])
+        assert len(alice.unseen) == 3                                                          # three a day, however many ticks
+        clock.get_clock().advance(DAY + 1)
+        await comes_in(*[note(i, f"news {i}", f"press{i}") for i in range(60, 66)])
+        assert len(alice.unseen) == 6
+    run(scenario)
+
+
+# --------------------------------------------------------------------------- the page
+
+
+def test_the_page_runs_its_own_script_only_and_needs_the_token():
+    page = Page(None)
+    script = re.search(r"<script>(.*?)</script>", page.html, re.S).group(1)
+    assert page.html.count("<script") == 1 and "script-src 'sha256-" in page.policy and "unsafe-eval" not in page.policy
+    assert "default-src 'none'" in page.policy and "connect-src 'self'" in page.policy and "frame-ancestors 'none'" in page.policy
+    # text of others can only become text: no way to turn a string into markup or code is used anywhere
+    for word in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function", "srcdoc", "javascript:"):
+        assert word not in script
+    assert not re.search(r"\son[a-z]+=", page.html.replace(script, ""))
+    words = script[script.index("const WORDS"): script.index("let current")]
+    keys = {lang: set(re.findall(r'(?:^|[,{\s])"?([a-zA-Z_-]+)"?: "', words[words.index(f"  {lang}: {{"):].split("\n  },")[0])) for lang in ("en", "zh")}
+    assert keys["en"] == keys["zh"] and len(keys["en"]) > 100                                  # both languages say everything
+    used = set(re.findall(r'\bt\("([a-zA-Z_-]+)"', script)) - {"why"}
+    assert used <= keys["en"], used - keys["en"]
+
+
+def test_everything_the_page_can_do(tmp_path):
+    async def scenario():
+        names = ["bank", "carrier", "escrow", "shop", "mei", "alice"]
+        ports = dict(zip(names, free_ports(len(names))))
+        url = {n: f"http://127.0.0.1:{p}" for n, p in ports.items()}
+        svc = {"bank": url["bank"], "escrows": [url["escrow"]], "logistics": url["carrier"]}
+        pd = {n: KeyPair.from_seed(st.load_or_create_identity(tmp_path / n, with_principal=True)["principal_seed"]).did
+              for n in ("shop", "mei", "alice")}
+        evil = "<img src=x onerror=alert(1)> tea"
+        social = {"adult": True, "seeking": ["friends"], "languages": ["en"], "tags": ["hiking"], "min_match": 0.3}
+
+        def cfg(n, role, **t):
+            return parse_config({"agent": {"name": n, "role": role, "port": ports[n], "state_dir": n, "tick_seconds": 0,
+                                           "bootstrap": [url["bank"], url["escrow"], url["carrier"]]}, **t}, base_dir=tmp_path)
+        buy = {"region": "SG", "likes": {"tea": 0.9}, "use_evidence": False, "info_price_max": 6.0}
+        nodes = {c.name: Node(c) for c in (
+            cfg("bank", "bank", bank={"account": [{"did": d, "balance": 200.0} for d in pd.values()]}),
+            cfg("carrier", "logistics", services={"escrows": [url["escrow"]]}),
+            cfg("escrow", "escrow", services={"bank": url["bank"], "logistics": url["carrier"]}),
+            cfg("shop", "producer", services=svc, sell={"regions": ["SG"], "capability": [
+                {"category": "tea", "kind": "physical", "unit_cost": 6.0, "base_price": 15.0},
+                {"category": "news", "kind": "information", "unit_cost": 0.0, "base_price": 3.0, "paid_only": True}],
+                "product": [{"category": "tea", "title": evil, "inventory": 5},
+                            {"category": "news", "title": "harvest report", "content": "yields are up", "teaser": "how much rain fell"}]}),
+            cfg("mei", "consumer", services=svc, buy={**buy, "social": {**social, "about": "walks a lot", "contact": {"email": "mei@example.org"}}}),
+            cfg("alice", "consumer", services=svc, principal={"mode": "human"},
+                buy={**buy, "dislikes": ["sports"], "social": {**social, "about": "new in town", "contact": {"email": "alice@example.org"}}}))}
+        a = nodes["alice"]
+        try:
+            for n in nodes.values():
+                await n.start()
+
+            async def ticks(k=1):
+                for _ in range(k):
+                    for n in nodes.values():
+                        await n.tick()
+            await ticks(3)
+            async with httpx.AsyncClient(base_url=a.local_url, trust_env=False) as c:
+                r = await c.get("/local/ui")
+                assert r.status_code == 200 and a.token not in r.text and "script-src 'sha256-" in r.headers["content-security-policy"]
+                for path in ("need", "react", "judge", "complain", "person", "invite", "join", "taste", "unblock", "offer", "need/cancel"):
+                    assert (await c.post(f"/local/{path}", json={})).status_code == 401
+                c.headers["authorization"] = f"Bearer {a.token}"
+
+                async def do(path, code=200, **body):
+                    r = await c.post(f"/local/{path}", json=body)
+                    assert r.status_code == code, (path, r.status_code, r.text)
+                    return r.json()
+
+                async def see():
+                    r = await c.get("/local/state")
+                    assert a.token not in r.text and json.loads((a.state_dir / st.IDENTITY).read_text())["agent_seed"] not in r.text
+                    return r.json()["principal"]
+                p = await see()
+                (tea,) = p["inbox"]
+                assert tea["title"] == evil and tea["producerName"] == "shop" and tea["why"] == ["like", "tea"] and p["mode"] == "human"
+                assert "price" in (await do("react", 400, offerId=tea["offerId"], what="buy", maxPrice="free"))["error"]
+                await do("react", 400, offerId=tea["offerId"], what="dance")
+                await do("react", 409, offerId="gone", what="like")
+                bought = (await do("react", offerId=tea["offerId"], what="buy", maxPrice=15.0))["purchases"]
+                assert [x["status"] for x in bought] == ["delivered"] and (await see())["inbox"] == []
+                (box,) = (await see())["arrived"]
+                await do("judge", 400, escrowId=box["escrowId"])
+                await do("judge", 409, escrowId="other", ok=True)
+                assert (await do("judge", escrowId=box["escrowId"], ok=True, rating=4))["status"] == "completed"
+                # information: bought for a request, and kept where she can read it
+                need = await do("need", 201, text="harvest report", kind="information", category="news", max_price=4.0)
+                other = await do("need", 201, text="a kettle", kind="physical", category="kettles", max_price=30.0)
+                assert (await do("need/cancel", id=other["need"]["id"]))["need"]["status"] == "expired"
+                await ticks(2)
+                p = await see()
+                assert [(b["title"], b["content"]) for b in p["library"]] == [("harvest report", "yields are up")] and need["need"]["id"]
+                deals = {d["title"]: d for d in (await c.get("/local/state")).json()["purchases"]}
+                assert deals["harvest report"]["status"] == "completed" and deals[evil]["status"] == "completed" and len(deals) == 2
+                assert (await do("complain", escrowId=deals["harvest report"]["escrowId"], reason="old news"))["noted"] is True
+                assert nodes["escrow"].agent.books[nodes["shop"].agent.did]["complaints"] and (await see())["blocked"]
+                assert (await do("unblock", did=nodes["shop"].agent.did))["blocked"] == []
+                # what the agent goes by
+                assert (await do("taste", category="kites", like=0.7))["likes"]["kites"] == 0.7
+                assert "golf" in (await do("taste", category="golf", avoid=True))["dislikes"]
+                assert (await do("taste", category="sports"))["dislikes"] == ["golf"]      # taken back
+                await do("taste", 400, category="kites", like=7)
+                # people: found by the agent, asked by her, and only a yes on both sides connects them
+                for _ in range(4):
+                    await ticks()
+                    if (await see())["people"]["suggestions"]:
+                        break
+                (mei,) = (await see())["people"]["suggestions"]
+                assert mei["about"] == "walks a lot" and "email" not in json.dumps(mei)
+                await do("person", 400, did=mei["did"])
+                assert (await do("person", did=mei["did"], yes=True, note="Sunday walk?"))["asked"] is True
+                m = nodes["mei"]
+                async with httpx.AsyncClient(base_url=m.local_url, trust_env=False, headers={"authorization": f"Bearer {m.token}"}) as c2:
+                    (req,) = (await c2.get("/local/state")).json()["principal"]["people"]["requests"]
+                    assert req["note"] == "Sunday walk?" and (await see())["people"]["contacts"] == []
+                    assert (await c2.post("/local/person", json={"request": req["request"], "yes": True})).json()["friends"] is True
+                    assert (await see())["people"]["contacts"] == [{"did": m.agent.did, "email": "mei@example.org"}]
+                    await do("person", did=m.agent.did, block=True)
+                    assert (await see())["people"]["contacts"] == [] and (await see())["friends"] == []
+                    inv = (await c2.post("/local/invite", json={})).json()["invite"]
+                assert (await do("join", invite=inv[:40] + "\n" + inv[40:]))["friends"] is True   # (line breaks from a chat window)
+                assert [f["did"] for f in (await see())["friends"]] == [m.agent.did]
+                await do("join", 400, invite="  ")
+                await do("offer", 409, category="tea")
+        finally:
+            for n in reversed(list(nodes.values())):
+                await n.close()
+        # all of it is there after a restart
+        b = Node(a.cfg)
+        b.open(st.load_or_create_identity(b.state_dir, with_principal=True), a.services)
+        assert set(b.agent.friends) == {nodes["mei"].agent.did} and len(b.library(9)) == 1
+        assert b.agent.profile.dislikes == {"golf"} and b.agent.profile.likes["kites"] == 0.7 and "kites" in b.agent.profile.stated_likes
+        b.journal.close()
+        b.ahead.close()
+    asyncio.run(scenario())
+
+
+def test_settings_for_a_person_and_for_meeting_people():
+    d = doc("consumer")
+    assert parse_config(d).buy.attention_per_day is None and parse_config(d).buy.exact_words
+    cfg = parse_config({**d, "principal": {"mode": "human", "confirm_within_hours": 24}})
+    assert cfg.buy.attention_per_day == 12 and cfg.principal.confirm_within_hours == 24
+    with pytest.raises(ConfigError, match="confirm_within_hours"):      # the seller may claim the money after 72
+        parse_config({**d, "principal": {"mode": "human", "confirm_within_hours": 90}})
+    for social, field in (({}, r"buy\.social\.adult"), ({"adult": True, "seeking": ["romance"]}, r"buy\.social\.seeking"),
+                          ({"adult": True, "contact": {"email": 5}}, r"buy\.social\.contact"), ({"adult": True, "abuot": "x"}, r"buy\.social\.abuot")):
+        with pytest.raises(ConfigError, match=field):
+            parse_config({**d, "buy": {**d["buy"], "social": social}})
+    ok = parse_config({**d, "buy": {**d["buy"], "social": {"adult": True, "contact": {"email": "a@example.org"}}}})
+    assert ok.buy.social.contact == {"email": "a@example.org"} and ok.buy.social.seeking == ("friends",)

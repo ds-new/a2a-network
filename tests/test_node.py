@@ -138,6 +138,10 @@ def test_build_agent_for_every_role():
         d = {"agent": {"name": role, "role": role, "port": 9001, "state_dir": "s"}}
         if role == "escrow":
             d["services"] = {"bank": SERVICES["bank"], "logistics": SERVICES["logistics"]}
+        if role == "labeler":
+            with pytest.raises(ConfigError, match="services.escrows"):   # it reads settlements: whose?
+                parse_config(d)
+            d["services"] = {"escrows": SERVICES["escrows"]}
         a = build_agent(parse_config(d), identity={"agent_seed": "c" * 64}, services=sv, http=http)
         assert type(a) is cls
     esc = build_agent(parse_config({"agent": {"name": "e", "role": "escrow", "port": 1, "state_dir": "s"},
