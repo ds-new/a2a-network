@@ -3,7 +3,9 @@
 Others tell a node where to find them: in their Agent Cards, in their offers, in what they pass on about third
 parties. Nothing keeps one of them from naming an address inside the node's own network (http://127.0.0.1:2375,
 http://169.254.169.254/), and a node that simply called it would be their hand behind the firewall. So a node
-with a public address calls public addresses, and those its owner wrote into its configuration.
+with a public address calls public addresses, and those its owner wrote into its configuration. Its own machine is
+not among them, whatever the address: what listens there may be kept from others by a firewall that a call from
+the inside does not pass through.
 
 A name is looked up once, the answer is checked, and the connection goes to the address that was checked: a name
 that points somewhere else a moment later gains nothing. (Redirects are not followed anywhere.)
@@ -44,6 +46,17 @@ def reach(address: str) -> str:
     return "public" if ip.is_global and not ip.is_multicast else "none"
 
 
+def ours(address: str) -> bool:
+    """Is this an address of this machine? (Nobody can bind to any other.)"""
+    address = address.partition("%")[0]
+    try:
+        with socket.socket(socket.AF_INET6 if ":" in address else socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.bind((address, 0))
+    except OSError:
+        return False
+    return True
+
+
 def at(url: str) -> tuple[str, int]:
     u = urlsplit(url)
     return u.hostname or "", u.port or (443 if u.scheme == "https" else 80)
@@ -57,6 +70,7 @@ class Egress(httpcore.AsyncNetworkBackend):
         agents may be at private addresses, too (a network inside an organisation)."""
         self.inner, self.named = inner, {at(u) for u in named}
         self.may = {"public", "private"} if private else {"public"}
+        self.ours = ours
         self.refused = 0
 
     async def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
@@ -67,7 +81,7 @@ class Egress(httpcore.AsyncNetworkBackend):
             found = await asyncio.wait_for(asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM), timeout)
         except (OSError, UnicodeError, asyncio.TimeoutError) as exc:
             raise httpcore.ConnectError(f"{host}: no address ({exc})") from exc
-        good = [a for a in dict.fromkeys(f[4][0] for f in found) if reach(a) in self.may][:3]
+        good = [a for a in dict.fromkeys(f[4][0] for f in found) if reach(a) in self.may and not self.ours(a)][:3]
         if not good:
             self.refused += 1
             raise httpcore.ConnectError(f"{host} is not an address to be called because somebody says so")

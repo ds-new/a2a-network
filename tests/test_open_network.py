@@ -20,7 +20,7 @@ import httpx
 import pytest
 
 from agora import clock
-from agora.a2a.egress import Egress, reach
+from agora.a2a.egress import Egress, ours, reach
 from agora.a2a.egress import client as guarded_client
 from agora.a2a.limits import Limits, doorman
 from agora.agents.consumer import Reaction
@@ -194,6 +194,11 @@ def test_a_public_node_calls_nobody_inside_its_network_because_somebody_says_so(
         assert await guard.connect_tcp("bank.internal", 8443) == "connected" and await guard.connect_tcp("127.0.0.1", 9001) == "connected"
         with pytest.raises(httpcore.ConnectError):
             await guard.connect_tcp("127.0.0.1", 9002)
+        # this machine is not called at any of its addresses, unless the owner wrote it down
+        guard.ours = lambda a: a == "93.184.216.34"
+        with pytest.raises(httpcore.ConnectError):
+            await guard.connect_tcp("both.example", 443)
+        assert ours("127.0.0.1") and not ours("93.184.216.34") and not ours("2606:2800:21f:cb07:6820:80da:af6b:8b2c")
         inside = Egress(wire, private=True)                 # a network inside an organisation
         assert await inside.connect_tcp("lan.example", 80) == "connected"
         for host in ("evil.example", "meta.example"):
@@ -212,7 +217,8 @@ def test_a_certificate_is_checked_against_the_name_although_the_address_is_calle
             return [(2, 1, 6, "", ("127.0.0.1", port))]
         monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", lookup, raising=False)
         c, guard = guarded_client(ssl.create_default_context(cafile=str(tmp_path / "ca.pem")), named=[])
-        guard.may.add("none")                               # (the only addresses a test can have)
+        guard.may.add("none")                               # (the only addresses a test can have,
+        guard.ours = lambda a: False                        # and they are this machine's)
         try:
             assert (await c.get(f"https://shop.example:{port}/")).status_code == 200
             with pytest.raises(httpx.ConnectError, match="(?i)certificate"):
