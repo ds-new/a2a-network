@@ -82,6 +82,8 @@ def verify_content(token: str) -> dict:
 
 # --------------------------------------------------------------- settlements
 
+UNCONFIRMED = "delivered-unconfirmed"   # why an order was paid out whose buyer was silent after the delivery
+
 
 def make_settlement(escrow: KeyPair, *, escrow_id: str, checkout_token: str, status: str, reason: str,
                     splits: list[dict], fee: float) -> str:

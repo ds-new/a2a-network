@@ -54,7 +54,7 @@ def bank_books(state_dir: Path) -> tuple[dict[str, float], list[dict]]:
             balances[m["payer"]] -= m["amount"]
             balances[m["payee"]] += m["amount"]
             done[f"{m['payer']}|{m['reference']}"] = m
-    return balances, list(done.values())
+    return balances, [m for m in done.values() if not m.get("never")]    # (those are payments that were called off)
 
 
 def escrow_books(state_dir: Path) -> tuple[str, dict[str, dict]]:

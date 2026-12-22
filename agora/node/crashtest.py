@@ -264,8 +264,8 @@ class Market:
         expect(not farm.unsettled and not maker.seller.unsettled, "a seller still waits for a settlement")
         goods = [c for c in paid if c["co"]["lineItems"][0]["kind"] == "physical"]
         from ..protocol.schema import checkout_hash  # noqa: PLC0415
-        expect(set(carrier.shipped) == {checkout_hash(c["checkout"]) for c in goods},
-               f"{len(carrier.shipped)} parcels for {len(goods)} paid orders")
+        parcels = {h for h, p in carrier.shipped.items() if not p.get("never")}
+        expect(parcels == {checkout_hash(c["checkout"]) for c in goods}, f"{len(parcels)} parcels for {len(goods)} paid orders")
         for name, m, cat in (("farm", farm, "raw:coffee"), ("maker", maker.seller, "coffee")):
             sold = sum(c["co"]["lineItems"][0]["quantity"] for c in goods if c["co"]["merchant"] == m.did)
             made = self.made(name, cat)

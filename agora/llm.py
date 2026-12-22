@@ -147,17 +147,19 @@ class LLMClient:
                         after = resp.headers.get("retry-after", "")
                         wait = min(15.0, float(after)) if after.replace(".", "", 1).isdigit() else wait
                     else:   # wrong key, wrong model, a prompt that is too long: asking again does not help
-                        why = f"HTTP {resp.status_code}: {resp.text[:200]}"
+                        why = f"HTTP {resp.status_code}: {resp.text[:2000]}"
                         break
                 if attempt < self.retries and wait:
                     await asyncio.sleep(wait)
+            if self.cfg.get("api_key"):       # some servers quote it, and what is said here is kept and shown to the model
+                why = why.replace(self.cfg["api_key"], "[key]")
             self.failures += 1
             self.stats["failed"] += 1
             if self.failures >= self.trip_after:
                 self.resting_until = time.monotonic() + self.rest_s
                 self.failures = self.trip_after - 1     # after the rest, one more failure is enough
                 self.stats["outages"] += 1
-            raise LLMUnavailable(why)
+            raise LLMUnavailable(why[:250])
 
     async def _post(self, messages: list[dict], temperature: float, schema: dict | None, timeout: float):
         cfg = self.cfg

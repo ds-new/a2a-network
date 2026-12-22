@@ -327,19 +327,23 @@ class Principal:
 
     # ------------------------------------------------------------ reactions
     def react(self, offer: dict, visibility: str) -> Reaction:
+        """What this person makes of something their agent shows them. They see a listing: what they do about it can
+        depend on how it looks, and not on how good the thing is, which nobody knows before having it. Else agents
+        and platforms would learn the truth from clicks. (Free information is there to be read, so it speaks for
+        itself once it is opened.)"""
         rng, r = self.rng, Reaction()
         lst = self.world.truth.get(offer["offerId"])
         if lst is None or offer["category"] not in self.affinity:
             return r
         a = self.affinity[offer["category"]]
         want, left = self.appetite(offer["kind"], offer["category"]), self.left()
-        q_true = lst.quality if lst.honest else 0.05
-        q_seen = lst.quality if lst.honest else 0.8  # scams are dressed up to look good
+        look = lst.look
+        held = lst.quality if offer["kind"] == INFORMATION and not offer["price"]["amount"] else look
         if offer["producer"] in self.cheated_by:
             r.actions |= {"report", "block_author", "not_dwelled"}
             return r
         penalty = 1.2 if visibility == INTERSTITIAL else 0.3 if visibility == NOTICE else 0.0
-        if rng.random() >= sigmoid(4.2 * a + 1.2 * (q_seen - 0.5) - 2.4 - penalty + rng.gauss(0, 0.3)):
+        if rng.random() >= sigmoid(4.2 * a + 1.2 * (look - 0.5) - 2.4 - penalty + rng.gauss(0, 0.3)):
             r.actions.add("not_dwelled")
             if rng.random() < 0.15 * sigmoid(-5 * a + 0.5):
                 r.actions.add("not_interested")
@@ -348,25 +352,25 @@ class Principal:
             return r
         r.actions |= {"click", "dwell"}
         if offer["kind"] == INFORMATION:
-            r.dwell_time = max(3.0, 15 + 150 * a * q_true + rng.gauss(0, 10))
+            r.dwell_time = max(3.0, 15 + 150 * a * held + rng.gauss(0, 10))
             if r.dwell_time < 12:
                 r.actions.discard("dwell")
-        for act, z in (("favorite", 4 * a + 2 * (q_true - 0.5) - 3.2), ("reply", 3 * a - 4.8),
-                       ("follow_author", 3.5 * a + 2.5 * (q_true - 0.5) - 4.0),
-                       ("repost", (4 * a + 2.5 * (q_true - 0.5) - 4.0) if offer["kind"] == INFORMATION
-                        else (3 * a + 2 * (q_true - 0.5) - 4.6)),
-                       ("share", 3 * a + 2 * (q_true - 0.5) - 5.0)):
+        for act, z in (("favorite", 4 * a + 2 * (held - 0.5) - 3.2), ("reply", 3 * a - 4.8),
+                       ("follow_author", 3.5 * a + 2.5 * (held - 0.5) - 4.0),
+                       ("repost", (4 * a + 2.5 * (held - 0.5) - 4.0) if offer["kind"] == INFORMATION
+                        else (3 * a + 2 * (held - 0.5) - 4.6)),
+                       ("share", 3 * a + 2 * (held - 0.5) - 5.0)):
             if rng.random() < sigmoid(z):
                 r.actions.add(act)
         price = offer["price"]["amount"]
         if offer["kind"] == PHYSICAL:
             ref = PHYSICAL_CATS[offer["category"]][0]
             r.reservation = round(min(left, ref * self.wtp * (0.85 + 0.4 * a) * want), 2)
-            z = 5 * a + 1.5 * (q_seen - 0.5) - 2.5 * max(0.0, price / max(0.01, r.reservation) - 1) - 3.3
+            z = 5 * a + 1.5 * (look - 0.5) - 2.5 * max(0.0, price / max(0.01, r.reservation) - 1) - 3.3
             r.wants_buy = rng.random() < 0.4 * want * sigmoid(z) and r.reservation > 1.0
         elif price > 0:
             r.reservation = min(left, self.info_budget)
-            r.wants_buy = price <= r.reservation and rng.random() < 0.5 * want * sigmoid(5 * a + 2 * (q_seen - 0.5) - 3.0)
+            r.wants_buy = price <= r.reservation and rng.random() < 0.5 * want * sigmoid(5 * a + 2 * (look - 0.5) - 3.0)
         return r
 
     def inspect(self, offer: dict) -> tuple[bool, int]:
@@ -901,6 +905,8 @@ class World:
             self._sku += 1
             sku = f"sku{self._sku}"
             q = max(0.05, min(1.0, meta["quality"] + rng.gauss(0, 0.08))) if meta["honest"] else meta["quality"]
+            # how the listing looks says nothing about how good the thing is; those who deceive make it look good
+            look = max(0.3, min(0.95, rng.gauss(0.65, 0.12))) if meta["honest"] else 0.8
             if meta["role"] == "supplier":
                 base = category.split(":", 1)[1]
                 item = RAW_ITEMS[base]
@@ -920,11 +926,11 @@ class World:
                 _, items, tags = PHYSICAL_CATS[category]
                 item = rng.choice(items)
                 return Listing(sku=sku, kind=PHYSICAL,
-                               title=f"{'Premium ' if not meta['honest'] else ''}{item}",
+                               title=f"{'Premium ' if rng.random() < 0.3 else ''}{item}",     # (a word that costs nothing: anybody uses it)
                                description=f"{item} for {category} lovers, {' '.join(rng.sample(tags, 2))}",
                                category=category, tags=rng.sample(tags, 2), list_price=price,
                                cost=m.unit_cost(category), inventory=rng.randint(15, 40),
-                               ship_regions=meta["regions"], quality=q, honest=meta["honest"])
+                               ship_regions=meta["regions"], quality=q, look=look, honest=meta["honest"])
             items, tags = INFO_CATS[category]
             topic = rng.choice(items)
             body = f"{topic}: " + " ".join(rng.choice(tags) for _ in range(30))
@@ -932,11 +938,11 @@ class World:
                 return Listing(sku=sku, kind=INFORMATION, title=f"[report] {topic}",
                                description=f"In-depth {category} report on {topic}", category=category,
                                tags=rng.sample(tags, 2), list_price=price, content=body,
-                               teaser=f"{topic}: what everyone else is missing", quality=q,
+                               teaser=f"{topic}: what everyone else is missing", quality=q, look=look,
                                honest=meta["honest"], bait_content="lorem ipsum " * 20)
             return Listing(sku=sku, kind=INFORMATION, title=topic, description=f"{category} note: {topic}",
                            category=category, tags=rng.sample(tags, 2), list_price=0.0, content=body,
-                           quality=q, honest=True)
+                           quality=q, look=look, honest=True)
         return make
 
     async def _gather(self, coros, limit: int | None = None):
@@ -1020,6 +1026,9 @@ class World:
                                             "disclosure": c.profile.disclosure}
         for node in self.labs:
             self._plan_samples(node)
+        for b in self.buy_faces:
+            if b.mandates_until() - clock.now() < 3600 * (1 + self.cfg.round_hours):     # (a run of more than a month)
+                b.renew_mandates(self.principals[b.did].key)
         fb_before = {m.did: (m.metrics.counters.get("feedback_accept", 0), m.metrics.counters.get("feedback_reject", 0),
                              m.metrics.counters.get("proposals", 0)) for m in self.sellers}
         prod = await self._gather([step() for step in self.sell_steps])     # every sell drive
@@ -1216,7 +1225,8 @@ class World:
                 "gmv": round(gmv, 2), "deals_completed": len(released), "deals_refunded": len(refunded),
                 "escrow_fees": round(sum(s["escrowFee"] for s in released), 2),
                 "deals_by_escrow": {e.name: sum(1 for s in released if s["escrow"] == e.did) for e in self.escrows},
-                "orders_cancelled_by_seller": sum(1 for s in settlements.values() if s["status"] == "cancelled"),
+                "orders_cancelled_by_seller": sum(1 for s in settlements.values() if s["status"] == "cancelled"
+                                                  and s["reason"] != "not-delivered"),
                 # money that is neither with a buyer nor with a seller when the run ends, and how silent
                 # counterparties were dealt with (conservation alone would not show money stuck in escrow)
                 "held_in_escrow_at_end": round(sum(c["co"]["total"]["amount"] for e in self.escrows

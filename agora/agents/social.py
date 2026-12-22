@@ -123,9 +123,13 @@ class SocialLife:
         """Another agent shows its principal's card and asks whom we know. Only against a card, signed by the
         asker itself, and only a few times a day: these are people, not a catalogue."""
         ask = self.agent._addressed(data["meet"], "agora.social.meet")
-        card = self._keep(ask.get("card"))
-        if card is None or card["agent"] != ask["by"] or not self._once_more(("meet", ask["by"]), 4):
+        try:
+            card = verify_social_card(ask.get("card"))
+        except (ProtocolError, SignatureError, KeyError, TypeError, ValueError):
+            card = None
+        if card is None or card["agent"] != ask["by"] or card["expiresAt"] < clock.now() or not self._once_more(("meet", ask["by"]), 4):
             return reply({"type": "agora.social.people", "cards": []})
+        self._keep(ask["card"])      # (not if they are blocked; they are answered like anyone else, or they would know)
         fits = [tok for did, (tok, p) in self.people.items() if did != ask["by"] and p["expiresAt"] >= clock.now()
                 and (p["region"] == card["region"] or not self.prefs.same_region)]
         self.agent.net_rng.shuffle(fits)

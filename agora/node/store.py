@@ -12,6 +12,7 @@
                     anyone outside hears of it; emptied by the next snapshot.
     library.jsonl   information the principal bought: title, content, who from.
     local.json      where the node listens (A2A and local API URLs, DID, pid); no secrets.
+    lock            held by the process that runs from this directory: there is one at most.
 
 Every whole-file write is atomic (temporary file in the same directory, fsync, rename) so a crash
 leaves the previous version, never half of one. A node that is killed at any moment comes back with the last
@@ -34,6 +35,11 @@ from typing import Any
 from .. import clock
 from ..mind.profile import Need
 
+try:
+    import fcntl
+except ImportError:      # (Windows)
+    fcntl = None
+
 log = logging.getLogger("agora.node")
 
 IDENTITY = "identity.json"
@@ -43,6 +49,7 @@ STATE = "state.json"
 AHEAD = "ahead.jsonl"
 LIBRARY = "library.jsonl"
 TRAJECTORIES = "trajectories.jsonl"
+LOCK = "lock"
 LOCAL = "local.json"
 
 
@@ -173,6 +180,36 @@ def load_or_create_token(state_dir: Path) -> str:
 
 
 # --------------------------------------------------------------------------- object journal
+
+
+class Tenancy:
+    """A state directory belongs to one running process. Two of them would write over each other's books, and it is
+    enough to start a node a second time by mistake: the second one reads the snapshot, finds the port taken,
+    and on its way out writes a snapshot of its own and empties the log that the first one is still writing."""
+
+    def __init__(self, state_dir: Path):
+        self.path, self._fd = Path(state_dir) / LOCK, -1
+
+    def take(self) -> None:
+        """Raises RuntimeError if somebody is in there. The lock goes with the process, however it ends."""
+        if fcntl is None or self._fd >= 0:
+            return
+        fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            who = os.read(fd, 20).decode(errors="replace").strip() or "?"
+            os.close(fd)
+            raise RuntimeError(f"another process (pid {who}) is running from {self.path.parent}: stop it first, or give "
+                               f"this node a state_dir of its own") from None
+        os.ftruncate(fd, 0)
+        os.write(fd, str(os.getpid()).encode())
+        self._fd = fd
+
+    def leave(self) -> None:
+        if self._fd >= 0:
+            os.close(self._fd)
+            self._fd = -1
 
 
 class ObjectJournal:
@@ -376,6 +413,9 @@ def restore_buyer(b, s: dict) -> None:
     for did, c in s.get("producers", {}).items():
         b.memory.producers[did].update(c)
     b.open_orders.update(s.get("open_orders", {}))
+    for o in b.open_orders.values():
+        if o.pop("gaveUp", False):          # (v0.3: the escrow had turned a dispute down)
+            o["returning"] = True
     b.invites.update(s.get("invites") or {})
     b.joined.update(s.get("joined") or {})
     b.unseen.update((oid, w) for oid, w in s.get("unseen") or [])
@@ -447,7 +487,7 @@ def catch_up(agent, entries: list[dict]) -> None:
 
 def needs_wait_for_their_orders(b) -> None:
     """After a restart: a need whose order is paid and not closed is not ordered a second time."""
-    waiting = {(o.get("ctx") or {}).get("need") for o in b.open_orders.values() if not o.get("gaveUp")}
+    waiting = {(o.get("ctx") or {}).get("need") for o in b.open_orders.values() if not o.get("returning")}
     for n in b.profile.needs:
         if n.status in ("open", "pending"):
             n.status = "pending" if n.need_id in waiting else "open"
@@ -528,6 +568,8 @@ def seller_catches_up(m, e: dict) -> None:
         m.order_undone(e["id"])
     elif e["op"] == "order_filled":
         m.order_filled(e["id"], e["fulfil"])
+    elif e["op"] == "order_closed":
+        m.order_closed(e["id"], e["back"])
     elif e["op"] == "order_over" and e.get("purpose") == "input" and e["status"] == "completed":
         m.stock[e["category"]] += int(e["units"])   # an input that was bought; the next entry has the exact figures
         m.input_cost.setdefault(e["category"], float(e["unitPrice"]))
@@ -551,6 +593,8 @@ def restore_bank(bank, s: dict) -> None:
 def bank_catches_up(bank, e: dict) -> None:
     if e["op"] == "paid":
         bank.apply(e["moves"])
+    elif e["op"] == "never":
+        bank.call_off(e["payer"], e["reference"], e["t"])
 
 
 def snapshot_escrow(esc) -> dict:

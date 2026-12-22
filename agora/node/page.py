@@ -155,7 +155,8 @@ class Page:
         closed = await b.judge(eid, body["ok"], rating)
         self.node.record_deals({"purchases": [o for _, o in closed]})
         done = next((o for _, o in closed if o.get("escrowId") == eid), None)
-        return {"status": done["status"] if done else "waiting", "escrowId": eid}
+        return {"status": done["status"] if done else "returning" if (b.open_orders.get(eid) or {}).get("returning") else "waiting",
+                "escrowId": eid}
 
     async def complain(self, body: dict) -> dict:
         b, eid = self.buyer, str(body.get("escrowId"))
@@ -258,7 +259,9 @@ def buyers_view(b: ConsumerAgent, node) -> dict:
         p = jws_decode_unverified(o["offer"])[1]
         return {"escrowId": eid, "title": p["title"], "category": p["category"], "quantity": o["quantity"], "amount": o["amount"],
                 "producer": o["producer"], "producerName": names.get(o["producer"], ""), "deliveredAt": o.get("deliveredAt"),
-                "takenAsGoodAt": o["deliveredAt"] + b.confirm_within_s if o.get("deliveredAt") else None}
+                "takenAsGoodAt": o.get("decideBy"), "returnBy": o.get("returnBy"),
+                # it was here before this node noticed: the seller may take the money before the principal has decided
+                "sellerCanClaimAt": due if (due := o.get("claimableAt")) and o.get("decideBy") and due < o["decideBy"] else None}
 
     on_sale: dict[str, str] = {}             # what one can ask for by name around here
     for card in b.store.capabilities(now):
@@ -278,12 +281,13 @@ def buyers_view(b: ConsumerAgent, node) -> dict:
             "suggestions": [{"did": d, "match": x["match"], "shared": x["shared"], **card(x["card"])} for d, x in s.suggestions.items()],
             "requests": [{"request": h, "did": x["from"], "note": x["note"], "match": x["match"], "shared": x["shared"],
                           **card(x["card"])} for h, x in s.incoming.items()],
-            "waiting": len(s.outgoing), "contacts": [{"did": d, **{k: v for k, v in c.items() if isinstance(v, str)}}
+            "waiting": len(s.outgoing), "contacts": [{"did": d, "details": {k: v for k, v in c.items() if isinstance(v, str)}}
                                                      for d, c in s.contacts.items()],
             "myCard": card(jws_decode_unverified(s.my_card())[1])}
     return {
         "inbox": [item(oid, w) for oid, w in reversed(b.unseen.items())][:100], "turnedAway": turned,
-        "arrived": [arrived(e, o) for e, o in b.open_orders.items() if o.get("deliveredAt") and not o.get("gaveUp")],
+        "arrived": [arrived(e, o) for e, o in b.open_orders.items() if o.get("deliveredAt") and not o.get("verdict")],
+        "goingBack": [arrived(e, o) for e, o in b.open_orders.items() if o.get("returning")],
         "openOrders": len(b.open_orders), "friends": [{"did": d, "name": names.get(d, "")} for d in b.friends], "people": people,
         "likes": {c: round(w, 2) for c, w in sorted(b.profile.likes.items(), key=lambda kv: -kv[1])[:30]},
         "dislikes": sorted(b.profile.dislikes), "onSale": dict(sorted(on_sale.items())[:200]), "blocked": [{"did": d, "name": names.get(d, "")} for d in sorted(b.blocked)][:100],

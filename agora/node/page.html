@@ -99,6 +99,8 @@ const WORDS = {
     whyneed: "For your request: {x}", whynear: "Close to what you asked for, but not by its words: {x}", whylike: "Because you like {x}", whyexplore: "Something new for you: {x}", whyfriend: "A friend passed it on: {x}", whyintent: "They answered your request",
     buy: "Buy, up to", like: "More like this", no: "Not for me", hide: "Never from them", share: "Tell friends",
     arrived: "Arrived: is it what was promised?", arrivedText: "{q} × {title}, {n} paid and held in escrow. If you say nothing by {when}, it counts as fine.",
+    arrivedLate: "{q} × {title}, {n} paid and held in escrow. It arrived a while ago, and from {when} on the seller can take the money: have a look soon.",
+    goingBack: "Going back", goingBackText: "{q} × {title}. You get your {n} when the carrier has the parcel. If it does not by {when}, the seller is paid.", keepAfterAll: "Keep it after all",
     keep: "Keep it", back: "Send it back", asks: "Someone would like to meet you", found: "You may get along with",
     shared: "You share {what}.", speaks: "Speaks {what}.", yesMeet: "Yes, share my details", noMeet: "No", askThem: "Ask them", notNow: "No",
     noteToThem: "A line for them (optional)", friendsNow: "You are in touch now.", askedThem: "Asked. You will see it here if they say yes.",
@@ -114,7 +116,7 @@ const WORDS = {
     tastes: "What your agent goes by", likes: "Likes", dislikes: "Never show", add: "Add", remove: "Remove", category: "Category", stops: "Your agent may spend {budget} in all, {item} on one item, {order} on one order.",
     blocked: "Blocked sellers", unblock: "Let them in again", service: "This node serves others", done: "Done.", lost: "The node does not answer. Is it running?",
     key: "Open this page with the link that the node prints: python -m agora.node --config your.toml --page", completed: "done", delivered: "arrived", refunded: "sent back", cancelled: "called off by the seller",
-    undelivered: "not delivered yet", unsettled: "being settled", rejected: "no deal", error: "went wrong", reclaimed: "money taken back", dispute_rejected: "the escrow sided with the seller",
+    undelivered: "not delivered yet", unsettled: "being settled", rejected: "no deal", error: "went wrong", reclaimed: "money taken back", dispute_rejected: "the seller was paid all the same", returning: "on its way back",
     "too-expensive": "too expensive", "off-topic": "not something you like or asked for", "disliked-category": "you said never", "low-trust": "too little known about the seller",
     unsafe: "labelled unsafe", "attention-budget": "enough for now", duplicate: "seen already", "rate-limit": "too often", "not-shippable": "does not ship to you",
     unsolicited: "no reason to approach you", "min-quantity": "sold in larger lots", "need-closed": "you have it already",
@@ -132,6 +134,8 @@ const WORDS = {
     whyneed: "为了你的需求：{x}", whynear: "接近你的需求，但字面上不完全符合：{x}", whylike: "因为你喜欢 {x}", whyexplore: "给你看点新的：{x}", whyfriend: "朋友转给你的：{x}", whyintent: "他们回应了你的需求",
     buy: "购买，最多出", like: "多来点这样的", no: "不感兴趣", hide: "不再看这个卖家", share: "告诉朋友",
     arrived: "货到了，和承诺的一样吗？", arrivedText: "{q} × {title}，{n} 已付，由托管方保管。{when} 之前不表态，就按没问题处理。",
+    arrivedLate: "{q} × {title}，{n} 已付，由托管方保管。货到了有一阵子了，{when} 起卖家就可以取走货款，请尽快看一看。",
+    goingBack: "正在退回", goingBackText: "{q} × {title}。承运方收到包裹后，{n} 退给你；{when} 前还没收到，货款就归卖家。", keepAfterAll: "还是留下",
     keep: "收下", back: "退回", asks: "有人想认识你", found: "你们可能合得来",
     shared: "你们都喜欢 {what}。", speaks: "语言：{what}。", yesMeet: "同意，并告诉对方我的联系方式", noMeet: "不了", askThem: "去问问对方", notNow: "不了",
     noteToThem: "给对方的一句话（可不填）", friendsNow: "你们已经互相认识了。", askedThem: "已经去问了。对方同意后会出现在这里。",
@@ -147,7 +151,7 @@ const WORDS = {
     tastes: "智能体判断的依据", likes: "喜欢", dislikes: "永远不要", add: "添加", remove: "去掉", category: "类别", stops: "智能体最多总共花 {budget}，单件不超过 {item}，单笔不超过 {order}。",
     blocked: "已拉黑的卖家", unblock: "重新放行", service: "这个节点为其他智能体提供服务", done: "好了。", lost: "节点没有回应。它在运行吗？",
     key: "请用节点给出的链接打开本页：python -m agora.node --config your.toml --page", completed: "完成", delivered: "已送达", refunded: "已退货", cancelled: "卖家取消",
-    undelivered: "尚未送达", unsettled: "结算中", rejected: "没谈成", error: "出错了", reclaimed: "已取回货款", dispute_rejected: "托管方支持卖家",
+    undelivered: "尚未送达", unsettled: "结算中", rejected: "没谈成", error: "出错了", reclaimed: "已取回货款", dispute_rejected: "货款还是归了卖家", returning: "退回途中",
     "too-expensive": "太贵", "off-topic": "不是你喜欢或要找的", "disliked-category": "你说过不要", "low-trust": "对卖家了解太少",
     unsafe: "被标注为不安全", "attention-budget": "今天看得够多了", duplicate: "已经看过", "rate-limit": "来得太频繁", "not-shippable": "不送到你所在的地区",
     unsolicited: "没有理由来打扰你", "min-quantity": "只成批出售", "need-closed": "你已经买到了",
@@ -217,9 +221,14 @@ function letIn(o) {
 }
 function arrived(o) {
   return el("li", {}, el("p", { class: "needs-you" }, t("arrived")),
-    el("p", {}, t("arrivedText", { q: o.quantity, title: o.title, n: money(o.amount), when: day(o.takenAsGoodAt) })),
+    el("p", {}, t(o.sellerCanClaimAt ? "arrivedLate" : "arrivedText", { q: o.quantity, title: o.title, n: money(o.amount), when: day(o.sellerCanClaimAt || o.takenAsGoodAt) })),
     el("div", { class: "answers" }, btn(t("keep"), "yes", (b) => act(b, "judge", { escrowId: o.escrowId, ok: true, rating: 5 }, (d) => status(d.status))),
       btn(t("back"), "no", (b) => act(b, "judge", { escrowId: o.escrowId, ok: false }, (d) => status(d.status)))));
+}
+function goingBack(o) {
+  return el("li", {}, el("p", {}, t("goingBack")),
+    el("p", {}, t("goingBackText", { q: o.quantity, title: o.title, n: money(o.amount), when: day(o.returnBy) })),
+    el("div", { class: "answers" }, btn(t("keepAfterAll"), "", (b) => act(b, "judge", { escrowId: o.escrowId, ok: true, rating: 3 }, (d) => status(d.status)))));
 }
 function person(p, asks) {
   const note = asks ? null : el("input", { type: "text", maxlength: "280", placeholder: t("noteToThem"), "aria-label": t("noteToThem") });
@@ -251,7 +260,7 @@ const room = (title, ...kids) => el("section", {}, el("h2", {}, title), ...kids)
 const list = (rows, none, cls = "") => rows.length ? el("ul", { class: cls }, rows) : el("p", { class: "soft" }, none);
 
 function door(p) {
-  const rows = [...p.arrived.map(arrived), ...(p.people?.requests ?? []).map((x) => person(x, true)), ...(p.people?.suggestions ?? []).map((x) => person(x, false)), ...p.inbox.map(letIn)];
+  const rows = [...p.arrived.map(arrived), ...p.goingBack.map(goingBack), ...(p.people?.requests ?? []).map((x) => person(x, true)), ...(p.people?.suggestions ?? []).map((x) => person(x, false)), ...p.inbox.map(letIn)];
   const why = {};
   for (const x of p.turnedAway) for (const r of x.reasons) why[r] = (why[r] ?? 0) + 1;
   return el("div", { class: "door" },
@@ -278,7 +287,7 @@ function bought(deals) {
 function people(p, friends) {
   if (!p) return room(t("people"), el("p", { class: "soft" }, t("peopleOff")), invites(friends));
   return room(t("people"), el("p", { class: "soft small" }, t("cardSays", { topics: p.myCard.topics.join(", "), about: p.myCard.about || "" })),
-    el("h3", {}, t("contacts")), list(p.contacts.map((c) => el("li", {}, Object.entries(c).filter(([k]) => k !== "did").map(([k, v]) => el("div", {}, k + ": ", el("span", { class: "others" }, v))),
+    el("h3", {}, t("contacts")), list(p.contacts.map((c) => el("li", {}, Object.entries(c.details).map(([k, v]) => el("div", {}, k + ": ", el("span", { class: "others" }, v))),
       btn(t("block"), "plain", (b) => act(b, "person", { did: c.did, block: true })))), t("contactsNone"), "tight"),
     p.waiting ? el("p", { class: "soft small" }, t("waitingFor", { n: p.waiting })) : null, invites(friends));
 }

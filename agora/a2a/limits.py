@@ -13,8 +13,72 @@ import ipaddress
 import json
 import math
 import time
+from collections import Counter
+
+import h11
+from uvicorn.protocols.http.h11_impl import H11Protocol
 
 REASONS = {408: "the request took too long", 413: "the request is too large", 429: "too many requests"}
+
+
+def network_of(addr: str, *, local: bool = False) -> str | None:
+    """What an address counts as: an IPv6 network of /64 is one party, and an IPv4 address in IPv6 clothes is itself.
+    None for this machine (unless ``local``)."""
+    try:
+        ip = ipaddress.ip_address(addr)
+    except ValueError:
+        return addr or None
+    if ip.version == 6 and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if ip.is_loopback and not local:
+        return None
+    return str(ip) if ip.version == 4 else str(ipaddress.ip_network((ip, 64), strict=False))
+
+
+def doorman(*, per_address: int | None = 24, headers_within_s: float = 10.0, local: bool = False) -> type[asyncio.Protocol]:
+    """The HTTP protocol of a server on the open internet (for uvicorn's ``http``).
+
+    A server has room for so many connections, and uvicorn waits for ever for the first request on one. Someone who
+    opens them all and says nothing keeps everybody else out, and ``Limits`` below never hears of it: there is no
+    request. So here a connection is closed when the headers of a request are not complete in time, and one
+    address has only so many open at once."""
+    here: Counter[str] = Counter()
+
+    class Doorman(H11Protocol):
+        def connection_made(self, transport) -> None:
+            super().connection_made(transport)
+            self._waiting, self._whose = None, network_of((self.client or ("", 0))[0], local=local)
+            if self._whose is not None:
+                here[self._whose] += 1
+                if per_address is not None and here[self._whose] > per_address:
+                    transport.close()
+                    return
+            self._wait_for_headers()
+
+        def data_received(self, data: bytes) -> None:
+            super().data_received(data)
+            self._wait_for_headers()
+
+        def _wait_for_headers(self) -> None:
+            """The clock runs while a request has begun to arrive, or the first one is still to come. (Between two
+            requests on one connection it is uvicorn's own that runs.)"""
+            if self.conn.their_state is h11.IDLE and self.timeout_keep_alive_task is None:
+                if self._waiting is None:
+                    self._waiting = self.loop.call_later(headers_within_s, self.transport.close)
+            elif self._waiting is not None:
+                self._waiting.cancel()
+                self._waiting = None
+
+        def connection_lost(self, exc) -> None:
+            if self._waiting is not None:
+                self._waiting.cancel()
+            if self._whose is not None:
+                here[self._whose] -= 1
+                if here[self._whose] <= 0:
+                    del here[self._whose]
+            super().connection_lost(exc)
+
+    return Doorman
 
 
 class Limits:
@@ -37,15 +101,7 @@ class Limits:
             seen = [v for k, v in scope.get("headers", []) if k == b"x-forwarded-for"]
             if seen:
                 addr = seen[-1].decode("latin-1").split(",")[-1].strip()
-        try:
-            ip = ipaddress.ip_address(addr)
-        except ValueError:
-            return addr or None
-        if ip.version == 6 and ip.ipv4_mapped is not None:
-            ip = ip.ipv4_mapped
-        if ip.is_loopback:
-            return None
-        return str(ip) if ip.version == 4 else str(ipaddress.ip_network((ip, 64), strict=False))
+        return network_of(addr)
 
     def take(self, who: str) -> float:
         """Count one request. 0 if it may pass, else how many seconds until the next one may."""
@@ -108,4 +164,4 @@ class Limits:
         await send({"type": "http.response.body", "body": body})
 
 
-__all__ = ["Limits"]
+__all__ = ["Limits", "doorman", "network_of"]

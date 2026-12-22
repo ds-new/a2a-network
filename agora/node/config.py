@@ -8,6 +8,7 @@ See docs/NODE.md for the full reference.
 
 from __future__ import annotations
 
+import math
 import os
 import tomllib
 from dataclasses import dataclass, field
@@ -165,6 +166,7 @@ class LimitsConfig:
     requests_per_minute: float = 600.0
     burst: int = 120
     concurrent: int = 200
+    connections_per_address: int = 24
     peers_per_host: int = 4
     trust_forwarded_for: bool = False
     private_peers: bool | None = None    # call others at private addresses (10.x, 192.168.x)? Default: if it has one itself
@@ -296,7 +298,7 @@ class _Table:
             if default is ...:
                 raise ConfigError(self._p(key), "is required")
             return default
-        if isinstance(v, bool) or not isinstance(v, (int, float)) or (integer and not isinstance(v, int)):
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or (integer and not isinstance(v, int)):
             raise ConfigError(self._p(key), f"expected {what}{bounds}, got {v!r}")
         if (lo is not None and v < lo) or (hi is not None and v > hi):
             raise ConfigError(self._p(key), f"expected {what}{bounds}, got {v!r}")
@@ -326,7 +328,7 @@ class _Table:
             raise ConfigError(self._p(key), f"expected a table of numbers, got {v!r}")
         out = {}
         for k, x in v.items():
-            if isinstance(x, bool) or not isinstance(x, (int, float)) or x < lo or (hi is not None and x > hi):
+            if isinstance(x, bool) or not isinstance(x, (int, float)) or not lo <= x <= (1e12 if hi is None else hi):
                 rng = f">= {lo}" + (f" and <= {hi}" if hi is not None else "")
                 raise ConfigError(f"{self._p(key)}.{k}", f"expected a number {rng}, got {x!r}")
             out[k] = float(x)
@@ -434,8 +436,8 @@ def _sell(t: _Table) -> SellConfig:
 
 def _need(t: _Table) -> NeedConfig:
     n = NeedConfig(text=t.str("text"), kind=t.str("kind", choices=KINDS), category=t.str("category"),
-                   max_price=t.num("max_price", lo=0.01), quantity=t.num("quantity", 1, lo=1, integer=True),
-                   ttl_hours=t.num("ttl_hours", 48.0, lo=0.01), purpose=t.str("purpose", "use", choices=NEED_PURPOSES))
+                   max_price=t.num("max_price", lo=0.01, hi=1e9), quantity=t.num("quantity", 1, lo=1, hi=1_000_000, integer=True),
+                   ttl_hours=t.num("ttl_hours", 48.0, lo=0.01, hi=87_600), purpose=t.str("purpose", "use", choices=NEED_PURPOSES))
     t.done()
     return n
 
@@ -540,6 +542,7 @@ def parse_config(data: dict, *, base_dir: Path | None = None, source: Path | Non
             body_kb=t.num("body_kb", 1024, lo=16, integer=True), response_kb=t.num("response_kb", 16_384, lo=64, integer=True),
             requests_per_minute=t.num("requests_per_minute", 600.0, lo=1.0), burst=t.num("burst", 120, lo=1, integer=True),
             concurrent=t.num("concurrent", 200, lo=1, integer=True), peers_per_host=t.num("peers_per_host", 4, lo=1, integer=True),
+            connections_per_address=t.num("connections_per_address", 24, lo=1, integer=True),
             trust_forwarded_for=t.bool("trust_forwarded_for", False),
             private_peers=t.bool("private_peers", False) if t.has("private_peers") else None)
         t.done()

@@ -394,7 +394,8 @@ class ObjectStore:
 
     def _of(self, topics: Iterable[str] | None, kinds: Iterable[str]) -> Iterable[Parsed]:
         kinds = set(kinds)
-        names = list(self._topics) if topics is None else [t for t in topics if t in self._topics]
+        # (sorted: a set of names has another order in every process, and what is sent first is answered first)
+        names = list(self._topics) if topics is None else sorted(t for t in topics if t in self._topics)
         seen: set[bytes] = set()
         for t in names:
             for gid, o in self._topics[t].items():

@@ -39,7 +39,7 @@ import uvicorn
 
 from .. import clock
 from ..a2a import egress
-from ..a2a.limits import Limits
+from ..a2a.limits import Limits, doorman
 from ..agents.base import AgoraAgent, Peer
 from ..agents.consumer import ConsumerAgent
 from ..agents.infra import BankAgent, EscrowAgent, LabelerAgent, LogisticsAgent
@@ -287,16 +287,18 @@ def _bind(host: str, port: int) -> socket.socket:
     return sock
 
 
-async def serve_app(app, host: str, port: int, *, cert: Path | None = None, key: Path | None = None,
-                    concurrent: int | None = None) -> tuple[uvicorn.Server, asyncio.Task, int]:
+async def serve_app(app, host: str, port: int, *, cert: Path | None = None, key: Path | None = None, concurrent: int | None = None,
+                    protocol: type[asyncio.Protocol] | None = None) -> tuple[uvicorn.Server, asyncio.Task, int]:
     """Start a uvicorn server on host:port (0 = any free port) in this loop; returns the bound port. With ``cert``
-    and ``key`` it speaks HTTPS. ``concurrent``: more requests than this at one time are turned away (503).
+    and ``key`` it speaks HTTPS. ``concurrent``: more requests or connections than this at one time are turned away
+    (503). ``protocol``: see a2a/limits.py, doorman.
 
     uvicorn's own signal capture is disabled: the Node owns SIGINT/SIGTERM."""
     sock = _bind(host, port)
     bound = sock.getsockname()[1]
     server = uvicorn.Server(uvicorn.Config(
-        app, log_level="warning", lifespan="off", access_log=False, server_header=False, proxy_headers=False,
+        app, http=protocol or doorman(per_address=None), ws="none", log_level="warning", lifespan="off", access_log=False,
+        server_header=False, proxy_headers=False,
         limit_concurrency=concurrent, timeout_keep_alive=15, h11_max_incomplete_event_size=65_536,
         ssl_certfile=str(cert) if cert else None, ssl_keyfile=str(key) if key else None))
     server.capture_signals = contextlib.nullcontext  # type: ignore[method-assign]
@@ -345,6 +347,7 @@ class Node:
         self.agent: AgoraAgent | None = None
         self.principal_key: KeyPair | None = None
         self.services = Services()
+        self.tenancy = st.Tenancy(self.state_dir)
         self.journal = st.ObjectJournal(self.state_dir)
         self.ahead = st.WriteAhead(self.state_dir)
         self.token = ""
@@ -368,6 +371,7 @@ class Node:
     # ------------------------------------------------------------ start
     async def start(self) -> None:
         cfg = self.cfg
+        self.tenancy.take()             # before anything in there is read, let alone written
         identity = st.load_or_create_identity(self.state_dir, with_principal=cfg.has_principal, seed=cfg.seed,
                                               principal_seed=cfg.principal_seed)
         self.token = st.load_or_create_token(self.state_dir)
@@ -377,8 +381,9 @@ class Node:
         lim = cfg.limits
         self.gate = Limits(agent.app, max_body=lim.body_kb * 1024, per_minute=lim.requests_per_minute, burst=lim.burst,
                            trust_forwarded_for=lim.trust_forwarded_for)
-        server, task, _ = await serve_app(self.gate, cfg.host, cfg.port, cert=cfg.tls.cert, key=cfg.tls.key,
-                                          concurrent=lim.concurrent)
+        # (behind a proxy every connection is the proxy's)
+        server, task, _ = await serve_app(self.gate, cfg.host, cfg.port, cert=cfg.tls.cert, key=cfg.tls.key, concurrent=lim.concurrent,
+                                          protocol=doorman(per_address=None if lim.trust_forwarded_for else lim.connections_per_address))
         self._servers.append((server, task))
         lserver, ltask, lport = await serve_app(self.local_app(), "127.0.0.1", cfg.local_port)
         self._servers.append((lserver, ltask))
@@ -528,6 +533,10 @@ class Node:
     async def tick(self) -> dict:
         a, cfg = self.agent, self.cfg
         report: dict[str, Any] = {"tick": self.ticks + 1}
+        b = buy_face(a)
+        if b is not None and self.principal_key is not None and b.mandates_until() - clock.now() < 3600:
+            b.renew_mandates(self.principal_key)
+            log.info("%s: the standing mandates ran out and were signed again for another 30 days", cfg.name)
         if time.time() - self.announced_at > cfg.announce_hours * 3600:
             await self.announce()
         if isinstance(a, ProsumerAgent):
@@ -618,7 +627,10 @@ class Node:
                 self.tick_errors += 1
                 self.ticks += 1
                 log.exception("%s: tick failed", self.cfg.name)
-            self.snapshot_if_due()
+            try:
+                self.snapshot_if_due()
+            except Exception:  # noqa: BLE001  a full disk, say. The log written ahead has everything; at the next tick it is tried again
+                log.exception("%s: the snapshot could not be written", self.cfg.name)
             wait = self.tick_seconds - (time.monotonic() - t0)
             if wait > 0:
                 with contextlib.suppress(asyncio.TimeoutError):
@@ -643,6 +655,7 @@ class Node:
         self._servers.clear()
         if self._own_http:
             await self.http.aclose()
+        self.tenancy.leave()
 
     # ------------------------------------------------------------ the principal's side
     def local_app(self):

@@ -22,7 +22,7 @@ import pytest
 from agora import clock
 from agora.a2a.egress import Egress, reach
 from agora.a2a.egress import client as guarded_client
-from agora.a2a.limits import Limits
+from agora.a2a.limits import Limits, doorman
 from agora.agents.consumer import Reaction
 from agora.crypto import KeyPair
 from agora.mind.profile import Need
@@ -103,6 +103,44 @@ def test_the_door_counts_by_address_and_turns_away_what_is_too_large_or_too_slow
         for i in range(50):
             await ask(few, ip=f"198.51.100.{i}")
         assert len(few.buckets) == 10                                            # what it remembers has a limit too
+    asyncio.run(scenario())
+
+
+def test_connections_on_which_nobody_says_anything_do_not_keep_others_out():
+    async def scenario():
+        server, task, port = await serve_app(hello, "127.0.0.1", 0, concurrent=12,
+                                             protocol=doorman(per_address=8, headers_within_s=0.4, local=True))
+
+        async def dial(first=b""):
+            r, w = await asyncio.open_connection("127.0.0.1", port)
+            if first:
+                w.write(first)
+            return r, w
+
+        async def closed(r):
+            return await asyncio.wait_for(r.read(), 3) == b""
+
+        async def plain():
+            async with httpx.AsyncClient(trust_env=False) as c:
+                return (await c.get(f"http://127.0.0.1:{port}/")).status_code
+        try:
+            silent = [await dial() for _ in range(5)] + [await dial(b"GET / HTTP/1.1\r\nHost: x\r\n") for _ in range(2)]   # headers without an end
+            assert await plain() == 200                                       # the eighth
+            crowd = [await dial() for _ in range(6)]                          # one address, more than its share: these are closed at once
+            assert all(await asyncio.gather(*(closed(r) for r, _ in crowd[1:])))
+            t0 = asyncio.get_running_loop().time()
+            assert all(await asyncio.gather(*(closed(r) for r, _ in silent))) and asyncio.get_running_loop().time() - t0 < 2
+            # a connection in use is left alone, however long it lasts and with pauses between the requests
+            r, w = await dial()
+            for _ in range(3):
+                await asyncio.sleep(0.25)
+                w.write(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+                assert (await asyncio.wait_for(r.readuntil(b"0\r\n\r\n"), 3)).startswith(b"HTTP/1.1 200")      # up to the last chunk
+            for _, x in [*silent, *crowd, (r, w)]:
+                x.close()
+        finally:
+            server.should_exit = True
+            await task
     asyncio.run(scenario())
 
 
@@ -578,7 +616,7 @@ def test_everything_the_page_can_do(tmp_path):
                     (req,) = (await c2.get("/local/state")).json()["principal"]["people"]["requests"]
                     assert req["note"] == "Sunday walk?" and (await see())["people"]["contacts"] == []
                     assert (await c2.post("/local/person", json={"request": req["request"], "yes": True})).json()["friends"] is True
-                    assert (await see())["people"]["contacts"] == [{"did": m.agent.did, "email": "mei@example.org"}]
+                    assert (await see())["people"]["contacts"] == [{"did": m.agent.did, "details": {"email": "mei@example.org"}}]
                     await do("person", did=m.agent.did, block=True)
                     assert (await see())["people"]["contacts"] == [] and (await see())["friends"] == []
                     inv = (await c2.post("/local/invite", json={})).json()["invite"]

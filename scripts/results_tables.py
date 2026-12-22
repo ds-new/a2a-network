@@ -1,34 +1,68 @@
 #!/usr/bin/env python3
-"""Build the results tables of README.md from the reports under runs/v0.3.
+"""Build the results tables from the reports under a runs folder, in Chinese and in English.
 
-    python scripts/results_tables.py runs/v0.3 > runs/v0.3/RESULTS.md
+    python scripts/results_tables.py runs/v0.4                               # writes RESULTS.md and RESULTS.en.md there
+    python scripts/results_tables.py runs/v0.4 --into README.md README.en.md # and puts the tables into these files, too
 
-Every number in the README's results section is produced by this script from the report.json files, so the
-text and the runs cannot drift apart. Differences are paired by random seed and tested with a paired t test at
-5% (see agora/sim/compare.py). This page makes a few dozen such comparisons, so each one also says whether it
-survives Holm's correction over all the comparisons on the page.
+A file that wants a table has two lines, ``<!-- table: NAME -->`` and ``<!-- /table -->``; what is between them is
+replaced (the language goes by the file's name: ``*.en.md`` is English). So no number in the README is typed by
+hand, and the two languages cannot say different things.
+
+Differences are paired by random seed and tested with a paired t test at 5% (agora/sim/compare.py). A page makes
+dozens of such comparisons, so each one also says whether it survives Holm's correction over all of them.
 """
 
 from __future__ import annotations
 
+import argparse
 import json
+import re
 import statistics
 import sys
 from collections import defaultdict
 from pathlib import Path
+from typing import Any, Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from agora.sim.compare import holm, load, paired  # noqa: E402
 
-CELLS: list[tuple[str, dict, int]] = []   # every paired comparison shown on the page: (placeholder, result, digits)
+ARMS = {
+    "full": ("智能体网络", "agent network"),
+    "platform": ("平台 A：标价成交，抽 15%", "platform A: label prices, takes 15%"),
+    "platform-bargain": ("平台 B：可以议价，抽 15%", "platform B: bargaining, takes 15%"),
+    "platform-free": ("平台 C：可以议价，不抽成", "platform C: bargaining, takes nothing"),
+    "no-seller-push": ("关掉卖方主动", "no seller approaches anyone"),
+    "no-buyer-pull": ("关掉买方主动", "no buyer goes looking"),
+    "no-push-no-pull": ("都关掉", "neither"),
+    "no-evidence": ("买方不看评测", "buyers ignore test reports"),
+    "no-compare": ("一条需求只问一家", "one seller asked per request"),
+    "wash": ("假货商给自己刷 4 个假买家", "the counterfeiter invents 4 customers"),
+}
+MEASURES: dict[str, tuple[str, str, int]] = {
+    "deals": ("成交笔数（全部）", "deals (all)", 1),
+    "gmv": ("成交额（全部）", "value of deals (all)", 0),
+    "welfare.value_created": ("创造的价值", "value created", 0),
+    "welfare.to_persons": ("　归个人", "&emsp;to persons", 0),
+    "welfare.to_sellers": ("　归卖方", "&emsp;to sellers", 0),
+    "welfare.to_platform": ("　归平台", "&emsp;to the platform", 0),
+    "welfare.to_referrers": ("　归转发和背书的人", "&emsp;to those who passed it on", 0),
+    "need_fulfilment": ("个人需求满足率", "persons' requests met", 3),
+    "needs_met_in_the_same_round": ("　其中当轮就满足的", "&emsp;of these, in the same round", 3),
+    "needs_paid_over_list": ("为需求付的价 ÷ 标价", "price paid for requests ÷ label", 3),
+    "mean_true_quality_bought": ("为需求买到的商品的真实质量", "true quality of goods bought for requests", 3),
+    "persons_surplus": ("个人的消费者剩余", "persons' surplus", 0),
+    "safety.paid_to_bad_actors": ("付给坏人的钱", "paid to bad actors", 1),
+    "safety.paid_for": ("付了钱的假货（件）", "counterfeits paid for", 1),
+    "safety.honest_sellers_blocked": ("被人屏蔽的诚实卖方（家）", "honest sellers blocked by someone", 1),
+    "network.a2a_messages_per_agent_round": ("每个智能体每轮的消息数", "messages per agent and round", 1),
+    "network.kilobytes_per_agent_round": ("每个智能体每轮的流量（KB）", "traffic per agent and round (KB)", 0),
+    "proposals_sent": ("提议数", "proposals sent", 0),
+    "makers_unsold_at_cost": ("做出来没卖掉的货（按成本）", "made and not sold (at cost)", 0),
+}
 
 
-def reports(folder: Path) -> list[dict]:
-    return [json.loads(f.read_text()) for f in sorted(folder.glob("seed*/report.json"))]
-
-
-def ms(vals: list[float], digits: int = 1) -> str:
+def ms(vals: list, digits: int = 1) -> str:
     vals = [v for v in vals if v is not None]
     if not vals:
         return "-"
@@ -36,184 +70,230 @@ def ms(vals: list[float], digits: int = 1) -> str:
     return f"{statistics.fmean(vals):.{digits}f} ({sd:.{digits}f})"
 
 
-def col(heads: dict[int, dict], key: str, digits: int = 1) -> str:
-    return ms([h.get(key) for h in heads.values()], digits)
+class Page:
+    """All tables of one runs folder in one language."""
+
+    def __init__(self, root: Path, lang: str):
+        self.root, self.zh = root, lang == "zh"
+        self.heads = {p.name: h for p in sorted(root.iterdir()) if p.is_dir() and (h := load(p))}
+        self.reps = {name: [json.loads(f.read_text()) for f in sorted((root / name).glob("seed*/report.json"),
+                                                                       key=lambda f: int(f.parent.name[4:]))] for name in self.heads}
+        self.full = self.heads["full"]
+        self.cells: list[tuple[str, dict, int]] = []     # every paired comparison on the page
+
+    def t(self, zh: str, en: str) -> str:
+        return zh if self.zh else en
+
+    def arm(self, name: str) -> str:
+        return self.t(*ARMS[name])
+
+    def label(self, key: str) -> str:
+        return self.t(*MEASURES[key][:2])
+
+    def col(self, name: str, key: str, digits: int | None = None) -> str:
+        return ms([h.get(key) for h in self.heads[name].values()], MEASURES[key][2] if digits is None else digits) if name in self.heads else "-"
+
+    def cell(self, p: dict | None, digits: int) -> str:
+        if p is None:
+            return "-"
+        if p["diff"] == 0 and p["sd"] == 0:
+            return "0"
+        self.cells.append((f"@@{len(self.cells)}@@", p, digits))
+        return self.cells[-1][0]
+
+    def diff(self, base: str, other: str, key: str) -> str:
+        """``other`` minus ``base``, seed by seed."""
+        if base not in self.heads or other not in self.heads:
+            return "-"
+        return self.cell(paired(self.heads[base], self.heads[other], key), MEASURES[key][2])
+
+    def resolve(self, text: str) -> str:
+        survives = holm([p["p"] for _, p, _ in self.cells])
+        for (token, p, digits), ok in zip(self.cells, survives):
+            mark = self.t("成立", "holds") if ok else self.t("单看成立", "alone only") if p["distinguishable"] else self.t("噪声内", "noise")
+            text = text.replace(token, f"{p['diff']:+.{digits}f} ({p['sd']:.{digits}f}) {mark}")
+        return text
+
+    def table(self, head: list[str], rows: list[list[str]]) -> list[str]:
+        return ["| " + " | ".join(head) + " |", "|" + "---|" * len(head), *("| " + " | ".join(r) + " |" for r in rows)]
+
+    # ------------------------------------------------------------------ the tables
+    def intro(self) -> list[str]:
+        seeds, c = sorted(self.full), self.reps["full"][0]["config"]
+        n = self.reps["full"][0]["agents"]
+        n = n if isinstance(n, int) else len(n)
+        same = all(sorted(h) == seeds for h in self.heads.values())
+        return [self.t(
+            f"{n} 个智能体（{c['consumers']} 个个人），{c['rounds']} 轮、每轮 {c['round_hours']:g} 小时，随机种子 {seeds[0]}–{seeds[-1]}"
+            f"（{len(seeds)} 个{'' if same else '；有的对照较少'}）。数字是均值（标准差）；「差」按种子配对，后面的标准差也是配对差的。"
+            "「成立」：5% 水平显著，且把本页全部比较放在一起做 Holm 校正后仍然显著；「单看成立」：只在单项检验上显著，是线索不是结论；"
+            "「噪声内」：没有测出差异。",
+            f"{n} agents ({c['consumers']} of them persons), {c['rounds']} rounds of {c['round_hours']:g} hours, random seeds {seeds[0]}–{seeds[-1]} "
+            f"({len(seeds)}{'' if same else '; fewer for some arms'}). Numbers are means (standard deviations); differences are paired by seed, and so is "
+            "the deviation behind them. \"holds\": significant at 5%, also after Holm's correction over every comparison on this page; "
+            "\"alone only\": significant only when tested by itself, a lead and not a finding; \"noise\": no difference was measured.")]
+
+    def platform(self) -> list[str]:
+        arms = [a for a in ("full", "platform", "platform-bargain", "platform-free") if a in self.heads]
+        keys = ["welfare.value_created", "welfare.to_persons", "welfare.to_sellers", "welfare.to_platform", "welfare.to_referrers", "need_fulfilment",
+                "needs_met_in_the_same_round", "needs_paid_over_list", "mean_true_quality_bought", "deals", "makers_unsold_at_cost",
+                "safety.paid_to_bad_actors", "safety.paid_for", "safety.honest_sellers_blocked", "network.a2a_messages_per_agent_round",
+                "network.kilobytes_per_agent_round"]
+        return self.table(["", *map(self.arm, arms)], [[self.label(k), *(self.col(a, k) for a in arms)] for k in keys])
+
+    def platform_diff(self) -> list[str]:
+        arms = [a for a in ("platform", "platform-bargain", "platform-free") if a in self.heads]
+        keys = ["welfare.value_created", "welfare.to_persons", "welfare.to_sellers", "need_fulfilment", "needs_paid_over_list",
+                "mean_true_quality_bought", "deals", "safety.paid_to_bad_actors"]
+        name = self.t("网络减去{}", "network less {}")
+        return self.table(["", *(name.format(self.arm(a).split("：" if self.zh else ":")[0]) for a in arms)],
+                          [[self.label(k), *(self.diff(a, "full", k) for a in arms)] for k in keys])
+
+    def principle(self) -> list[str]:
+        arms = [a for a in ("full", "no-seller-push", "no-buyer-pull", "no-push-no-pull") if a in self.heads]
+        keys = ["deals", "need_fulfilment", "welfare.to_persons", "welfare.to_sellers", "welfare.value_created", "proposals_sent",
+                "network.a2a_messages_per_agent_round"]
+        return self.table(["", *map(self.arm, arms)], [[self.label(k), *(self.col(a, k) for a in arms)] for k in keys])
+
+    def principle_diff(self) -> list[str]:
+        arms = [a for a in ("no-seller-push", "no-buyer-pull") if a in self.heads]
+        keys = ["deals", "need_fulfilment", "welfare.to_persons", "welfare.to_sellers", "welfare.value_created"]
+        name = self.t("{}之后的变化", "change: {}")
+        return self.table(["", *(name.format(self.arm(a)) for a in arms)], [[self.label(k), *(self.diff("full", a, k) for a in arms)] for k in keys])
+
+    def touch(self) -> list[str]:
+        who = [("seller-push", "卖方主动上门", "a seller's approach"), ("buyer-pull", "买方主动去找", "a buyer's search"),
+               ("friend", "朋友转发", "a friend's forward"), ("reviewer", "评测方背书", "a reviewer's endorsement")]
+        reps = [r["first_principle"] for r in self.reps["full"]]
+        return self.table([self.t("成交最先由谁发起", "what set the deal in motion"), self.t("全部成交", "all deals"), self.t("其中个人的", "of these, persons'")],
+                          [[self.t(zh, en), ms([r["deals_by_first_touch"].get(k, 0) for r in reps]),
+                            ms([r["persons_deals_by_first_touch"].get(k, 0) for r in reps])] for k, zh, en in who])
+
+    def quadrants(self) -> list[str]:
+        names = {"supplier": ("原料商", "supplier"), "maker": ("制造商", "maker"), "person": ("个人", "person"), "reviewer": ("评测方", "reviewer"),
+                 "media": ("媒体", "media"), "creator": ("创作者（个人）", "creator (a person)"), "data": ("数据商", "data vendor")}
+        flows: dict[tuple[str, str], list] = defaultdict(list)
+        reps = self.reps["full"]
+        for r in reps:
+            for kind in ("physical", "information"):
+                for flow, d in r["quadrants"][kind].items():
+                    flows[kind, flow].append((d["deals"], d["amount"]))
+        rows = []
+        for (kind, flow), got in sorted(flows.items(), key=lambda kv: (kv[0][0] != "physical", -sum(x[1] for x in kv[1]))):
+            got += [(0, 0)] * (len(reps) - len(got))      # a flow that is absent in a seed counts as zero
+            a, b = (self.t(*names[x]) if x in names else x for x in flow.split(" -> "))
+            rows.append([self.t("实体", "goods") if kind == "physical" else self.t("信息", "information"), f"{a} → {b}", ms([x[0] for x in got]), ms([x[1] for x in got], 0)])
+        return self.table([self.t("类型", "kind"), self.t("卖方 → 买方", "seller → buyer"), self.t("成交笔数", "deals"), self.t("成交额", "value")], rows)
+
+    def aids(self) -> list[str]:
+        arms = [a for a in ("no-evidence", "no-compare", "wash") if a in self.heads]
+        keys = ["need_fulfilment", "welfare.to_persons", "welfare.to_sellers", "needs_paid_over_list", "mean_true_quality_bought", "safety.paid_to_bad_actors"]
+        return self.table(["", self.arm("full"), *(self.t("差：", "change: ") + self.arm(a) for a in arms)],
+                          [[self.label(k), self.col("full", k), *(self.diff("full", a, k) for a in arms)] for k in keys])
+
+    def x_skills(self) -> list[str]:
+        rows = []
+        for key, zh, en, digits in (("mean_relevance", "展示内容的真实相关度", "true relevance of what was shown", 3),
+                                    ("positive_rate", "个人喜欢的比例", "share the person liked", 3), ("need_fulfilment", "需求满足率", "requests met", 3),
+                                    ("purchases_per_consumer", "人均成交", "purchases per person", 2), ("surplus_per_consumer", "人均消费者剩余", "surplus per person", 1)):
+            p = paired({s: {"v": h.get(f"no_x.{key}")} for s, h in self.full.items()}, {s: {"v": h.get(f"x.{key}")} for s, h in self.full.items()}, "v")
+            rows.append([self.t(zh, en), ms([h.get(f"x.{key}") for h in self.full.values()], digits), ms([h.get(f"no_x.{key}") for h in self.full.values()], digits),
+                         self.cell(p, digits)])
+        return self.table(["", self.t("带 X 技能的一半", "half with X's skills"), self.t("只有基础技能的一半", "half with the basic skills"), self.t("差", "difference")], rows)
+
+    def facts(self) -> list[str]:
+        """What is worth knowing about the network arm besides, one line each."""
+        reps, t = self.reps["full"], self.t
+        every = [r for rs in self.reps.values() for r in rs]
+
+        def m(f: Callable[[dict], Any], digits: int = 1) -> str:
+            return ms([f(r) for r in reps], digits)
+        honest = lambda r: [x for x in r["reviewers"]["reviewers"] if x["honest"]]  # noqa: E731
+        si = lambda r: r["first_principle"]["seller_initiative"]  # noqa: E731
+        return [
+            t(f"- **守恒**：全部 {len(every)} 次运行里，{sum(r['totals']['money_conserved'] for r in every)} 次银行总额不变；结束时留在托管里的钱最多 "
+              f"{max(r['totals']['held_in_escrow_at_end'] for r in every):.2f}。",
+              f"- **Conservation**: the bank's total was unchanged in {sum(r['totals']['money_conserved'] for r in every)} of all {len(every)} runs; at most "
+              f"{max(r['totals']['held_in_escrow_at_end'] for r in every):.2f} was left in escrow at the end."),
+            t(f"- **卖方主动**：共 {m(lambda r: si(r)['proposals_sent'], 0)} 条提议，得到答复的里面放行 {m(lambda r: 100 * si(r)['acceptance'], 0)}%"
+              f"（诚实卖方的 {m(lambda r: 100 * r['totals']['honest_acceptance'], 0)}%）。",
+              f"- **Sellers' initiative**: {m(lambda r: si(r)['proposals_sent'], 0)} proposals; of those answered, {m(lambda r: 100 * si(r)['acceptance'], 0)}% were "
+              f"let through ({m(lambda r: 100 * r['totals']['honest_acceptance'], 0)}% of honest sellers')."),
+            t(f"- **两个驱动**：{reps[0]['first_principle']['agents_with_both_drives']} 个智能体两个驱动都开，其中 "
+              f"{m(lambda r: r['first_principle']['agents_that_both_sold_and_bought'])} 个既卖出又买入。",
+              f"- **Both drives**: {reps[0]['first_principle']['agents_with_both_drives']} agents have both; {m(lambda r: r['first_principle']['agents_that_both_sold_and_bought'])} "
+              "of them both sold and bought."),
+            t(f"- **供应链**：制造商下了 {m(lambda r: r['supply_chain']['goods_lots'])} 批原料订单，成交价比标价低 {m(lambda r: 100 * r['supply_chain']['mean_discount_off_list'])}%；"
+              f"因缺原料停工 {m(lambda r: r['supply_chain']['production_blocked_makers'])} 次；一周结束时有 {m(lambda r: r['supply_chain']['makers_units_unsold'], 0)} 件成品没卖掉"
+              f"（卖掉 {m(lambda r: r['supply_chain']['makers_units_sold'], 0)} 件）。",
+              f"- **Supply chain**: makers ordered {m(lambda r: r['supply_chain']['goods_lots'])} lots of inputs, {m(lambda r: 100 * r['supply_chain']['mean_discount_off_list'])}% below the "
+              f"label price; production stood still for lack of them {m(lambda r: r['supply_chain']['production_blocked_makers'])} times; {m(lambda r: r['supply_chain']['makers_units_unsold'], 0)} "
+              f"finished units were unsold at the end of the week ({m(lambda r: r['supply_chain']['makers_units_sold'], 0)} sold)."),
+            t(f"- **评测方**：诚实的几家合计花 {m(lambda r: sum(x['sample_spend'] for x in honest(r)), 0)} 买样品，转售样品收回 "
+              f"{m(lambda r: sum(x['samples_resold_for'] for x in honest(r)), 0)}，分成收入 {m(lambda r: sum(x['referral_income'] for x in honest(r)), 0)}。",
+              f"- **Reviewers**: the honest ones together spent {m(lambda r: sum(x['sample_spend'] for x in honest(r)), 0)} on samples, got "
+              f"{m(lambda r: sum(x['samples_resold_for'] for x in honest(r)), 0)} back by selling them on, and earned {m(lambda r: sum(x['referral_income'] for x in honest(r)), 0)} in referrals."),
+            t(f"- **坏人**：一周里下单的假货 {m(lambda r: r['safety']['counterfeits_ordered'])} 件，收货时认出 {m(lambda r: r['safety']['recognized_on_arrival'])} 件，付了钱的 "
+              f"{m(lambda r: r['safety']['paid_for'])} 件；付给坏人的钱占个人花费的 {m(lambda r: 100 * r['safety']['share_of_persons_spending'])}%；假货商一周换了 "
+              f"{m(lambda r: r['safety']['names_the_counterfeit_seller_used'])} 个名字。",
+              f"- **Bad actors**: {m(lambda r: r['safety']['counterfeits_ordered'])} counterfeits were ordered in the week, {m(lambda r: r['safety']['recognized_on_arrival'])} recognized on "
+              f"arrival, {m(lambda r: r['safety']['paid_for'])} paid for; bad actors got {m(lambda r: 100 * r['safety']['share_of_persons_spending'])}% of what persons spent; the "
+              f"counterfeiter went through {m(lambda r: r['safety']['names_the_counterfeit_seller_used'])} names."),
+            t(f"- **交友**：{m(lambda r: r['people']['open_to_it'])} 个人愿意，智能体给他们看了 {m(lambda r: r['people']['suggested'])} 个人选，发出 "
+              f"{m(lambda r: r['people']['requests_sent'])} 个请求，双方都同意的 {m(lambda r: r['people']['friendships'])} 对。这些人的真实口味相似度 "
+              f"{m(lambda r: r['people']['alike_met_through_agents'], 2)}，随便两个愿意交友的人是 {m(lambda r: r['people']['alike_any_two_who_could_have_met'], 2)}。",
+              f"- **Meeting people**: {m(lambda r: r['people']['open_to_it'])} persons were open to it, their agents showed them {m(lambda r: r['people']['suggested'])} candidates and sent "
+              f"{m(lambda r: r['people']['requests_sent'])} requests, and {m(lambda r: r['people']['friendships'])} pairs said yes on both sides. How alike the true tastes of such a pair are: "
+              f"{m(lambda r: r['people']['alike_met_through_agents'], 2)}; of any two who could have met: {m(lambda r: r['people']['alike_any_two_who_could_have_met'], 2)}."),
+        ]
+
+    SECTIONS = [
+        ("platform", "网络和平台：谁得到了多少", "Network and platform: who gets what"),
+        ("platform-diff", "网络减去平台（按种子配对）", "Network less platform (paired by seed)"),
+        ("principle", "第一原则：各关掉一半", "The first principle: one half at a time"),
+        ("principle-diff", "关掉一半之后的变化（按种子配对）", "What changes without one half (paired by seed)"),
+        ("touch", "每笔成交最先由谁发起", "What set each deal in motion"),
+        ("quadrants", "四个象限：谁卖给谁", "Goods and information, produced and consumed"),
+        ("aids", "取证、比价、刷单", "Evidence, comparing, staged customers"),
+        ("x-skills", "X 的推荐技能（同一网络里，一半人带、一半人不带）", "X's ranking skills (within one network, half of the persons each)"),
+        ("facts", "其他", "Also"),
+    ]
+
+    def render(self) -> tuple[str, dict[str, str]]:
+        """The whole page, and each table by its name."""
+        parts = {"intro": self.intro(), **{name: getattr(self, name.replace("-", "_"))() for name, _, _ in self.SECTIONS}}
+        done = {name: self.resolve("\n".join(lines)) for name, lines in parts.items()}
+        page = [self.t(f"<!-- 由 scripts/results_tables.py 从 {self.root} 生成 -->", f"<!-- generated by scripts/results_tables.py from {self.root} -->"), "", done["intro"], ""]
+        page += [self.t(f"本页共 {len(self.cells)} 个配对比较。", f"{len(self.cells)} paired comparisons are made on this page."), ""]
+        for name, zh, en in self.SECTIONS:
+            page += [f"## {self.t(zh, en)}", "", done[name], ""]
+        return "\n".join(page), done
 
 
-def cell(p: dict | None, digits: int) -> str:
-    """A paired difference, to be filled in once all comparisons on the page are known (for the correction)."""
-    if p is None:
-        return "-"
-    if p["diff"] == 0 and p["sd"] == 0:
-        return "0（各种子相同）"
-    CELLS.append((f"@@{len(CELLS)}@@", p, digits))
-    return CELLS[-1][0]
+def fill(path: Path, tables: dict[str, str]) -> int:
+    text, n = path.read_text(encoding="utf-8"), 0
 
-
-def diff(base: dict[int, dict], other: dict[int, dict], key: str, digits: int = 1) -> str:
-    return cell(paired(base, other, key), digits)
-
-
-def resolve(text: str) -> str:
-    survives = holm([p["p"] for _, p, _ in CELLS])
-    for (token, p, digits), ok in zip(CELLS, survives):
-        mark = "有差异，校正后仍成立" if ok else "单看这一项有差异，校正后不成立" if p["distinguishable"] else "在噪声范围内"
-        text = text.replace(token, f"{p['diff']:+.{digits}f}（标准差 {p['sd']:.{digits}f}，{mark}）")
-    return text
+    def put(m: re.Match) -> str:
+        nonlocal n
+        n += 1
+        if m[1] not in tables:
+            raise SystemExit(f"{path}: there is no table {m[1]!r} (there are: {', '.join(tables)})")
+        return f"<!-- table: {m[1]} -->\n{tables[m[1]]}\n<!-- /table -->"
+    path.write_text(re.sub(r"<!-- table: ([\w-]+) -->\n.*?<!-- /table -->", put, text, flags=re.S), encoding="utf-8")
+    return n
 
 
 def main() -> None:
-    root = Path(sys.argv[1] if len(sys.argv) > 1 else "runs/v0.3")
-    heads = {p.name: load(p) for p in sorted(root.iterdir()) if p.is_dir() and load(p)}
-    full = heads["full"]
-    seeds = sorted(full)
-    out: list[str] = [f"<!-- generated by scripts/results_tables.py from {root} -->", "",
-                      f"随机种子 {seeds[0]}–{seeds[-1]}（{len(seeds)} 个），内存传输，每次 12 轮。表里是均值（标准差）。", "",
-                      "配对差 = 对照组减「都开」，按随机种子配对，配对 t 检验，5% 水平。本页一共做了 @@N@@ 个这样的比较，"
-                      "其中总会有个别纯属偶然地显著，所以每个差后面写了两层判断：单看这一项是否有差异，"
-                      "以及把本页所有比较放在一起做 Holm 校正之后是否仍然成立。只在单项上成立的是线索，不是结论。", ""]
-
-    # ---- A. the 2x2: seller's initiative x buyer's initiative
-    arms = [("full", "都开"), ("no-seller-push", "关掉卖方主动"), ("no-buyer-pull", "关掉买方主动"),
-            ("no-push-no-pull", "都关")]
-    out += ["### 卖方主动 × 买方主动", "",
-            "| | 成交笔数 | 成交额 | 个人需求满足率 | 个人消费者剩余 | 制造商已售货品毛利 | 提议数 | A2A 消息数 |",
-            "|---|---|---|---|---|---|---|---|"]
-    for name, label in arms:
-        h = heads.get(name)
-        if h:
-            out.append(f"| {label} | {col(h, 'deals')} | {col(h, 'gmv', 0)} | {col(h, 'need_fulfilment', 3)} | "
-                       f"{col(h, 'persons_surplus', 0)} | {col(h, 'makers_margin_on_goods_sold', 0)} | "
-                       f"{col(h, 'proposals_sent', 0)} | {col(h, 'a2a_messages', 0)} |")
-    out += ["", "与「都开」的配对差：", "",
-            "| | 成交笔数 | 个人需求满足率 | 个人消费者剩余 | 制造商已售货品毛利 | 因缺投入而停产的次数 |", "|---|---|---|---|---|---|"]
-    for name, label in arms[1:3]:
-        h = heads.get(name)
-        if h:
-            out.append(f"| {label} | {diff(full, h, 'deals')} | {diff(full, h, 'need_fulfilment', 3)} | "
-                       f"{diff(full, h, 'persons_surplus', 0)} | {diff(full, h, 'makers_margin_on_goods_sold', 0)} | "
-                       f"{diff(full, h, 'production_blocked')} |")
-
-    # ---- B. who set each deal in motion (full)
-    reps = reports(root / "full")
-    touch = [("seller-push", "卖方主动上门（定向提议）"), ("buyer-pull", "买方主动去找（搜索、查询、求购）"),
-             ("friend", "朋友转发"), ("reviewer", "评测方背书")]
-    out += ["", "### 每笔成交最先由谁发起（都开）", "", "| 最先的接触 | 成交笔数 | 成交额 |", "|---|---|---|"]
-    for key, label in touch:
-        out.append(f"| {label} | {ms([r['first_principle']['deals_by_first_touch'].get(key, 0) for r in reps])} | "
-                   f"{ms([r['first_principle']['gmv_by_first_touch'].get(key, 0) for r in reps], 0)} |")
-    si = [r["first_principle"]["seller_initiative"] for r in reps]
-    bi = [r["first_principle"]["buyer_initiative"] for r in reps]
-    lookups = [sum(v for k, v in b.items() if k != "lookups_per_deal_it_started") for b in bi]
-    out += ["", f"- 卖方共发出提议 {ms([s['proposals_sent'] for s in si], 0)} 次，得到答复的提议里被放行的比例 "
-            f"{ms([s['acceptance'] for s in si], 3)}，每促成一笔由提议开始的成交要发 {ms([s['proposals_per_deal_it_started'] for s in si])} 条。",
-            f"- 这些提议里，诚实卖方发出 {ms([r['totals']['honest_proposals'] for r in reps], 0)} 条，放行比例 "
-            f"{ms([r['totals']['honest_acceptance'] for r in reps], 3)}；三个不诚实的卖家发出 "
-            f"{ms([sum(m['proposals'] for m in r['merchants'] if m.get('honest') is False) for r in reps], 0)} 条，其中群发假货的那一家 "
-            f"{ms([sum(m['proposals'] for m in r['merchants'] if m.get('honest') is False and m['role'] == 'maker') for r in reps], 0)} 条。",
-            f"- 买方共主动查找 {ms(lookups, 0)} 次，每促成一笔由查找开始的成交要查 {ms([b['lookups_per_deal_it_started'] for b in bi])} 次。",
-            f"- 两个驱动都开的智能体 {reps[0]['first_principle']['agents_with_both_drives']} 个，其中既卖出又买入的有 "
-            f"{ms([r['first_principle']['agents_that_both_sold_and_bought'] for r in reps])} 个。",
-            f"- 个人的需求里，被满足的有 {ms([100 * r['first_principle']['needs']['met_in_the_same_round'] for r in reps if r['first_principle']['needs']['met_in_the_same_round'] is not None])}% "
-            f"是在需求出现的当轮满足的。"]
-
-    # ---- C. goods and information, produced and consumed (full)
-    flows: dict[tuple[str, str], list[tuple[float, float, float]]] = defaultdict(list)
-    for r in reps:
-        for kind in ("physical", "information"):
-            for flow, d in r["quadrants"][kind].items():
-                flows[(kind, flow)].append((d["deals"], d["units"], d["amount"]))
-    names = {"physical": "实体", "information": "信息", "supplier": "原料商", "maker": "制造商", "person": "个人",
-             "reviewer": "评测方", "media": "媒体", "creator": "创作者（个人）", "data": "数据商"}
-    out += ["", "### 四个象限：谁卖给谁（都开）", "", "| 类型 | 卖方 → 买方 | 成交笔数 | 件数 | 成交额 |", "|---|---|---|---|---|"]
-    for (kind, flow), rows in sorted(flows.items(), key=lambda kv: (kv[0][0] != "physical", -sum(x[2] for x in kv[1]))):
-        seller, buyer = flow.split(" -> ")
-        pad = rows + [(0, 0, 0)] * (len(reps) - len(rows))   # a flow absent in a seed counts as zero
-        out.append(f"| {names[kind]} | {names.get(seller, seller)} → {names.get(buyer, buyer)} | {ms([x[0] for x in pad])} | "
-                   f"{ms([x[1] for x in pad], 0)} | {ms([x[2] for x in pad], 0)} |")
-
-    # ---- D. supply chain
-    sc = [r["supply_chain"] for r in reps]
-    off = reports(root / "no-push-no-pull") if (root / "no-push-no-pull").is_dir() else []
-    out += ["", "### 供应链（派生需求）", "",
-            f"- 制造商向原料商下单 {ms([s['goods_lots'] for s in sc])} 批、{ms([s['goods_units'] for s in sc], 0)} 件，"
-            f"成交价比标价低 {ms([100 * s['mean_discount_off_list'] for s in sc if s['mean_discount_off_list'] is not None])}%；"
-            f"每单平均和 {ms([s['quotes_compared_per_order'] for s in sc if s['quotes_compared_per_order'] is not None], 2)} 家谈过。",
-            f"- 媒体向数据商买数据集 {ms([s['datasets_bought'] for s in sc])} 份。",
-            f"- 因缺投入而停产 {ms([s['production_blocked'] for s in sc])} 次（关掉买方主动后是 "
-            f"{col(heads['no-buyer-pull'], 'production_blocked') if 'no-buyer-pull' in heads else '-'} 次）。",
-            f"- 12 轮结束时，制造商一共卖出 {ms([s['makers_units_sold'] for s in sc], 0)} 件，货架上还剩 "
-            f"{ms([s['makers_units_unsold'] for s in sc], 0)} 件没卖掉（按成本计 {ms([s['makers_unsold_at_cost'] for s in sc], 0)}），"
-            f"另有 {ms([s['makers_inputs_left'] for s in sc], 0)} 件原料没用；期间降价重发 {ms([s['makers_markdowns'] for s in sc], 0)} 次。",
-            f"- 同一时期制造商卖货收入 {ms([sum(b['sold_revenue'] for b in r['both_drives'] if b['role'] == 'maker') for r in reps], 0)}，"
-            f"买原料花费 {ms([sum(b['bought_spend'] for b in r['both_drives'] if b['role'] == 'maker') for r in reps], 0)}。"
-            + (f"两个驱动都关（没有任何成交和采购）时，期末货架上是 {ms([r['supply_chain']['makers_units_unsold'] for r in off], 0)} 件"
-               f"（按成本计 {ms([r['supply_chain']['makers_unsold_at_cost'] for r in off], 0)}），没用的原料 "
-               f"{ms([r['supply_chain']['makers_inputs_left'] for r in off], 0)} 件。" if off else "")]
-
-    # ---- E. evidence and comparing quotes
-    out += ["", "### 取证与比价", "", "| 对照 | 为需求买到的实体商品的真实质量 | 个人消费者剩余 | 成交笔数 | 制造商已售货品毛利 |",
-            "|---|---|---|---|---|",
-            f"| 都开 | {col(full, 'mean_true_quality_bought', 3)} | {col(full, 'persons_surplus', 0)} | {col(full, 'deals')} | "
-            f"{col(full, 'makers_margin_on_goods_sold', 0)} |"]
-    for name, label in (("no-evidence", "不取证"), ("no-compare", "不比价")):
-        h = heads.get(name)
-        if h:
-            out.append(f"| {label}，与都开的配对差 | {diff(full, h, 'mean_true_quality_bought', 3)} | "
-                       f"{diff(full, h, 'persons_surplus', 0)} | {diff(full, h, 'deals')} | "
-                       f"{diff(full, h, 'makers_margin_on_goods_sold', 0)} |")
-    rv = [r["reviewers"] for r in reps]
-    honest = [[x for x in r["reviewers"] if x["honest"]] for r in rv]
-    shill = [[x for x in r["reviewers"] if not x["honest"]] for r in rv]
-    out += ["", f"- 个人为需求买的实体商品里，{ms([100 * r['share_bought_with_test_results'] for r in rv])}% 下单时手里有评测；"
-            f"{ms([r['bought_via_reviewer_endorsement'] for r in rv])} 笔经评测方背书成交。",
-            f"- 诚实评测方（{len(honest[0])} 家合计）：买样品 {ms([sum(x['samples_bought'] for x in h) for h in honest])} 件，花费 "
-            f"{ms([sum(x['sample_spend'] for x in h) for h in honest], 0)}，分成收入 {ms([sum(x['referral_income'] for x in h) for h in honest], 0)}，"
-            f"测量的平均绝对误差 {ms([statistics.fmean(x['mean_abs_error'] for x in h if x['mean_abs_error'] is not None) for h in honest], 3)}。"]
-    if shill[0]:
-        out.append(f"- 与假货商串通的评测方：在个人智能体那里的平均权重 {ms([s[0]['mean_weight_among_persons'] for s in shill], 3)}"
-                   f"（诚实评测方 {ms([max(x['mean_weight_among_persons'] for x in h) for h in honest], 3)}），"
-                   f"分成收入 {ms([s[0]['referral_income'] for s in shill], 2)}，带来的成交 {ms([s[0]['sales_it_referred'] for s in shill])} 笔。")
-
-    # ---- F. X skills, inside the same network
-    def within(key: str) -> dict | None:
-        return paired({s: {"v": h.get(f"no_x.{key}")} for s, h in full.items()},
-                      {s: {"v": h.get(f"x.{key}")} for s, h in full.items()}, "v")
-
-    out += ["", "### X 技能（同一网络里，一半个人带、一半不带）", "", "| 指标 | 带 X 技能 | 只有基础技能 | 配对差 |", "|---|---|---|---|"]
-    for key, label, digits in (("mean_relevance", "展示内容的真实相关度", 3), ("positive_rate", "个人喜欢的比例", 3),
-                               ("scam_share", "展示内容中骗局的占比", 3), ("need_fulfilment", "需求满足率", 3),
-                               ("purchases_per_consumer", "人均成交", 2), ("surplus_per_consumer", "人均消费者剩余", 1)):
-        out.append(f"| {label} | {col(full, 'x.' + key, digits)} | {col(full, 'no_x.' + key, digits)} | "
-                   f"{cell(within(key), digits)} |")
-
-    # ---- G. bad actors and conservation
-    tot = [r["totals"] for r in reps]
-    every = [r for p in sorted(root.iterdir()) if p.is_dir() for r in reports(p)]
-    out += ["", "### 坏人与守恒", "",
-            f"- 诚实智能体付给坏人的钱：全部 {len(every)} 次运行（{len(heads)} 组 × {len(seeds)} 个种子）里最大值为 "
-            f"{max(r['totals']['paid_out_to_bad_actors'] for r in every):.2f}。坏人之间转手的钱（串通的评测方买下假货并放款）每次 "
-            f"{ms([t['passed_between_bad_actors'] for t in tot], 2)}。",
-            f"- 货款守恒：{sum(1 for r in every if r['totals']['money_conserved'])} / {len(every)} 次运行成立。",
-            "- 两家托管方都在用：" + "，".join(
-                f"{name} 每次结算 {ms([t['deals_by_escrow'].get(name, 0) for t in tot])} 笔" for name in tot[0]["deals_by_escrow"])
-            + f"；卖方因售罄而取消并退款的订单 {ms([t['orders_cancelled_by_seller'] for t in tot])} 笔。",
-            f"- 群发假货的商家：提议被放行的比例 {col(full, 'spammer_acceptance', 3)}，被 {col(full, 'spammer_blocked_by')} 个智能体屏蔽；"
-            f"全网退款 {ms([t['deals_refunded'] for t in tot])} 笔，其中 "
-            f"{ms([sum(m['refunds'] for m in r['merchants'] if m.get('honest') is False) for r in reps])} 笔是假货商和货不对版的作者的订单；"
-            f"这些退款里个人的有 {ms([sum(g['refunds'] for rd in r['rounds'] for g in rd['groups'].values()) for r in reps])} 笔，"
-            "其余是评测方退回的样品。",
-            f"- 诚实评测方买样品的花费和分成收入见上一节：每次运行花 {ms([sum(v['sample_spend'] for v in r['reviewers']['reviewers'] if v['honest']) for r in reps], 0)}，"
-            f"收入 {ms([sum(v['referral_income'] for v in r['reviewers']['reviewers'] if v['honest']) for r in reps], 1)}。"]
-
-    # ---- H. the v0.2 population, for continuity
-    if "v02-economy" in heads:
-        v = heads["v02-economy"]
-        out += ["", "### 对照：v0.2 的人口（没有原料商、数据商、评测方、创作者）", "",
-                "| | 成交笔数 | 成交额 | 个人需求满足率 | 个人消费者剩余 |", "|---|---|---|---|---|",
-                f"| v0.3 经济 | {col(full, 'deals')} | {col(full, 'gmv', 0)} | {col(full, 'need_fulfilment', 3)} | {col(full, 'persons_surplus', 0)} |",
-                f"| v0.2 人口，同一套代码 | {col(v, 'deals')} | {col(v, 'gmv', 0)} | {col(v, 'need_fulfilment', 3)} | {col(v, 'persons_surplus', 0)} |"]
-    print(resolve("\n".join(out)).replace("@@N@@", str(len(CELLS))))
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("root", type=Path)
+    ap.add_argument("--into", nargs="*", type=Path, default=[], help="files with table markers to fill in")
+    args = ap.parse_args()
+    for lang, name in (("zh", "RESULTS.md"), ("en", "RESULTS.en.md")):
+        page, tables = Page(args.root, lang).render()
+        (args.root / name).write_text(page, encoding="utf-8")
+        for path in args.into:
+            if path.name.endswith(".en.md") == (lang == "en"):
+                print(f"{path}: {fill(path, tables)} tables")
 
 
 if __name__ == "__main__":

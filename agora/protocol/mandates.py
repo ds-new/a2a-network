@@ -17,8 +17,8 @@ The ``vct`` values and constraint type names are AP2's.
 from __future__ import annotations
 
 from .. import clock, ids
-from ..crypto import KeyPair, SignatureError, jws_sign, jws_verify, text_hash
-from .schema import TYP, is_amount, verify_checkout
+from ..crypto import KeyPair, SignatureError, jws_decode_unverified, jws_sign, jws_verify, text_hash
+from .schema import TYP, is_amount, is_money, verify_checkout
 
 VCT_OPEN_CHECKOUT = "mandate.checkout.open.1"
 VCT_CHECKOUT = "mandate.checkout.1"
@@ -34,7 +34,7 @@ def _sign(payload: dict, key: KeyPair) -> str:
     return jws_sign({**payload, "iss": key.did, "jti": ids.new_id()}, key, typ=TYP["mandate"])
 
 
-def _verify(token: str, vct: str, expected_kid: str | None = None) -> dict:
+def _verify(token: str, vct: str, expected_kid: str | None = None, *, any_age: bool = False) -> dict:
     try:
         header, p = jws_verify(token, expected_kid=expected_kid, expected_typ=TYP["mandate"])
     except SignatureError as exc:
@@ -43,7 +43,7 @@ def _verify(token: str, vct: str, expected_kid: str | None = None) -> dict:
         raise MandateError(f"expected {vct}, got {p.get('vct')}")
     if p.get("iss") != header["kid"]:
         raise MandateError("iss is not the signer")
-    if p.get("exp", 0) < clock.now():
+    if p.get("exp", 0) < clock.now() and not any_age:
         raise MandateError(f"{vct} expired")
     return p
 
@@ -86,9 +86,19 @@ def standing_mandates(principal: KeyPair, agent_did: str, *, line_items: list[di
                                  allowed_payees=allowed_payees, ttl_s=ttl_s))
 
 
-def open_mandate_parties(token: str, vct: str) -> tuple[str, str | None]:
-    """(principal DID, agent DID) of a valid open mandate."""
-    p = _verify(token, vct)
+def renewed(token: str, principal: KeyPair, ttl_s: float = 30 * 86400) -> str:
+    """The same open mandate for another term. Only the principal who signed it can do that."""
+    p = jws_decode_unverified(token)[1]
+    if p.get("iss") != principal.did or p.get("vct") not in (VCT_OPEN_CHECKOUT, VCT_OPEN_PAYMENT):
+        raise MandateError("only an open mandate of one's own can be renewed")
+    t = clock.now()
+    return _sign({**{k: v for k, v in p.items() if k not in ("iss", "jti")}, "iat": t, "exp": t + ttl_s}, principal)
+
+
+def open_mandate_parties(token: str, vct: str, *, any_age: bool = False) -> tuple[str, str | None]:
+    """(principal DID, agent DID) of a valid open mandate. ``any_age``: also of one that has run out, for a question
+    about what was done while it was good."""
+    p = _verify(token, vct, any_age=any_age)
     return p["iss"], (p.get("cnf") or {}).get("kid")
 
 
@@ -144,7 +154,7 @@ def verify_payment_chain(open_token: str, closed_token: str, *, spent: float = 0
     agent_did = (op.get("cnf") or {}).get("kid")
     pp = _verify(closed_token, VCT_PAYMENT, expected_kid=agent_did)
     amount = pp["payment_amount"]["amount"]
-    if not is_amount(amount, positive=True):
+    if not is_money(amount):
         # whatever the mandate allows, a payment is a positive amount: a negative one would run backwards
         raise MandateError("a payment must be a positive amount")
     rng = _constraint(op, "payment.amount_range")

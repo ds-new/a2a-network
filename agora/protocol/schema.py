@@ -87,13 +87,23 @@ class ProtocolError(ValueError):
     pass
 
 
+MAX_AMOUNT = 1e12
+
+
 def is_amount(x: Any, *, positive: bool = False) -> bool:
-    """A number that can be money or a price: finite, not negative (and above zero when ``positive``).
+    """A number that can be money or a price: not negative (and above zero when ``positive``), and small enough to be
+    exact to the cent when it is added up.
 
     Everything signed is checked with this before it is used in arithmetic. A negative amount moved
     "from A to B" is a payment from B to A; a referral rate of 580% pays out more than came in."""
-    return (isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+    return (isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) and x <= MAX_AMOUNT
             and (x > 0 if positive else x >= 0))
+
+
+def is_money(x: Any) -> bool:
+    """An amount that can change hands: positive, and a whole number of cents. Half a cent that one side rounds up and
+    the other does not is money made out of nothing, and can be made as often as one likes."""
+    return is_amount(x, positive=True) and x >= 0.01 - 1e-9 and abs(x - round(x, 2)) <= 1e-9 * max(1.0, x)
 
 
 def is_count(x: Any, least: int = 1) -> bool:
@@ -164,10 +174,10 @@ def check_checkout(p: dict) -> dict:
     fee = ship.get("fee", 0.0) if isinstance(ship, dict) else 0.0
     try:
         bad = (not isinstance(items, list) or not items or not isinstance(total, dict) or not isinstance(ref, dict)
-               or not (ship is None or isinstance(ship, dict))
+               or not (ship is None or (isinstance(ship, dict) and isinstance(ship.get("carrier", ""), (str, type(None)))))
                or any(not isinstance(i, dict) or not is_count(i.get("quantity")) or i["quantity"] > MAX_QUANTITY
                       or not is_amount(i.get("unitPrice")) or i.get("kind") not in (PHYSICAL, INFORMATION) for i in items)
-               or not is_amount(total.get("amount"), positive=True) or not isinstance(total.get("currency"), str)
+               or not is_money(total.get("amount")) or not isinstance(total.get("currency"), str)
                or not is_amount(fee)
                or abs(sum(i["unitPrice"] * i["quantity"] for i in items) + fee - total["amount"]) > 0.005 * len(items) + 0.005
                or not _referral_ok(ref, False) or not isinstance(ref.get("chain"), list)
@@ -394,7 +404,8 @@ def verify_intent(token: str) -> dict:
 
 def make_checkout(key: KeyPair, *, buyer: str, offer: dict, quantity: int, unit_price: float, escrow: str,
                   referral_chain: list[str], region: str | None, round_idx: int, ttl_s: float = 3600,
-                  pay_to: str | None = None) -> str:
+                  pay_to: str | None = None, carrier: str | None = None) -> str:
+    """``carrier``: whose word counts for whether the goods arrived, and whether they came back."""
     t = clock.now()
     ship_fee = 0.0
     unit_price = round(unit_price, 2)   # the total is made of the unit price as it is written in the checkout
@@ -403,7 +414,7 @@ def make_checkout(key: KeyPair, *, buyer: str, offer: dict, quantity: int, unit_
         "type": "agora.checkout", "checkoutId": ids.new_id(), "merchant": key.did, "buyer": buyer,
         "lineItems": [{"offerId": offer["offerId"], "title": offer["title"], "category": offer["category"],
                        "kind": offer["kind"], "quantity": quantity, "unitPrice": unit_price}],
-        "shipping": ({"region": region, "days": offer["shipping"]["days"], "fee": ship_fee}
+        "shipping": ({"region": region, "days": offer["shipping"]["days"], "fee": ship_fee, "carrier": carrier}
                      if offer["kind"] == PHYSICAL else None),
         "total": {"amount": round(subtotal + ship_fee, 2), "currency": offer["price"]["currency"]},
         "escrow": escrow, "referral": {"bps": offer["referral"]["bps"], "chain": list(referral_chain)},

@@ -89,6 +89,7 @@ class Listing:
     ttl_hours: float | None = None   # how long the offer stays valid (default: 48h information, 7 days goods)
     # ground truth for the simulation only; never serialized into any message
     quality: float = 0.7
+    look: float = 0.65               # how good the listing looks to somebody who has not held the thing in their hands
     honest: bool = True
     bait_content: str | None = None  # what a bait-and-switch producer actually delivers
 
@@ -508,7 +509,8 @@ class MerchantAgent(AgoraAgent):
         offer = neg["offer"]
         token = make_checkout(self.key, buyer=neg["buyer"], offer=offer, quantity=neg["qty"], unit_price=price,
                               escrow=neg["escrow"].did, referral_chain=neg["chain"], region=neg["region"],
-                              round_idx=neg["round"], pay_to=self.payout)
+                              round_idx=neg["round"], pay_to=self.payout,
+                              carrier=self.logistics.did if self.logistics is not None else None)
         neg["checkout"] = token
         neg["at"] = clock.now()   # a negotiation is as old as its latest quote
         return reply({"type": "agora.quote", "checkout": token, "unitPrice": round(price, 2), "round": neg["round"],
@@ -771,34 +773,51 @@ class MerchantAgent(AgoraAgent):
         self.metrics.inc("units_sold", order["qty"])
         self.metrics.inc("revenue_gross", co["total"]["amount"])
 
-    async def _fill_order(self, eid: str, *, only_if_shipped: bool = False) -> bool:
+    async def _fill_order(self, eid: str) -> None:
         """Have the goods of a taken order shipped, or make its content. Afterwards the order is filled, or it
-        is undone and the buyer has its money back (the carrier said no), or it stays as it is (the carrier did
-        not answer: the parcel may be on its way, and asking again never sends a second one).
-
-        ``only_if_shipped``: only find out whether it went out. Returns whether that is known now."""
+        is undone and the buyer has its money back (the carrier will not take it), or it stays as it is (the carrier
+        did not answer: the parcel may be on its way, and asking again never sends a second one)."""
         order = self._orders[eid]
         if order["fulfil"] is not None or order.get("busy"):
-            return False
+            return
         order["busy"] = True
         try:
             listing = self.listings.get(order["sku"])
             if listing is None:
                 raise Refused("this seller no longer has the item")
-            fulfil = await self.fulfil(listing, order["checkout"], eid, only_if_shipped=only_if_shipped)
+            self._filled(eid, await self.fulfil(listing, order["checkout"], eid))
         except Refused:
-            self.note("order_undone", {"id": eid})
-            self.order_undone(eid)
-            if order["escrow"] in self.escrows:
+            if await self._call_off(eid) and order["escrow"] in self.escrows:
                 await self._cancel_escrow(self.escrows[order["escrow"]], eid, "could not ship")
-            return True
         except Exception:  # noqa: BLE001
             self.metrics.inc("shipping_unanswered")
-            return False
         finally:
             order.pop("busy", None)
-        if fulfil is None:
-            return True
+
+    async def _call_off(self, eid: str) -> bool:
+        """This order will not be shipped any more. The carrier has to confirm that: a shipping order it never
+        answered may be late and not lost, and its "no" to the second one says nothing about the first. Returns
+        whether the order is off; if the parcel turns out to be on its way, the order is filled instead."""
+        order = self._orders[eid]
+        if jws_decode_unverified(order["checkout"])[1]["lineItems"][0]["kind"] == PHYSICAL:
+            what = sign_instruction(self.key, {"type": "agora.call-off", "checkout": order["checkout"]})
+            try:
+                d = self.status_data(await self.send(self.logistics.rpc_url, {"type": "agora.call-off", "order": what})) or {}
+            except Exception:  # noqa: BLE001
+                d = {}
+            if eid not in self._orders or order["fulfil"] is not None:
+                return False
+            if d.get("type") == "agora.delivery":
+                self._filled(eid, {"type": "agora.fulfilment", "kind": PHYSICAL, "delivery": d["delivery"]})
+                return False
+            if d.get("type") != "agora.delivery.none":
+                self.metrics.inc("shipping_unanswered")
+                return False
+        self.note("order_undone", {"id": eid})
+        self.order_undone(eid)
+        return True
+
+    def _filled(self, eid: str, fulfil: dict) -> None:
         self.note("order_filled", {"id": eid, "fulfil": fulfil})
         self.order_filled(eid, fulfil)
         if len(self._orders) > 5000:   # remember recent orders only, and every order that is not paid out yet
@@ -806,20 +825,15 @@ class MerchantAgent(AgoraAgent):
                 if self._orders[old]["fulfil"] is not None and old not in self.unsettled:
                     del self._orders[old]
             self._filled_quotes = {q: e for q, e in self._filled_quotes.items() if e in self._orders}
-        return True
 
     async def _finish_order(self, eid: str) -> None:
-        """An order was taken and something came between: see it through. If it was shipped, its receipt is all
-        that is missing. If not, it is shipped now, provided the escrow holds the money and will go on holding
-        it long enough; otherwise it is called off."""
+        """An order was taken and something came between: see it through. If the escrow holds the money and will go
+        on holding it long enough, it is shipped now (or was shipped before, and what is missing is the receipt).
+        Otherwise it is called off, unless the parcel is on its way already."""
         order = self._orders.get(eid)
         escrow = self.escrows.get(order["escrow"]) if order else None
         if order is None or order["fulfil"] is not None or order.get("busy") or escrow is None:
             return
-        listing = self.listings.get(order["sku"])
-        if listing is not None and listing.kind == PHYSICAL:
-            if not await self._fill_order(eid, only_if_shipped=True) or eid not in self._orders or order["fulfil"] is not None:
-                return
         try:
             st = self.status_data(await self.send(escrow.rpc_url, {"type": "agora.escrow.status", "escrowId": eid}),
                                   "agora.escrow.status")
@@ -830,10 +844,12 @@ class MerchantAgent(AgoraAgent):
         if st["status"] == "released" or (st["status"] == "funded" and clock.now() < st.get("reclaimableAt", 0.0) - 1800):
             await self._fill_order(eid)
             return
-        self.note("order_undone", {"id": eid})
-        self.order_undone(eid)
-        if st["status"] == "funded":
-            await self._cancel_escrow(escrow, eid, "too late to deliver")
+        order["busy"] = True
+        try:
+            if await self._call_off(eid) and st["status"] == "funded":
+                await self._cancel_escrow(escrow, eid, "too late to deliver")
+        finally:
+            order.pop("busy", None)
 
     async def _hand_over(self, eid: str, asker: str, handle) -> dict | None:
         """Give the buyer of a filled order what it bought. First the escrow gets the proof of delivery:
@@ -854,21 +870,16 @@ class MerchantAgent(AgoraAgent):
                               artifacts=[make_artifact([data_part(order["fulfil"])], name="fulfilment")])
         return None
 
-    async def fulfil(self, listing: Listing, checkout_token: str, eid: str, *, only_if_shipped: bool = False) -> dict | None:
+    async def fulfil(self, listing: Listing, checkout_token: str, eid: str) -> dict:
         """Hand the goods to the carrier (or make the content) and return the proof. Raises Refused if the
-        carrier will not take them; any other exception means we do not know. ``only_if_shipped``: None if
-        they were not shipped before."""
+        carrier will not take them; any other exception means we do not know."""
         co = jws_decode_unverified(checkout_token)[1]   # our own, checked when the order was taken
         if listing.kind == PHYSICAL:
             order = {"type": "agora.ship-order", "checkout": checkout_token, "escrowId": eid}
-            if only_if_shipped:
-                order["onlyIfShipped"] = True
             res = await self.send(self.logistics.rpc_url, {"type": "agora.ship", "order": sign_instruction(self.key, order)})
             d = self.status_data(res) or {}
             if d.get("type") == "agora.delivery":
                 return {"type": "agora.fulfilment", "kind": PHYSICAL, "delivery": d["delivery"]}
-            if d.get("type") == "agora.delivery.none" and only_if_shipped:
-                return None
             if d.get("type") == "agora.error":
                 raise Refused(str(d.get("error")))
             raise ProtocolError("the carrier's answer makes no sense")
@@ -943,6 +954,8 @@ class MerchantAgent(AgoraAgent):
         elif u["claimableAt"] is None:
             if await self._note_delivery(eid) and eid in self._orders:
                 self._orders[eid]["noted"] = True
+        elif isinstance(o.get("claimableAt"), (int, float)) and o["claimableAt"] > max(u["claimableAt"], clock.now()):
+            u["claimableAt"] = o["claimableAt"]      # the buyer is sending it back: the escrow waits for the parcel
         elif status == "funded" and clock.now() >= u["claimableAt"]:
             instr = sign_instruction(self.key, {"type": "agora.claim", "escrowId": eid})
             st = self.status_data(await self.send(escrow.rpc_url, {"type": "agora.escrow.claim", "instruction": instr}),
@@ -955,26 +968,33 @@ class MerchantAgent(AgoraAgent):
 
     async def _close_order(self, eid: str, token) -> None:
         """An order of ours is settled: keep the record, and take the goods back if they were returned."""
-        self.unsettled.pop(eid, None)
         try:
             st = verify_settlement(token)
         except Exception:  # noqa: BLE001  settled, but no usable record of how: nothing more to do about it
-            return
-        if st["escrowId"] != eid or st["merchant"] != self.did:
+            st = {}
+        if st.get("escrowId") != eid or st.get("merchant") != self.did:
+            self.unsettled.pop(eid, None)
             return
         await self.ingest([token])
+        order = self._orders.get(eid) or {}
+        listing = self.listings.get(order.get("sku"))
+        back = None
+        if st["status"] == "refunded" and st["reason"] == "returned" and listing is not None and listing.kind == PHYSICAL and not order.get("back"):
+            back = "shelf" if self.resaleable is None or self.resaleable(listing) else "bin"
+        self.note("order_closed", {"id": eid, "back": back})
+        self.order_closed(eid, back)
+
+    def order_closed(self, eid: str, back: str | None) -> None:
+        """Nothing is owed any more. ``back``: the goods came back, and are on the shelf again or in the bin."""
+        self.unsettled.pop(eid, None)
         order = self._orders.get(eid)
-        if st["status"] == "refunded" and st["reason"] == "returned" and order and not order.get("back"):
-            order["back"] = True   # once per order
-            listing = self.listings.get(order.get("sku"))
-            if listing is not None and listing.kind == PHYSICAL:
-                qty = order["qty"]
-                self.sold_units[listing.category] -= qty   # they were not sold after all
-                if self.resaleable is None or self.resaleable(listing):
-                    listing.inventory += qty
-                    self.metrics.inc("units_taken_back", qty)
-                else:
-                    self.metrics.inc("units_written_off", qty)
+        listing = self.listings.get(order["sku"]) if order and back else None
+        if listing is not None:
+            order["back"] = True                       # once per order
+            self.sold_units[listing.category] -= order["qty"]   # they were not sold after all
+            if back == "shelf":
+                listing.inventory += order["qty"]
+            self.metrics.inc("units_taken_back" if back == "shelf" else "units_written_off", order["qty"])
 
     # ------------------------------------------------------------ the producer decides
     def price_for(self, category: str) -> float:

@@ -24,7 +24,7 @@ as a whole made of its week is in the simulation's report.
 from __future__ import annotations
 
 import json
-from collections import OrderedDict, deque
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -39,7 +39,8 @@ class Trajectories:
     def __init__(self, limit: int = 50_000, path: Path | None = None):
         self.limit, self.path = limit, path
         self.records: deque[dict] = deque()
-        self._waiting: OrderedDict[tuple, dict] = OrderedDict()   # (agent, action, target, to) -> the decision it is about
+        self._keys: deque[list[tuple]] = deque()                  # of each record: under which names its decisions wait
+        self._waiting: dict[tuple, dict] = {}                     # (agent, action, target, to) -> the decision it is about
         self.written = 0
 
     def add(self, *, agent: str, drive: str, phase: str | None, messages: list[dict], decisions: list, kept: set[int],
@@ -55,13 +56,15 @@ class Trajectories:
             elif (key := (agent, d.action, d.target, row.get("to"))) not in now:   # said twice, it is done once: the first counts
                 now.add(key)
                 self._waiting[key] = row
-                if len(self._waiting) > self.limit:
-                    self._waiting.popitem(last=False)
             rows.append(row)
         rec = {"id": ids.new_id(), "agent": agent, "drive": drive, "phase": phase, "t": clock.now(), "messages": messages,
                "decisions": rows, "calls": calls, "fallback": fallback}
         self.records.append(rec)
+        self._keys.append([(key, self._waiting[key]) for key in now])
         while len(self.records) > self.limit:
+            for key, row in self._keys.popleft():      # (whatever comes now comes too late for this one)
+                if self._waiting.get(key) is row:
+                    del self._waiting[key]
             self._write([self.records.popleft()])
         return rec
 
@@ -91,6 +94,8 @@ class Trajectories:
         self.path = path or self.path
         self._write(list(self.records))
         self.records.clear()
+        self._keys.clear()
+        self._waiting.clear()
         return self.written
 
 

@@ -76,9 +76,9 @@ def _offer(key):
                       category="coffee", price=10.0, inventory=5, ship_regions=["SG"])[1]
 
 
-def _checkout(key, buyer, escrow, **changes):
+def _checkout(key, buyer, escrow, carrier=None, **changes):
     token = make_checkout(key, buyer=buyer, offer=_offer(key), quantity=1, unit_price=10.0, escrow=escrow,
-                          referral_chain=[], region="SG", round_idx=0)
+                          referral_chain=[], region="SG", round_idx=0, carrier=carrier)
     co = verify_checkout(token)
     co.pop("checkoutId", None)
     for path, value in changes.items():
@@ -146,14 +146,14 @@ def test_what_an_escrow_pays_out_for_an_order_is_what_came_in_for_it():
         # mallory is seller and buyer of her own "order": 10.00, of which 580% goes to her other identity
         seller, sybil = KeyPair.from_seed("mallory-shop"), KeyPair.from_seed("mallory-sybil")
         for bps in (58_000, 10_000, MAX_REFERRAL_BPS + 1):
-            checkout = _checkout(seller, mallory.did, w.escrow.did, referral__bps=bps, referral__chain=[sybil.did])
+            checkout = _checkout(seller, mallory.did, w.escrow.did, w.carrier.did, referral__bps=bps, referral__chain=[sybil.did])
             res = await mallory.send(w.escrow.rpc_url, {
                 "type": "agora.escrow.open", "checkout": checkout, "checkoutMandate": checkout_mandate(mallory.key, checkout),
                 "openCheckoutMandate": mallory.open_checkout})
             assert mallory.status_data(res)["type"] == "agora.error"
         assert w.bank.balances[w.escrow.did] == held and w.bank.balances.get(sybil.did, 0.0) == 0.0
         # at the limit the shares still fit inside the price: the seller gets what is left, nobody else's money moves
-        checkout = _checkout(seller, mallory.did, w.escrow.did, referral__bps=MAX_REFERRAL_BPS, referral__chain=[sybil.did])
+        checkout = _checkout(seller, mallory.did, w.escrow.did, w.carrier.did, referral__bps=MAX_REFERRAL_BPS, referral__chain=[sybil.did])
         opened = mallory.status_data(await mallory.send(w.escrow.rpc_url, {
             "type": "agora.escrow.open", "checkout": checkout, "checkoutMandate": checkout_mandate(mallory.key, checkout),
             "openCheckoutMandate": mallory.open_checkout}))
@@ -205,7 +205,7 @@ def test_a_buyer_cannot_take_the_money_back_in_the_instant_the_seller_delivers(k
         if kind == PHYSICAL:
             assert shelf(shop).inventory == (20 if refunded else 19)
             assert w.carrier.metrics.counters.get("shipments", 0) == (0 if refunded else 1)
-        assert w.escrow.contracts[eid]["status"] == ("refunded" if refunded else "funded")
+        assert w.escrow.contracts[eid]["status"] == ("cancelled" if refunded else "funded")   # (the seller never had it)
         assert (w.escrow.contracts[eid]["delivered_at"] is not None) == got_it
         assert (eid in shop.unsettled) == got_it
     run(scenario)
@@ -373,7 +373,7 @@ def test_a_seller_paid_while_the_buyer_was_away_is_a_closed_purchase(good):
     run(scenario)
 
 
-def test_a_dispute_turned_down_does_not_leave_the_need_waiting_for_ever():
+def test_goods_said_to_go_back_that_never_do_leave_neither_side_waiting_for_ever():
     async def scenario(w):
         shop, other = shop_of(w), shop_of(w, "other")
         alice = w.person("alice", ["coffee"], funds=300.0, compare_quotes=False)
@@ -388,15 +388,17 @@ def test_a_dispute_turned_down_does_not_leave_the_need_waiting_for_ever():
         first = await alice.step()
         (deal,) = first["purchases"]
         (eid,) = alice.open_orders
-        assert deal["status"] == "dispute_rejected" and w.escrow.contracts[eid]["status"] == "funded"
-        # the first seller's money is still its to claim; the need is hers to fill elsewhere meanwhile
+        assert deal["status"] == "returning" and w.escrow.contracts[eid]["status"] == "funded"
+        # the escrow waits for the parcel for a week; the need is hers to fill elsewhere meanwhile
         assert need.status == "open"
         alice.principal.inspect = inspect
         second = await alice.step()
         done = [p for p in second["purchases"] if p["status"] == "completed"]
         assert len(done) == 1 and done[0]["producer"] != deal["producer"] and need.status == "satisfied"
-        clock.get_clock().advance(3 * DAY + 60)
         first_seller = shop if deal["producer"] == shop.did else other
+        clock.get_clock().advance(3 * DAY + 60)
+        assert (await first_seller.step())["claimed"] == 0
+        clock.get_clock().advance(4 * DAY)
         assert (await first_seller.step())["claimed"] == 1
         await alice.step()
         assert alice.open_orders == {} and need.status == "satisfied"

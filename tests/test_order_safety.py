@@ -270,10 +270,10 @@ def test_the_carrier_signs_a_return_only_for_a_parcel_it_delivered_that_came_bac
         order = {"type": "agora.return", "order": sign_instruction(alice.key, {"type": "agora.return-order",
                                                                               "checkout": neg["checkout"]})}
         # she kept the goods: no receipt, so no refund on a return that did not happen
-        assert alice.status_data(await alice.send(w.carrier.rpc_url, order))["type"] == "agora.error"
+        assert alice.status_data(await alice.send(w.carrier.rpc_url, order))["type"] == "agora.return.expected"
         dispute = {"type": "agora.escrow.dispute", "evidence": "",
                    "instruction": sign_instruction(alice.key, {"type": "agora.dispute", "escrowId": eid})}
-        assert alice.status_data(await alice.send(w.escrow.rpc_url, dispute))["type"] == "agora.error"
+        assert alice.status_data(await alice.send(w.escrow.rpc_url, dispute))["type"] == "agora.dispute.noted"
         assert w.escrow.contracts[eid]["status"] == "funded"
         # a checkout this carrier never delivered cannot be "returned" at all
         other = await alice._negotiate(cand(tok), 40.0)
@@ -346,9 +346,10 @@ def test_a_seller_that_goes_silent_cannot_keep_the_money(monkeypatch):
         assert need.is_open()                                                   # and is open again: she can buy elsewhere
         assert w.bank.balances[alice.principal_did] == 300.0 and w.bank.balances[w.escrow.did] == 0.0
         st = verify_settlement(reclaimed[0]["settlement"])
-        assert st["status"] == "refunded" and st["reason"] == "not-delivered"
-        # and it is on the seller's record, for everyone who sees the settlement
-        assert alice.store.merchant_stats(shop.did)["refunds"] == 1 and alice.memory.producers[shop.did]["refunded"] == 1
+        assert st["status"] == "cancelled" and st["reason"] == "not-delivered"
+        # Alice remembers it. It is not on the seller's public record: the seller never put its name to having the
+        # order, and anybody can pay and say so (tests/test_verified_v04.py)
+        assert alice.store.merchant_stats(shop.did)["refunds"] == 0 and alice.memory.producers[shop.did]["refunded"] == 1
     run(scenario)
 
 

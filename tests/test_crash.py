@@ -53,15 +53,23 @@ def test_the_bank_carries_out_each_order_once_and_a_batch_as_a_whole():
         await w.up()
         bank = w.bank
 
-        async def pay(ref, amount, **extra):
+        async def paid(ref, who=alice.key, mandate=None):
+            return alice.status_data(await alice.send(bank.rpc_url, {
+                "type": "agora.paid", "openPaymentMandate": mandate or alice.open_payment,
+                "instruction": sign_instruction(who, {"type": "agora.paid", "reference": ref})}))
+
+        async def pay(ref, amount):
             pm = payment_mandate(alice.key, transaction_id=ref, payee=w.escrow.did, amount=amount, currency="USD",
                                  holder=alice.principal_did)
             return alice.status_data(await alice.send(bank.rpc_url, {
-                "type": "agora.pay", "openPaymentMandate": alice.open_payment, "paymentMandate": pm, "reference": ref, **extra}))
-        assert (await pay("o-1", 30.0, onlyIfPaid=True))["type"] == "agora.payment.none"   # asking moves nothing
+                "type": "agora.pay", "openPaymentMandate": alice.open_payment, "paymentMandate": pm, "reference": ref}))
+        # whether something was paid is a question with a final answer: what was not paid by now never will be
+        assert (await paid("o-0"))["type"] == "agora.payment.none" and bank.balances[alice.principal_did] == 300.0
+        assert "called off" in (await pay("o-0", 30.0))["error"] and (await paid("o-0"))["type"] == "agora.payment.none"
         assert bank.balances[alice.principal_did] == 300.0
         first = await pay("o-1", 30.0)
-        again, asked = await pay("o-1", 30.0), await pay("o-1", 30.0, onlyIfPaid=True)
+        again, asked = await pay("o-1", 30.0), await paid("o-1")
+        assert (await paid("o-1", who=shop.key))["type"] == "agora.error"                    # not a question of others
         assert first["receipt"] == again["receipt"] == asked["receipt"]                     # the same payment, not another
         assert bank.balances[alice.principal_did] == 270.0 and sum(bank.spent.values()) == 30.0
         other = await pay("o-1", 31.0)                                                       # that reference is taken
@@ -159,12 +167,12 @@ def test_a_quote_has_to_be_paid_while_it_is_valid():
         assert done["status"] == "completed" and shelf(shop).inventory == 19
         # opened in time and paid a day later: the price has been free to change since, so the money goes back
         neg = await alice._negotiate(cand(tok), 40.0)
-        real, held = alice._ask_bank, w.bank.balances[alice.principal_did]
+        real, held = alice._pay_for, w.bank.balances[alice.principal_did]
 
         async def late(*a, **kw):
             clock.get_clock().advance(86400.0)
             return await real(*a, **kw)
-        alice._ask_bank = late
+        alice._pay_for = late
         out = await alice._settle(neg)
         assert out["status"] == "fund_refused" and w.bank.balances[alice.principal_did] == held and alice.open_orders == {}
     run(scenario)
@@ -373,7 +381,8 @@ def test_real_processes_killed_while_they_trade_leave_books_that_agree(tmp_path,
 
     def traded(states):   # everyone has what they wanted (on a slow machine that takes longer than on a fast one)
         return ((states["escrow"].get("escrow") or {}).get("released", 0) >= 2
-                and all(n["status"] == "satisfied" for n in states["alice"]["needs"]))
+                and all(n["status"] == "satisfied" for n in states["alice"]["needs"])
+                and any(d["status"] == "completed" for d in states["roaster"]["purchases"]))   # (heard of it, too)
     try:
         states = net.run(until=traded)
     finally:

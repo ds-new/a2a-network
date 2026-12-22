@@ -210,11 +210,17 @@ class LLMBrain:
         if self.log is not None:
             self.log.outcome(agent.did, action, target, what, value, to)
 
-    @staticmethod
-    def _parse(d: dict[str, Any]) -> Decision:
-        args = dict(d["args"]) if isinstance(d.get("args"), dict) else {}
-        if isinstance(d.get("reasons"), (list, tuple)):
-            args["reasons"] = [str(r) for r in d["reasons"]][:8]
+    ARGS = {"need": str, "to": str, "factor": (int, float), "paid": bool}     # all that a model has a say in
+
+    @classmethod
+    def _parse(cls, d: dict[str, Any]) -> Decision:
+        """A decision as the model wrote it, reduced to what a decision consists of. (The code that carries decisions
+        out should not have to expect a list where a name belongs, nor settings the model was never offered.)"""
+        given = d["args"] if isinstance(d.get("args"), dict) else {}
+        args = {k: given[k] for k, kind in cls.ARGS.items() if isinstance(given.get(k), kind)}
+        reasons = d.get("reasons", given.get("reasons"))
+        if isinstance(reasons, (list, tuple)):
+            args["reasons"] = [str(r) for r in reasons][:8]
         target = d.get("target")
         return Decision(action=str(d.get("action", "")), target=target if isinstance(target, str) else None, args=args,
                         reason=str(d.get("reason", ""))[:300])
