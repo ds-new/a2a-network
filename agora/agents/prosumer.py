@@ -108,7 +108,7 @@ class ProsumerAgent(AgoraAgent):
         face._checked_steps = self._checked_steps
         face.ingest = self.ingest                # one intake: each new object reaches both drives' hooks once
         for msg_type, handler in face.handlers.items():
-            if msg_type not in ("agora.gossip", "agora.hello"):
+            if msg_type not in ("agora.gossip", "agora.gossip.push", "agora.hello", "agora.find"):   # (about what both drives carry)
                 self.handlers[msg_type] = handler
 
     def roles(self) -> list[str]:

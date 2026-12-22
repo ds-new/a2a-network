@@ -58,10 +58,13 @@ class Platform:
         self._trained_on = 0
 
     def in_stock(self, offer: dict, quantity: int = 1) -> bool:
-        """It knows what is left on every shelf. (An agent in the network finds that out by asking.)"""
+        """It knows what is left on every shelf, and at which price it is offered now. (An agent in the network finds out
+        by asking.)"""
         m = self.shops.get(offer["producer"])
-        lst = m.listings.get(m.sku_of_offer.get(offer["offerId"], "")) if m is not None else None
-        return lst is not None and (offer["kind"] == INFORMATION or lst.inventory >= quantity)
+        sku = m.sku_of_offer.get(offer["offerId"], "") if m is not None else ""
+        lst = m.listings.get(sku) if sku else None
+        return (lst is not None and m.offer_of_sku[sku][1]["offerId"] == offer["offerId"]
+                and (offer["kind"] == INFORMATION or lst.inventory >= quantity))
 
     def through_us(self, c: Candidate) -> Candidate:
         """Everything bought here is bought through the platform, which is how it gets its commission: as the
@@ -104,10 +107,19 @@ class PlatformBrain(ConsumerRuleBrain):
                     unmet.append(Decision("intent", need.need_id, reason="nobody has it: on the list of things asked for"))
         return unmet
 
+    def _can_have(self, agent, c: Candidate) -> bool:
+        """Is this something new to this person that they could buy? What is not does not take up a place in the feed."""
+        p, o = agent.profile, c.offer
+        return (c.offer_id not in agent.memory.decided and self.platform.in_stock(o) and c.producer not in agent.blocked
+                and o["category"] not in p.dislikes and (p.trade or not o.get("trade"))
+                and (c.kind == INFORMATION or p.region in o["shipping"]["regions"]) and o.get("minQuantity", 1) <= p.max_quantity
+                and o["price"]["amount"] <= p.price_ceiling(c.kind, o["category"]))
+
     async def decide(self, agent, obs: dict):
-        seen = agent.memory.decided
-        found = [c for c in await x_retrieve(agent, None, k=self.feed) + await search_local(agent, None, k=self.feed)
-                 if c.offer_id not in seen and self.platform.in_stock(c.offer)]
+        everything = 10 ** 6
+        found = []
+        for ranked in (await x_retrieve(agent, None, k=everything), await search_local(agent, None, k=everything)):
+            found += [c for c in ranked if self._can_have(agent, c)][:self.feed]
         known = {c.offer_id for c in obs["items"]}
         for c in found:
             if c.offer_id not in known:

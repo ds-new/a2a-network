@@ -38,7 +38,7 @@ from ..a2a.card import skill
 from ..a2a.types import A2AError, TaskState, find_data
 from ..crypto import KeyPair, jws_decode_unverified, text_hash
 from ..mind.brain import Decision, LLMBrain
-from ..mind.consumer_brain import ConsumerRuleBrain
+from ..mind.consumer_brain import UNASKED, ConsumerRuleBrain
 from ..mind.memory import Memory, Recent
 from ..mind.profile import UserProfile
 from ..mind.skills import SkillRegistry
@@ -143,6 +143,7 @@ class ConsumerAgent(AgoraAgent):
         self.on_content = None                    # hook(escrow id, offer, content): paid information that was delivered
         self.open_orders: dict[str, dict] = {}    # escrow id -> an order paid into escrow and not settled yet
         self.unseen: OrderedDict[str, dict] = OrderedDict()   # offer id -> let through, the principal has not looked yet
+        self.strangers_at: deque = deque(maxlen=2000)   # ... and which of these came from strangers
         self.shown_at: deque = deque(maxlen=2000) # when things were put before the principal (for a budget per day)
         self.max_unseen = 300
         self.confirm_within_s = 48 * 3600.0       # no word about goods that arrived: after this long they are taken as good
@@ -292,6 +293,30 @@ class ConsumerAgent(AgoraAgent):
             gone = {n.need_id for n in over}
             self.profile.needs = [n for n in needs if n.need_id not in gone]
 
+    def is_stranger(self, producer: str, price: float = 0.0) -> bool:
+        """Is there nothing but its own word for this producer? We have not bought from it and do not follow it, and
+        no escrow we trust has settled sales for it that were worth more than what it asks now.
+
+        Anyone can have as many names as they like. A limit per producer does not hold somebody who comes under a
+        hundred of them, so what all strangers together can have of our principal's attention, and of the queue
+        for it, is limited too. A history can be bought (being one's own customer costs the escrow's fee), and
+        that is the point: it costs something for every name."""
+        if producer in self.following or (self.memory.producers.get(producer) or {}).get("bought_ok"):
+            return False
+        return self.store.merchant_stats(producer)["gmv"] < max(1.0, price)
+
+    def strangers_left(self, slots: int) -> int:
+        """How many of so many places strangers may take now. Half; with a budget per day, half of the day's. All of
+        them as long as nobody on this market has a history: then everyone is a stranger."""
+        if not any(r["gmv"] > 0 for rows in self.store.records.values() for r in rows.values()):
+            return slots
+        if self.profile.attention_per_day is None:
+            return -(-slots // 2)
+        now = clock.now()
+        while self.strangers_at and self.strangers_at[0] <= now - 86400.0:
+            self.strangers_at.popleft()
+        return max(0, min(slots, -(-self.profile.attention_per_day // 2) - len(self.strangers_at)))
+
     async def refresh_records(self, dids: list[str]) -> None:
         """What do the escrows we pay through say about these sellers? Asked before relying on them, and
         again when the last answer is older than a tick or two."""
@@ -440,7 +465,8 @@ class ConsumerAgent(AgoraAgent):
             return self._feedback_now(producer, oid, "rate-limit")
         if oid in self.memory.decided or any(c.offer_id == oid for c in self.queue):
             return self._feedback_now(producer, oid, "duplicate")
-        if len(self.queue) >= self.max_queue:
+        if len(self.queue) >= self.max_queue or (
+                source == "cold" and len(self.queue) >= self.max_queue // 2 and self.is_stranger(producer, offer["price"]["amount"])):
             return self._feedback_now(producer, oid, "attention-budget")   # more came in than a tick can weigh
         if len(self.daily) > 4096:
             asked = {jws_decode_unverified(n.intent_token)[1]["intentId"] for n in self.profile.open_needs(clock.now()) if n.intent_token}
@@ -541,7 +567,8 @@ class ConsumerAgent(AgoraAgent):
         code = ask.get("code")
         if isinstance(code, str) and self.joined.get(code) == ask["by"] and ask["by"] in self.friends:
             return reply({"type": "agora.friend.ok", "card": self._friends_card()})   # they did not hear the first answer
-        until = self.invites.pop(code, 0.0)     # an invite works once
+        shut_out = ask["by"] in self.blocked or (self.social is not None and ask["by"] in self.social.blocked)
+        until = 0.0 if shut_out or not isinstance(code, str) else self.invites.pop(code, 0.0)     # an invite works once
         if until < clock.now() or not isinstance(ask.get("rpcUrl"), str):
             raise ProtocolError("this invite is unknown, used or expired")
         self.joined[code] = ask["by"]
@@ -866,6 +893,7 @@ class ConsumerAgent(AgoraAgent):
     async def present(self, shown: list[tuple[Candidate, Decision]], report: dict) -> None:
         items = [it for it, _ in shown]
         self.shown_at.extend([clock.now()] * len(shown))
+        self.strangers_at.extend(clock.now() for it, _ in shown if it.source in UNASKED and self.is_stranger(it.producer, it.offer["price"]["amount"]))
         x = self.skills.has("x_rank")
         if x:
             await hydrate(self, items)  # same features at training time as at ranking time

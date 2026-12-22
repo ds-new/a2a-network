@@ -38,6 +38,7 @@ from ..ranking.for_you import DppRerankScorer
 from ..ranking.pipeline import Candidate, CandidatePipeline, Source, TopKScoreSelector
 from ..ranking.retrieval import retrieve, user_vectors
 from ..ranking.simclusters import interested_in, known_for
+from .market import within_reach
 
 ORIGIN = "x-algorithm"
 
@@ -94,7 +95,8 @@ async def x_retrieve(agent, need=None, k: int = 20) -> list[Candidate]:
     now = clock.now()
     pool = [(oid, tok, p) for oid, (tok, p) in agent.store.offers.items()
             if oid not in agent.memory.bought and oid not in agent.memory.unsafe and p["producer"] not in agent.blocked and p["producer"] != agent.did
-            and p["expiresAt"] >= now and (need is None or (p["category"] == need.category and p["kind"] == need.kind))]
+            and p["expiresAt"] >= now and within_reach(agent, p, need)
+            and (need is None or (p["category"] == need.category and p["kind"] == need.kind))]
     if not pool:
         return []
     texts = [need.text] if need is not None else [n.text for n in agent.profile.open_needs()]

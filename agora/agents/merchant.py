@@ -94,6 +94,9 @@ class Listing:
     bait_content: str | None = None  # what a bait-and-switch producer actually delivers
 
 
+MAX_ROUNDS = 20        # quotes in one negotiation
+
+
 SELL_CARD_SKILLS = [
     skill("agora.feed", "Offer feed", "Recent signed offers (physical goods and information)",
           ["catalog", "feed", "information"]),
@@ -589,6 +592,9 @@ class MerchantAgent(AgoraAgent):
         step = self.signed_step(data, "agora.counter")
         neg = self.negotiations[ctx.task["id"]]
         neg["round"] += 1
+        if neg["round"] > MAX_ROUNDS:
+            await self._drop_negotiation(ctx.task["id"], "this has gone on for long enough")
+            return None
         neg["accepted"] = None  # a new quote replaces whatever the buyer had accepted
         action, price = neg["policy"].respond(neg["round"], float(step["price"]))
         await handle.require_input(self._quote(neg, price, final=action != "quote", accepted=action == "accept"))
@@ -800,7 +806,7 @@ class MerchantAgent(AgoraAgent):
         whether the order is off; if the parcel turns out to be on its way, the order is filled instead."""
         order = self._orders[eid]
         if jws_decode_unverified(order["checkout"])[1]["lineItems"][0]["kind"] == PHYSICAL:
-            what = sign_instruction(self.key, {"type": "agora.call-off", "checkout": order["checkout"]})
+            what = sign_instruction(self.key, {"type": "agora.call-off", "checkout": order["checkout"], "escrowId": eid})
             try:
                 d = self.status_data(await self.send(self.logistics.rpc_url, {"type": "agora.call-off", "order": what})) or {}
             except Exception:  # noqa: BLE001

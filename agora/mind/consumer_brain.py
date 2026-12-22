@@ -29,6 +29,8 @@ EXPLAIN = {
     "too-expensive": "above the principal's price ceiling", "attention-budget": "relevant, but attention for this tick is used up",
     "duplicate": "already decided", "min-quantity": "sold only in lots larger than the principal buys",
 }
+# sources of what no friend has sent, no seller we follow, and nobody in answer to a request
+UNASKED = ("cold", "search", "x_retrieve", "feed")
 # when the same offer arrives by several routes, the route kept is the one that carries the most
 # (an endorsement chain, an intent it answers); "review" = endorsed by a reviewer the agent asked
 SOURCE_RANK = {"friend": 0, "review": 1, "intent": 2, "subscribed": 3, "producer-query": 4, "cold": 5,
@@ -219,10 +221,18 @@ class ConsumerRuleBrain:
 
         eligible.sort(key=order_key, reverse=True)
         accepted: set[str] = set()
-        for it in eligible:
-            if len(accepted) < slots - explore:
-                accepted.add(it.offer_id)
-                decisions.append(Decision("accept", it.offer_id, reason=self._accept_reason(agent, it, util, xs)))
+        places = slots - explore
+        alien = {it.offer_id for it in eligible if it.source in UNASKED and agent.is_stranger(it.producer, it.offer["price"]["amount"])}
+        few = agent.strangers_left(places) if len(eligible) > places or prof.attention_per_day is not None else places
+        for round_ in (1, 2):
+            for it in eligible:
+                if len(accepted) < places and it.offer_id not in accepted and (it.offer_id not in alien or few > 0):
+                    few -= it.offer_id in alien
+                    accepted.add(it.offer_id)
+                    decisions.append(Decision("accept", it.offer_id, reason=self._accept_reason(agent, it, util, xs)))
+            if prof.attention_per_day is not None:
+                break                 # what strangers leave free today, somebody known may need later today
+            few = places              # what is not looked at in this tick is lost: strangers can have what is left
         if explore:
             pick_from = sorted(explore_pool, key=lambda it: (xs.get(it.offer_id, {}).get("score", 0.0) if xs
                                                               else util[it.offer_id]), reverse=True)

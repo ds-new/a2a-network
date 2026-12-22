@@ -1,7 +1,8 @@
 """Kill any process of a small market at any moment, restart it, and see whether the books still balance.
 
-    python -m agora.node.crashtest                 # every point of failure there is, about 3 minutes
+    python -m agora.node.crashtest                 # every point of failure there is, about 5 minutes
     python -m agora.node.crashtest --agents maker  # only those of one agent
+    python -m agora.node.crashtest --returns       # the same, and the first parcel the person gets goes back
     python -m agora.node.crashtest --random 200    # 200 runs with two to five faults each, drawn at random
 
 Six agents (bank, carrier, escrow, a wholesaler, a maker that buys its input, a person) trade for a few
@@ -11,6 +12,8 @@ fault, and the faults are gone through one by one:
     before  the process dies when it is about to write entry number k of its log
     after   the process dies right after it wrote entry number k, before it did anything else
     reply   the process handled request number k, and its answer got lost on the way
+    late    request number k did not get there in time: its sender hears nothing, asks again ten minutes later,
+            and then the request arrives after all
 
 The dead agent is down for a while (8 hours, or 40: longer than the escrow waits) and is then built again
 from its directory, by the same code a node uses (``Node.open``). At the end of every run the following must
@@ -48,7 +51,7 @@ from .runtime import Node, Services
 
 NAMES = ("bank", "carrier", "escrow", "farm", "maker", "alice")
 FUNDS = {"farm": 100.0, "maker": 1000.0, "alice": 400.0}
-HOW = ("before", "after", "reply")
+HOW = ("before", "after", "reply", "late")
 
 
 class Killed(BaseException):
@@ -59,7 +62,7 @@ class Killed(BaseException):
 class Fault:
     agent: str
     how: str
-    at: int            # the at-th log entry (before, after) or handled request (reply), counted from 1
+    at: int            # the at-th log entry (before, after) or request (reply, late), counted from 1
     down: int = 1      # for how many ticks the process stays away
 
     def __str__(self) -> str:
@@ -78,6 +81,10 @@ class Wire(MemoryNetwork):
         if host is None or host.dead:
             raise httpx.ConnectError("connection refused", request=request)
         body = request.method == "POST"
+        if body and host.hit("late", host.handled + 1):
+            host.handled += 1
+            self.market.late.append((host, request))
+            raise httpx.ReadTimeout("no answer in time", request=request)
         try:
             response = await super().handle_async_request(request)
             await response.aread()
@@ -91,6 +98,15 @@ class Wire(MemoryNetwork):
             if host.hit("reply", host.handled):
                 raise httpx.ReadError("the answer got lost", request=request)
         return response
+
+    async def deliver(self, host: "Host", request) -> None:
+        """A request that was held up arrives. Nobody is waiting for the answer any more."""
+        if host.dead:
+            return
+        try:
+            await (await super().handle_async_request(request)).aread()
+        except Killed:
+            host.dead = True
 
 
 class Host:
@@ -134,6 +150,9 @@ class Host:
             if f := self.hit("after", self.writes):
                 self.die(f)
         self.node.agent.note = note
+        if self.name == "alice" and m.returns:
+            self.node.agent.principal.inspect = m.look_at
+            self.node.agent.profile.min_trust = 0.0      # one order that came to nothing and one that went back: there is no other maker
         m.wire.register(self.url, self.node.agent.app)
         self.dead = False
         self.starts += 1
@@ -149,10 +168,14 @@ class Host:
 
 
 class Market:
-    def __init__(self, base: Path, *faults: Fault, rounds: int = 0, hours: float = 8.0):
-        self.base, self.faults, self.hours = base, faults, hours
-        self.rounds = rounds or 14 + 8 * max(0, len(faults) - 1)   # every fault can cost the escrow's waiting times
+    def __init__(self, base: Path, *faults: Fault, rounds: int = 0, hours: float = 8.0, returns: bool = False):
+        """``returns``: the person finds that the first thing that arrives is not what was promised, and sends it back."""
+        self.base, self.faults, self.hours, self.returns = base, faults, hours, returns
+        # every fault can cost the escrow's waiting times
+        self.rounds = rounds or 14 + 8 * max(0, len(faults) - 1) + (10 if returns else 0)
         self.round = 0
+        self.late: list[tuple[Host, httpx.Request]] = []
+        self.bad: str | None = None      # the order that goes back
         self.batches: dict[tuple[str, str], int] = {}
         self.wire = Wire(self)
         self.http = self.wire.client()
@@ -204,12 +227,24 @@ class Market:
                                   "max_price": 6.0, "ttl_hours": 400}]}
         return parse_config(d, base_dir=self.base)
 
+    def look_at(self, offer: dict) -> tuple[bool, int]:
+        """What the person makes of a thing. (They remember it, whatever happens to their computer.)"""
+        if offer["kind"] != "physical":
+            return True, 4
+        orders = self.hosts["alice"].node.agent.open_orders
+        order = next((e for e, o in orders.items() if _payload(o["offer"])["offerId"] == offer["offerId"]), None)
+        self.bad = self.bad or order
+        return (False, 1) if order == self.bad else (True, 4)
+
     async def run(self) -> None:
         for h in self.hosts.values():
             await h.boot()
-        for r in range(1, self.rounds + 1):
-            self.round = r
-            clock.get_clock().advance(self.hours * 3600)
+        done = 0
+        while done < self.rounds:
+            self.round += 1
+            held, self.late = self.late, []
+            done += not held                            # (a request that is late is ten minutes late: that round is short)
+            clock.get_clock().advance(600.0 if held else self.hours * 3600)
             for h in self.hosts.values():
                 if h.dead and self.round >= h.back_at:
                     await h.boot()
@@ -220,10 +255,10 @@ class Market:
                         h.node.snapshot_if_due()
                     except Killed:
                         pass
-                    except Exception as exc:  # noqa: BLE001  a tick may fail while somebody is down, as in Node.loop
-                        h.node.tick_errors += 1
-                        if not self.faults:
-                            raise RuntimeError(f"{h.name} failed without a fault") from exc
+                    if h.node.tick_errors and not self.faults:    # (parts of a tick may fail while somebody is down)
+                        raise RuntimeError(f"{h.name} failed without a fault")
+            for host, request in held:
+                await self.wire.deliver(host, request)
         await self.http.aclose()
 
     # ---------------------------------------------------------------- the books
@@ -264,8 +299,12 @@ class Market:
         expect(not farm.unsettled and not maker.seller.unsettled, "a seller still waits for a settlement")
         goods = [c for c in paid if c["co"]["lineItems"][0]["kind"] == "physical"]
         from ..protocol.schema import checkout_hash  # noqa: PLC0415
+        back = [c for c in escrow.contracts.values()
+                if c["status"] == "refunded" and _payload(c["settlement"])["reason"] == "returned"]
+        expect(len(back) == self.returns, f"{len(back)} orders came back instead of {int(self.returns)}")
         parcels = {h for h, p in carrier.shipped.items() if not p.get("never")}
-        expect(parcels == {checkout_hash(c["checkout"]) for c in goods}, f"{len(parcels)} parcels for {len(goods)} paid orders")
+        expect(parcels == {checkout_hash(c["checkout"]) for c in goods + back},
+               f"{len(parcels)} parcels for {len(goods)} paid orders and {len(back)} that came back")
         for name, m, cat in (("farm", farm, "raw:coffee"), ("maker", maker.seller, "coffee")):
             sold = sum(c["co"]["lineItems"][0]["quantity"] for c in goods if c["co"]["merchant"] == m.did)
             made = self.made(name, cat)
@@ -310,8 +349,9 @@ def points(m: Market, agents: tuple[str, ...] = NAMES, how: tuple[str, ...] = HO
     for name in agents:
         h = m.hosts[name]
         for kind in how:
-            out += [Fault(name, kind, k, d) for k in range(1, (h.handled if kind == "reply" else h.writes) + 1)
-                    for d in (down if kind != "reply" else (0,))]
+            asked = kind in ("reply", "late")
+            out += [Fault(name, kind, k, d) for k in range(1, (h.handled if asked else h.writes) + 1)
+                    for d in ((0,) if asked else down)]
     return out
 
 
@@ -327,10 +367,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--how", nargs="*", default=list(HOW), choices=HOW)
     ap.add_argument("--down", nargs="*", type=int, default=[1, 5], help="ticks (of 8 hours) a killed process stays away")
     ap.add_argument("--shard", default="0/1", help="i/n: do every n-th point, starting at i (to split the work)")
+    ap.add_argument("--returns", action="store_true", help="the first parcel the person gets is sent back")
     ap.add_argument("--random", type=int, default=0, metavar="N", help="instead: N runs with two to five faults each")
     args = ap.parse_args(argv)
     logging.disable(logging.WARNING)
-    m, bad = asyncio.run(run_one())
+    m, bad = asyncio.run(run_one(returns=args.returns))
     if bad:
         print("the market does not balance even without a fault:", *bad, sep="\n  ")
         return 1
@@ -340,7 +381,7 @@ def main(argv: list[str] | None = None) -> int:
         todo = [several(m, k) for k in range(args.random)]
     failed = 0
     for faults in todo[i::n]:
-        _, bad = asyncio.run(run_one(*faults))
+        _, bad = asyncio.run(run_one(*faults, returns=args.returns))
         if bad:
             failed += 1
             print("; ".join(map(str, faults)) + ":", *bad, sep="\n    ", flush=True)

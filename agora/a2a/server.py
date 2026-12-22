@@ -114,7 +114,7 @@ class TaskHandle:
         if message is not None:
             message = {**message, "role": Role.AGENT, "taskId": task["id"], "contextId": task["contextId"]}
             status["message"] = message
-            task["history"].append(message)
+            self._server.keep(task, message)
         self._server._set_status(task, status)
         await self._server._publish(
             task["id"], {"statusUpdate": {"taskId": task["id"], "contextId": task["contextId"], "status": status}}
@@ -173,6 +173,8 @@ class A2AServer:
         self.max_tasks = max_tasks
         self.tasks: dict[str, dict] = {}
         self._finished: dict[str, float] = {}   # task id -> when it came to an end, oldest first
+        self._sizes: dict[str, list[int]] = {}  # task id -> how long each message in its history is
+        self.max_history, self.max_history_chars = 60, 400_000
         self._subscribers: dict[str, list[asyncio.Queue]] = {}
         self.app = Starlette(
             routes=[
@@ -182,6 +184,16 @@ class A2AServer:
         )
 
     # ------------------------------------------------------------------ utils
+    def keep(self, task: dict, message: dict) -> None:
+        """Add a message to a task's history. A conversation can be as long as the other side likes, so the oldest
+        messages go when there are too many of them, or when together they are too long."""
+        history = task["history"]
+        history.append(message)
+        size = self._sizes.setdefault(task["id"], [len(json.dumps(m)) for m in history[:-1]])
+        size.append(len(json.dumps(message)))
+        while len(history) > 1 and (len(history) > self.max_history or sum(size) > self.max_history_chars):
+            del history[0], size[0]
+
     def view(self, task: dict, history_length: int | None = None) -> dict:
         out = json.loads(json.dumps(task))  # snapshot, detached from live state
         if history_length is not None:
@@ -197,7 +209,7 @@ class A2AServer:
         status: dict = {"state": state, "timestamp": now_iso()}
         if message is not None:
             status["message"] = {**message, "role": Role.AGENT, "taskId": task_id, "contextId": task["contextId"]}
-            task["history"].append(status["message"])
+            self.keep(task, status["message"])
         self._set_status(task, status)
         await self._publish(task_id, {"statusUpdate": {"taskId": task_id, "contextId": task["contextId"],
                                                        "status": status}})
@@ -207,8 +219,12 @@ class A2AServer:
         if len(self.tasks) < self.max_tasks:
             return
         for tid in list(self._finished)[: max(1, len(self.tasks) - int(0.9 * self.max_tasks))]:
-            self.tasks.pop(tid, None)
-            del self._finished[tid]
+            self._drop(tid)
+
+    def _drop(self, tid: str) -> None:
+        self.tasks.pop(tid, None)
+        self._sizes.pop(tid, None)
+        del self._finished[tid]
 
     def _set_status(self, task: dict, status: dict) -> None:
         task["status"] = status
@@ -220,8 +236,7 @@ class A2AServer:
         old = clock.now() - older_than_s
         gone = [tid for tid, t in self._finished.items() if t < old]
         for tid in gone:
-            self.tasks.pop(tid, None)
-            del self._finished[tid]
+            self._drop(tid)
         return len(gone)
 
     def _readable(self, headers: dict[str, str]):
@@ -347,7 +362,7 @@ class A2AServer:
             context_id = msg.get("contextId") or new_id()
         msg = {**msg, "contextId": context_id}
         if task is not None:
-            task["history"].append(msg)
+            self.keep(task, msg)
         ctx = RequestContext(
             message=msg, context_id=context_id, task=task, extensions=activated, headers=headers,
             configuration=params.get("configuration") or {}, metadata=params.get("metadata") or {},

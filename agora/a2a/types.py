@@ -63,10 +63,12 @@ class A2AError(Exception):
         return err
 
     @staticmethod
-    def from_json(err: dict) -> "A2AError":
-        cls = _ERRORS_BY_CODE.get(err.get("code"), A2AError)
-        exc = cls(err.get("message"), err.get("data"))
-        exc.code = err.get("code", exc.code)
+    def from_json(err) -> "A2AError":
+        """From what another agent sent as an error, which can be anything."""
+        err = err if isinstance(err, dict) else {"message": str(err)[:200]}
+        code = err.get("code") if isinstance(err.get("code"), int) else A2AError.code
+        exc = _ERRORS_BY_CODE.get(code, A2AError)(str(err.get("message") or "")[:2000] or None, err.get("data"))
+        exc.code = code
         return exc
 
 
@@ -211,6 +213,29 @@ def make_artifact(
     if extensions:
         art["extensions"] = list(extensions)
     return art
+
+
+def _has_parts(obj) -> bool:
+    return isinstance(obj, dict) and isinstance(obj.get("parts"), list) and all(isinstance(p, dict) for p in obj["parts"])
+
+
+def checked_answer(result) -> dict:
+    """An answer to SendMessage: a task or a message, with the fields that everybody goes on to read. Whoever answers can
+    send anything, and an agent that calls others on its own must not stumble over it."""
+    if isinstance(result, dict):
+        task, msg = result.get("task"), result.get("message")
+        if isinstance(task, dict):
+            status = task.get("status")
+            if (isinstance(task.get("id"), str) and isinstance(status, dict) and isinstance(status.get("state"), str)
+                    and (status.get("message") is None or _has_parts(status["message"]))):
+                for field in ("artifacts", "history"):      # (both can be left out)
+                    if task.get(field) is None:
+                        task[field] = []
+                if isinstance(task["history"], list) and isinstance(task["artifacts"], list) and all(map(_has_parts, task["artifacts"])):
+                    return result
+        elif _has_parts(msg):
+            return result
+    raise InvalidAgentResponseError("the answer is neither a task nor a message")
 
 
 def find_data(obj: dict | None, type_: str | None = None) -> dict | None:

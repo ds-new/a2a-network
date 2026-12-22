@@ -37,7 +37,8 @@ _KIND_BY_TYP = {v: k for k, v in TYP.items()}
 GOSSIP_KINDS = ("offer", "endorsement", "settlement", "review", "label", "intent", "interest", "capability")
 CORE_KINDS = frozenset({"offer", "label", "intent", "interest", "capability"})   # what every node carries for its topics
 EVIDENCE_KINDS = frozenset({"endorsement", "settlement", "review"})              # ... and what graph-based reputation needs on top
-MAX_TOKEN = 256 * 1024                      # characters in one object
+MAX_TOKEN = 256 * 1024                      # characters in one object ...
+MAX_OF_KIND = {"interest": 16_000, "intent": 16_000, "capability": 32_000, "offer": 128 * 1024}   # ... and in some there is less to say
 KEEP_EVIDENCE_S = 90 * 86400.0              # settlements and reviews older than this no longer count
 # How many live objects of a kind one author can have in a store, and how many of a kind there can be.
 # An author over its limit loses its oldest one. A full table loses what comes from authors nobody here knows.
@@ -210,6 +211,12 @@ class ObjectStore:
             self._remember(digest)
             return None
         if wanted is not None and not wanted(obj.kind, obj.topics):
+            return None
+        if len(token) > MAX_OF_KIND.get(obj.kind, MAX_TOKEN) or not (self._shareable(obj) or self.known(obj.payload["agent"])):
+            # (an interest card that is not public was given to somebody. It is not theirs to pass on, and whoever
+            # acts on it approaches people who have not asked for that)
+            self.refused += 1
+            self._remember(digest)
             return None
         self._remember(digest)
         return (obj.kind, obj.payload) if self._insert(obj) else None

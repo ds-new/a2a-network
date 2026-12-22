@@ -1,0 +1,314 @@
+"""What the independent verification of v0.4 found, second part: strangers, the simulation, the baseline.
+
+  * a signature says who, not that what is signed makes sense: a strange card or answer costs an agent nothing;
+  * one part of a node's tick that fails does not keep the others from being done;
+  * names are free: what a stranger can have of a principal's attention, and of a server's memory, is limited in sum;
+  * a card given to one agent is not passed on, and somebody who was blocked does not come back with an old invite;
+  * an agent with two drives takes in what either of them is about;
+  * nobody in the simulation learns from a click what only the goods can tell;
+  * the platform shows what is on sale now and can be bought by the person it shows it to.
+"""
+
+import asyncio
+import json
+import random
+
+import pytest
+from starlette.applications import Starlette
+from starlette.responses import JSONResponse
+from starlette.routing import Route
+from test_hardening import cand, rfq_as, shop_of, signed
+from test_prosumer import run
+from test_social import person
+
+from agora import clock
+from agora.a2a.card import build_agent_card, sign_agent_card
+from agora.a2a.types import A2AError, InvalidAgentResponseError, checked_answer
+from agora.agents.base import AgoraAgent
+from agora.agents.merchant import MAX_ROUNDS, Listing
+from agora.crypto import KeyPair, jws_decode_unverified
+from agora.node import crashtest
+from agora.node import store as st
+from agora.protocol.records import sign_instruction
+from agora.protocol.schema import (
+    EXT_MARKET,
+    INFORMATION,
+    PHYSICAL,
+    ProtocolError,
+    make_interest_card,
+    make_intent,
+    make_offer,
+    make_signed,
+    verify_checkout,
+    verify_interest_card,
+)
+from agora.protocol.store import ObjectStore
+from agora.sim import platform as pf
+from agora.sim.world import Principal, SimConfig, World
+
+DAY = 86400.0
+
+
+# --------------------------------------------------------------------------- strange answers
+
+
+@pytest.mark.parametrize("answer", [
+    None, 5, [], {}, {"task": {}}, {"task": None}, {"task": {"id": "x"}}, {"task": {"id": "x", "status": "done"}},
+    {"task": {"id": "x", "status": {"state": "TASK_STATE_COMPLETED"}, "artifacts": 7}},
+    {"task": {"id": "x", "status": {"state": "TASK_STATE_COMPLETED"}, "artifacts": [{"parts": [5]}]}},
+    {"task": {"id": "x", "status": {"state": "TASK_STATE_COMPLETED", "message": {"parts": "x"}}}}, {"message": {}},
+    {"message": {"parts": None}}, {"message": {"parts": ["x"]}}])
+def test_an_answer_that_is_none_is_an_error_and_not_a_surprise(answer):
+    with pytest.raises(InvalidAgentResponseError):
+        checked_answer(answer)
+
+
+def test_what_an_answer_may_leave_out_is_filled_in():
+    t = checked_answer({"task": {"id": "x", "status": {"state": "TASK_STATE_SUBMITTED"}}})["task"]
+    assert t["artifacts"] == [] and t["history"] == []
+    for err in ("boom", None, 7, {"code": "x", "message": 5}, {}):
+        assert isinstance(A2AError.from_json(err), A2AError)
+
+
+def odd_card(url: str, key: KeyPair, **odd) -> dict:
+    card = build_agent_card(name="consumer:friendly", description="", url=url + "/a2a",
+                            extensions=[{"uri": EXT_MARKET, "params": {"did": key.did, "roles": odd.pop("roles", ["consumer"])}}])
+    return sign_agent_card({**card, **odd}, key)
+
+
+def test_a_signed_card_that_makes_no_sense_costs_a_node_nothing(tmp_path):
+    """One message with forty introductions used to stop the ticks of a node for as many ticks, and with them everything
+    that comes after gossip: buying, following up orders, labeling."""
+    async def scenario():
+        clock.set_clock(clock.VirtualClock())
+        m = crashtest.Market(tmp_path)
+        for h in m.hosts.values():
+            await h.boot()
+        alice, k = m.hosts["alice"], KeyPair.from_seed("stranger")
+        odd = [{"roles": 5}, {"roles": [5]}, {"roles": None}, {"name": 7}, {"supportedInterfaces": None}, {"supportedInterfaces": [5]},
+               {"roles": ["x" * 1000]}, {"name": "n" * 1000}]
+        urls = [f"http://127.0.0.1:{40000 + i}" for i in range(len(odd))]
+        for u, o in zip(urls, odd):
+            app = Starlette(routes=[Route("/.well-known/agent-card.json", lambda r, u=u, o=o: JSONResponse(odd_card(u, k, **o)))])
+            m.wire.register(u, app)
+            m.by_port[int(u.rsplit(":", 1)[1])] = m.hosts["bank"]                # (the wire of this test wants to know whose machine it is)
+        stranger = AgoraAgent("s", port=39999, http=m.http)
+        await stranger.send(f"{alice.url}/a2a", {"type": "agora.gossip", "from": k.did, "base": urls[0], "want": {"topics": "*"}, "have": "",
+                                                 "peers": [{"base": u, "topics": sorted(alice.node.agent.topics() or [])} for u in urls]})
+        assert set(urls) <= set(alice.node.agent.hints)
+        for _ in range(12):
+            clock.get_clock().advance(3600.0)
+            await alice.node.tick()
+        assert alice.node.tick_errors == 0 and not set(urls) & set(alice.node.agent.hints)
+        assert k.did not in alice.node.agent.peers
+    asyncio.run(scenario())
+
+
+def test_orders_are_followed_up_whatever_else_goes_wrong(tmp_path):
+    async def scenario():
+        clock.set_clock(clock.VirtualClock())
+        m = crashtest.Market(tmp_path)
+        for h in m.hosts.values():
+            await h.boot()
+        node = m.hosts["maker"].node
+        done = []
+
+        async def boom(*a, **kw):
+            raise RuntimeError("strange")
+
+        async def noted(name):
+            done.append(name)
+            return []
+        node.agent.gossip_round = node.agent.sell_step = node.agent.buy_step = boom
+        node.agent.seller.follow_up_orders = lambda: noted("sold")
+        node.agent.buyer.settle_waiting = lambda: noted("bought")
+        await node.tick()
+        assert done == ["sold", "bought"] and node.tick_errors == 3 and node.ticks == 1
+    asyncio.run(scenario())
+
+
+# --------------------------------------------------------------------------- names are free
+
+
+def test_strangers_share_a_part_of_the_attention_however_many_they_are():
+    """One machine, 134 names, and a public interest card as an invitation for each of them."""
+    async def scenario(w):
+        honest = [shop_of(w, f"honest{i}") for i in range(8)]
+        alice, bob = w.person("alice", ["coffee"], funds=300.0), w.person("bob", ["coffee"], funds=3000.0)
+        alice.profile.attention_per_day = 12
+        await w.up()
+        for h in honest:                                                     # these have a history: somebody has bought from them
+            assert (await bob.buy(cand(await h.produce("coffee")), reservation=40))["status"] == "completed"
+        await alice.refresh_records([h.did for h in honest])
+        card = await alice.share_card()
+        cid = verify_interest_card(card)["cardId"]
+
+        async def propose(key, i):
+            tok, o = make_offer(key, producer_url=honest[0].rpc_url, kind=PHYSICAL, title=f"coffee {i}", description="x", category="coffee",
+                                price=20.0, inventory=5, ship_regions=["SG"])
+            sig = sign_instruction(key, {"type": "agora.proposal", "target": alice.did, "offerId": o["offerId"], "pitch": "",
+                                         "grounds": {"type": "card", "id": cid}})
+            d = honest[0].status_data(await honest[0].send(alice.rpc_url, {"type": "agora.proposal", "offer": tok, "proposal": sig, "grounds": card}))
+            return "in" if d["queued"] else jws_decode_unverified(d["feedback"])[1]["reasons"][0]
+        names = [KeyPair.from_seed(f"sybil{i}") for i in range(134)]
+        got = [await propose(k, f"{i}-{j}") for i, k in enumerate(names) for j in range(3)]
+        assert got.count("in") == alice.max_queue // 2 and set(got) == {"in", "attention-budget"}
+        assert [await propose(h.key, "good") for h in honest] == ["in"] * 8       # there is room for those one knows something of
+        rep = await alice.step()
+        made_up = {k.did for k in names}
+        assert sum(s["producer"] in made_up for s in rep["shown"]) <= 6 and len(rep["shown"]) == 12
+        # and the rest of the day belongs to the others, whenever they come
+        clock.get_clock().advance(3600.0)
+        await propose(names[0], "again")
+        assert (await alice.step())["shown"] == []
+    run(scenario)
+
+
+def test_what_a_stranger_can_make_others_keep_is_small():
+    async def scenario(w):
+        shop, alice, m = shop_of(w), w.person("alice", ["coffee"], funds=300.0), KeyPair.from_seed("stranger")
+        await w.up()
+        tok = await shop.produce("coffee")
+        long = make_signed("instruction", {"type": "agora.query", "target": shop.did, "need": {}, "by": m.did, "at": clock.now(), "nonce": "x" * 65}, m)
+        assert shop.status_data(await alice.send(shop.rpc_url, {"type": "agora.query", "query": long}))["type"] == "agora.error"
+        assert not any("x" * 65 in n for n in shop._seen_nonces)
+        # a negotiation has an end, and its task does not keep every word
+        task, _ = await rfq_as(alice, m, shop, tok, escrows=[w.escrow.did])
+        tid, res = task["id"], None
+        for _ in range(MAX_ROUNDS + 1):
+            res = await alice.send(shop.rpc_url, {"type": "agora.counter", "signed": signed(m, shop.did, "agora.counter", tid, price=1.0),
+                                                  "padding": "y" * 100_000}, task_id=tid)
+        assert res["task"]["status"]["state"] == "TASK_STATE_REJECTED" and tid not in shop.negotiations
+        assert len(json.dumps(shop.server.tasks[tid])) < 1.2 * shop.server.max_history_chars and res["task"]["history"] == []
+        # a quote is a page, not a book
+        offer = {"offerId": "o", "title": "z" * 20_000, "category": "coffee", "kind": "information", "price": {"amount": 1.0, "currency": "USD"},
+                 "referral": {"bps": 0, "maxDepth": 0}}
+        from agora.protocol.schema import make_checkout
+        with pytest.raises(ProtocolError):
+            verify_checkout(make_checkout(m, buyer=m.did, offer=offer, quantity=1, unit_price=1.0, escrow=w.escrow.did, referral_chain=[],
+                                          region=None, round_idx=0))
+        fat = make_interest_card(m, agent_url="http://x/a2a", kinds=["physical"], categories={f"c{i:05d}": 1.0 for i in range(1000)}, avoid=[],
+                                 price_max={}, max_per_day=3, region="SG")
+        assert shop.store.add(fat) is None
+    run(scenario)
+
+
+# --------------------------------------------------------------------------- what was given to one is not everybody's
+
+
+def test_a_card_that_is_not_public_is_not_passed_on():
+    """Somebody she let in passed her card on to a competitor, who took it for an invitation, and was shut out for coming."""
+    async def scenario(w):
+        honest, rival = shop_of(w, "honest"), shop_of(w, "rival")
+        alice = w.person("alice", ["coffee"], funds=300.0, disclosure="subscribers")
+        await w.up()
+        alice.producer_urls[rival.did] = rival.rpc_url
+        assert await alice.subscribe(rival.did)
+        card = await alice.share_card()
+        await rival.send(honest.rpc_url, {"type": "agora.gossip.push", "from": rival.did, "objects": [card]})
+        assert alice.did not in honest.store.interest_cards and alice.did in rival.subscriber_cards
+        bare = ObjectStore(None)
+        assert bare.add(card) is None and bare.add(alice.profile.interest_card(alice.key, alice.rpc_url)) is None
+    run(scenario)
+
+
+def test_somebody_who_was_blocked_does_not_come_back_with_an_old_invite():
+    async def scenario(w):
+        alice, mallory, bob = person(w, "alice"), person(w, "mallory"), person(w, "bob")
+        await w.up()
+        token = alice.invite()
+        await alice.unfriend(mallory.did, block=True)
+        assert not await mallory.accept_invite(token) and mallory.did not in alice.friends
+        assert await bob.accept_invite(token) and bob.did in alice.friends      # (it was not used up)
+    run(scenario)
+
+
+def test_an_agent_with_two_drives_takes_in_what_either_is_about():
+    async def scenario(w):
+        shop, maker = shop_of(w), w.maker("maker", stock=50)
+        s = AgoraAgent("s", port=39999, **w.kw)
+        await w.up()
+        keys = [KeyPair.from_seed(f"n{i}") for i in range(5)]
+        objs = [make_interest_card(x, agent_url="http://x/a2a", kinds=["physical"], categories={"coffee": 1.0}, avoid=[], price_max={},
+                                   max_per_day=3, region="SG") for x in keys]
+        objs += [make_intent(x, consumer_url="http://x/a2a", text="beans", kind="physical", category="coffee", max_price=1.0, region="SG") for x in keys]
+        for a in (shop, maker):
+            await s.send(a.rpc_url, {"type": "agora.gossip.push", "from": s.did, "objects": objs})
+            assert len(a.store.interest_cards) == 5 and len(a.store.intents) == 5, a.name
+    run(scenario)
+
+
+# --------------------------------------------------------------------------- the simulation tells no secrets
+
+
+def test_what_people_make_of_a_listing_does_not_depend_on_what_they_cannot_see():
+    class W:
+        cfg, truth = SimConfig(), {}
+    clock.set_clock(clock.VirtualClock())
+
+    def goods(q, honest, **kw):
+        return Listing(sku="s", kind=PHYSICAL, title="earbuds", description="", category="electronics", tags=[], list_price=90.0, quality=q, honest=honest, **kw)
+    W.truth = {"good": goods(0.95, True), "poor": goods(0.2, True), "fake": goods(0.05, False),
+               "essay": Listing(sku="e", kind=INFORMATION, title="t", description="", category="ai", tags=[], list_price=0.0, quality=0.95),
+               "waffle": Listing(sku="w", kind=INFORMATION, title="t", description="", category="ai", tags=[], list_price=0.0, quality=0.1)}
+
+    def reactions(oid, kind, price):
+        p = Principal(W, "p", random.Random(1))
+        p.affinity.update(electronics=0.8, ai=0.8)
+        offer = {"offerId": oid, "kind": kind, "category": "electronics" if kind == PHYSICAL else "ai", "price": {"amount": price}, "producer": "x"}
+        return [(sorted(r.actions), r.wants_buy) for r in (p.react(offer, "ALLOW") for _ in range(400))]
+    assert reactions("good", PHYSICAL, 90.0) == reactions("poor", PHYSICAL, 90.0) == reactions("fake", PHYSICAL, 90.0)
+    liked = {oid: sum("favorite" in a for a, _ in reactions(oid, INFORMATION, 0.0)) for oid in ("essay", "waffle")}
+    assert liked["essay"] > 1.5 * liked["waffle"]                               # what is there to be read speaks for itself
+
+
+def test_no_word_gives_a_counterfeiter_away():
+    async def scenario():
+        w = World(SimConfig.scaled(56, transport="memory", seed=4))
+        await w.setup()
+        try:
+            for _ in range(3):
+                for m in w.sellers:
+                    if w.meta[m.did]["role"] not in ("supplier", "data") and any(c["kind"] == PHYSICAL for c in m.capabilities.values()):
+                        for cat, c in m.capabilities.items():
+                            if c["kind"] == PHYSICAL:
+                                lst = [m.make_listing(cat, False, 20.0) for _ in range(40)]
+                                share = sum(x.title.startswith("Premium ") for x in lst) / len(lst)
+                                assert 0.05 < share < 0.6, (w.meta[m.did]["honest"], share)
+        finally:
+            await w.close()
+    asyncio.run(scenario())
+
+
+# --------------------------------------------------------------------------- the baseline
+
+
+def test_the_platforms_feed_is_chosen_from_what_the_person_can_have():
+    async def scenario():
+        w = World(SimConfig.scaled(100, transport="memory", seed=7, platform=True))
+        await w.setup()
+        try:
+            for r in range(8):
+                await w.run_round(r)
+            c = w.consumers[0]
+            obs = {"now": clock.now(), "items": [], "exclude": set()}
+            can = [o for _, o in w.platform.store.offers.values() if o["expiresAt"] >= clock.now()
+                   and c.brain._can_have(c, cand_of(o)) and o["producer"] != c.did]
+            await c.brain.decide(c, obs)
+            fed = [i for i in obs["items"] if i.source == "feed"]
+            assert len(can) > 15 and len(fed) == min(len(can), len(fed)) and len(fed) >= min(len(can), c.brain.feed)
+            assert all(c.brain._can_have(c, i) for i in fed)
+            now = {o["offerId"] for m in w.platform.shops.values() for _, o in m.offer_of_sku.values()}
+            assert {i.offer_id for i in fed} <= now                              # at today's price, not at last week's
+        finally:
+            await w.close()
+    asyncio.run(scenario())
+
+
+def cand_of(offer: dict):
+    from agora.ranking.pipeline import Candidate
+    return Candidate(offer["offerId"], "", offer, "feed")
+
+
+def test_the_modules_are_what_this_file_is_about():
+    assert pf.PlatformBrain and st.LOCK

@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from .. import clock, ids
 from ..crypto import KeyPair, text_hash
-from .schema import (ProtocolError, _refuse_unless, _validity_ok, check_checkout, is_amount, is_count, is_text,
+from .schema import (MAX_CHECKOUT, ProtocolError, _refuse_unless, _validity_ok, check_checkout, is_amount, is_count, is_text,
                      make_signed, verify_checkout, verify_signed)
 
 # -------------------------------------------------------------- instructions
@@ -21,6 +21,8 @@ def sign_instruction(key: KeyPair, payload: dict) -> str:
 
 
 def verify_instruction(token: str, expected_type: str, max_age_s: float = 3600) -> dict:
+    if not is_text(token, 64_000):
+        raise ProtocolError("this is no instruction")
     p = verify_signed("instruction", token, "by")
     if p.get("type") != expected_type:
         raise ProtocolError(f"expected {expected_type}, got {p.get('type')}")
@@ -100,6 +102,8 @@ def make_settlement(escrow: KeyPair, *, escrow_id: str, checkout_token: str, sta
 def verify_checkout_signature(token: str) -> dict:
     """The checkout whatever its age (settlements and returns may happen after the quote expired). Its
     numbers are checked all the same: a checkout that does not add up settles nothing."""
+    if not is_text(token, MAX_CHECKOUT):
+        raise ProtocolError("this is no checkout")
     return check_checkout(verify_signed("checkout", token, "merchant"))
 
 

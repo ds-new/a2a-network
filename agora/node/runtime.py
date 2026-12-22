@@ -537,33 +537,44 @@ class Node:
         if b is not None and self.principal_key is not None and b.mandates_until() - clock.now() < 3600:
             b.renew_mandates(self.principal_key)
             log.info("%s: the standing mandates ran out and were signed again for another 30 days", cfg.name)
+        s, part = sell_face(a), self._part
         if time.time() - self.announced_at > cfg.announce_hours * 3600:
-            await self.announce()
-        if isinstance(a, ProsumerAgent):
-            report["sell"] = await a.sell_step()
-        elif isinstance(a, MerchantAgent):
-            report["sell"] = await a.step()
+            await part("announcing", self.announce())
+        if s is not None:
+            report["sell"] = await part("selling", a.sell_step() if isinstance(a, ProsumerAgent) else a.step())
+            if report["sell"] is None:
+                await part("following up what was sold", s.follow_up_orders())
         missing = [u for u in cfg.bootstrap if u != a.base_url and all(p.base_url != u for p in a.peers.values())]
         if missing:
-            await a.bootstrap(missing, pinned=True)   # bootstrap peers that were down at start
-        await a.gossip_round(fanout=cfg.gossip_fanout)
-        bought = None
-        if isinstance(a, ProsumerAgent):
-            bought = await a.buy_step()
-        elif isinstance(a, ConsumerAgent):
-            bought = await a.step()
-        if bought is not None:
-            self.record_deals(bought)
-            report["buy"] = {"purchases": len(bought.get("purchases", [])),
-                             "decisions": dict(bought.get("decisions", {}))}
+            await part("bootstrapping", a.bootstrap(missing, pinned=True))   # bootstrap peers that were down at start
+        await part("gossip", a.gossip_round(fanout=cfg.gossip_fanout))
+        if b is not None:
+            bought = await part("buying", a.buy_step() if isinstance(a, ProsumerAgent) else a.step())
+            if bought is not None:
+                self.record_deals(bought)
+                report["buy"] = {"purchases": len(bought.get("purchases", [])),
+                                 "decisions": dict(bought.get("decisions", {}))}
+            else:
+                closed = await part("following up what was bought", b.settle_waiting())
+                self.record_deals({"purchases": [o for _, o in closed or []]})
         if isinstance(a, LabelerAgent):
-            report["labels"] = len(await a.analyze())
-        if buy_face(a) is None and sell_face(a) is None:   # the drives look after themselves in their own step
-            await a.upkeep()
+            report["labels"] = len(await part("labeling", a.analyze()) or [])
+        if b is None and s is None:   # the drives look after themselves in their own step
+            await part("upkeep", a.upkeep())
         self.journal.compact_if_large(a.store)
         self.ticks += 1
         self.last_tick = report
         return report
+
+    async def _part(self, name: str, work) -> Any:
+        """One part of a tick. When it fails the others are done all the same: whatever a stranger sends, and whatever we
+        make of it, orders that are paid for are followed up."""
+        try:
+            return await work
+        except Exception:  # noqa: BLE001
+            self.tick_errors += 1
+            log.exception("%s: %s failed in tick %d", self.cfg.name, name, self.ticks + 1)
+            return None
 
     def record_deals(self, report: dict) -> None:
         """Purchases for the principal to look up. One entry per order: what became of it later replaces what was

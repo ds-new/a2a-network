@@ -12,7 +12,7 @@ except ImportError:  # pragma: no cover
     import httpx2 as httpx  # type: ignore
 
 from .card import jsonrpc_url, verify_agent_card
-from .types import A2A_VERSION, AGENT_CARD_PATH, A2AError, InvalidAgentResponseError
+from .types import A2A_VERSION, AGENT_CARD_PATH, A2AError, InvalidAgentResponseError, checked_answer
 
 _ids = itertools.count(1)
 
@@ -84,10 +84,7 @@ class A2AClient:
             params["configuration"] = configuration
         if metadata:
             params["metadata"] = metadata
-        result = await self.call(rpc_url, "SendMessage", params, extensions=extensions)
-        if not isinstance(result, dict) or not ({"task", "message"} & result.keys()):
-            raise InvalidAgentResponseError("SendMessageResponse must contain task or message")
-        return result
+        return checked_answer(await self.call(rpc_url, "SendMessage", params, extensions=extensions))
 
     async def get_task(self, rpc_url: str, task_id: str, history_length: int | None = None, *,
                        auth: str | None = None) -> dict:

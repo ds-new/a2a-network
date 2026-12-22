@@ -427,8 +427,13 @@ def make_checkout(key: KeyPair, *, buyer: str, offer: dict, quantity: int, unit_
     return make_signed("checkout", payload, key)
 
 
+MAX_CHECKOUT = 16_000     # characters: escrows and sellers keep them
+
+
 def verify_checkout(token: str, merchant: str | None = None, *, any_age: bool = False) -> dict:
     """``any_age``: also when the quote has expired, for an order that was paid while it was valid."""
+    if not is_text(token, MAX_CHECKOUT):
+        raise ProtocolError("this is no checkout")
     p = check_checkout(verify_signed("checkout", token, "merchant"))
     if merchant is not None and p["merchant"] != merchant:
         raise ProtocolError("checkout signed by a different merchant")

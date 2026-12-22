@@ -125,17 +125,25 @@ async def labels_check(agent, items: list[Candidate]) -> dict[str, tuple[str, st
     return out
 
 
+def within_reach(agent, offer: dict, need=None) -> bool:
+    """Could the principal have this at all: does it ship to them, is it not sold by the lot only, and for a request, can
+    its price come down to the limit? Asked before the best few are taken: what cannot be had takes up no place."""
+    most = need.quantity if need is not None else agent.profile.max_quantity
+    return (offer.get("minQuantity", 1) <= most
+            and (offer["kind"] != PHYSICAL or agent.profile.region in offer["shipping"]["regions"])
+            and (need is None or offer["price"]["amount"] <= need.max_price * (1.15 if agent.haggle else 1.0)))
+
+
 async def search_local(agent, need=None, k: int = 10, explore: bool = False) -> list[Candidate]:
     """Search verified offers already known: for a need, for the principal's interests, or (explore=True)
     in categories the principal never mentioned and the agent has barely tried."""
     now = clock.now()
     want = text_vector(need.text) if need is not None else None
     scored = []
-    most = need.quantity if need is not None else agent.profile.max_quantity
     for oid, (tok, p) in agent.store.offers.items():
         if oid in agent.memory.bought or oid in agent.memory.unsafe or p["producer"] in agent.blocked or p["expiresAt"] < now:
             continue
-        if p["producer"] == agent.did or p.get("minQuantity", 1) > most:
+        if p["producer"] == agent.did or not within_reach(agent, p, need):
             continue
         if p.get("trade") and need is None and not agent.profile.trade:
             continue   # production inputs are not something to browse or explore for an end user

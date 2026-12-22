@@ -241,7 +241,7 @@ class EscrowAgent(AgoraAgent):
         self.contracts: dict[str, dict] = {}
         self._by_checkout: dict[str, str] = {}   # hash of a checkout -> its one contract
         self._unpaid: dict[str, None] = {}       # contracts opened and not paid yet, oldest first
-        self.max_unpaid = 20_000                 # opening one costs nothing, so there is a limit to how many are kept
+        self.max_unpaid = 5_000                  # opening one costs nothing, so there is a limit to how many are kept
         self._swept_at = self._tidied_at = 0.0
         self.books: dict[str, dict] = {}         # seller -> what was settled for it here (see on_record)
         self._closed: list[tuple[int, str]] = [] # (running number, contract), in the order contracts were closed
@@ -788,8 +788,10 @@ class LogisticsAgent(AgoraAgent):
     its world knows; a real carrier from its own scans). Without them a delivery is taken on the seller's
     word and a return on the buyer's: fine for a demo, not for money.
 
-    It tells the escrow itself what it delivered. If that were left to the seller, a seller that went down
-    between shipping and telling would lose the goods: the buyer could take its money back for non-delivery."""
+    It takes parcels for orders that are paid for: before it ships one it asks the order's escrow, which has to be one
+    it works with, whether it holds the money. (A carrier that knows no escrow at all takes anything.) And it tells
+    the escrow itself what it delivered. If that were left to the seller, a seller that went down between shipping
+    and telling would lose the goods: the buyer could take its money back for non-delivery."""
 
     role = "logistics"
     description = "Carrier: ships orders and signs delivery and return receipts"
@@ -802,7 +804,8 @@ class LogisticsAgent(AgoraAgent):
         # escrow know?}
         self.shipped: dict[str, dict] = {}
         self._to_tell: dict[str, None] = {}    # parcels their escrow has not confirmed knowing about
-        self.max_parcels = 50_000              # how many are remembered
+        self.max_parcels, self.keep_parcels_s = 100_000, 60 * 86400.0     # how many are remembered, and for how long
+        self._tidied_at = 0.0
         self.handlers.update({"agora.ship": self.on_ship, "agora.return": self.on_return, "agora.track": self.on_track,
                               "agora.call-off": self.on_call_off})
 
@@ -819,16 +822,17 @@ class LogisticsAgent(AgoraAgent):
             raise ProtocolError("this order names another carrier")
         h = checkout_hash(order["checkout"])
         if h not in self.shipped:   # asked again for the same order, the same parcel's receipt is shown again
+            if await self._paid_for(co, h, order.get("escrowId")) is False:
+                raise ProtocolError("the escrow of this order holds no money for it, or is not one this carrier works with")
+        if h not in self.shipped:   # (it may have been called off, or shipped, while we asked)
             if self.confirm_delivery is not None and not self.confirm_delivery(co):
                 raise ProtocolError("no parcel was handed over for this order")
             self.metrics.inc("shipments")
-            self._make_room()
             token = make_delivery(self.key, checkout_hash=h, merchant=co["merchant"], buyer=co["buyer"], status="delivered",
                                   region=(co.get("shipping") or {}).get("region"))
             parcel = {"receipt": token, "returned": None, "escrow": co["escrow"], "escrowId": order.get("escrowId"),
-                      "told": not isinstance(order.get("escrowId"), str)}
-            self.note("parcel", {"hash": h, "set": parcel})
-            self.shipped[h] = parcel
+                      "told": not isinstance(order.get("escrowId"), str), "at": clock.now()}
+            self._remember(h, parcel)
             if not parcel["told"]:
                 self._to_tell[h] = None
                 await self._tell_escrow(h)
@@ -839,24 +843,48 @@ class LogisticsAgent(AgoraAgent):
     async def on_call_off(self, ctx, data, handle):
         """The seller will not ship an order after all, or its escrow is about to send the money back. If it was
         shipped, the answer is the receipt. If not, it never will be: a shipping order that arrives after this
-        one (it was late, not lost) is not carried out."""
+        one (it was late, not lost) is not carried out. (What nobody has paid for would not be shipped anyway, so
+        there is nothing to remember about it.)"""
         order = verify_instruction(data["order"], "agora.call-off")
         co = verify_checkout_signature(order["checkout"])
         if order["by"] not in (co["merchant"], co["escrow"]):
             raise ProtocolError("only the seller of an order, or its escrow, can call it off")
         h = checkout_hash(order["checkout"])
         if h not in self.shipped:
-            self._make_room()
-            parcel = {"receipt": None, "returned": None, "never": True, "told": True}
-            self.note("parcel", {"hash": h, "set": parcel})
-            self.shipped[h] = parcel
-        if self.shipped[h].get("never"):
+            known = order["by"] == co["escrow"] and order["by"] in self.peers
+            paid = known or await self._paid_for(co, h, order.get("escrowId")) is not False
+            if paid and h not in self.shipped:
+                self._remember(h, {"receipt": None, "returned": None, "never": True, "told": True, "at": clock.now()})
+        parcel = self.shipped.get(h)
+        if parcel is None or parcel.get("never"):
             return reply({"type": "agora.delivery.none", "checkoutHash": h})
-        return reply({"type": "agora.delivery", "delivery": self.shipped[h]["receipt"]})
+        return reply({"type": "agora.delivery", "delivery": parcel["receipt"]})
 
-    def _make_room(self) -> None:
-        if len(self.shipped) >= self.max_parcels:
-            self.shipped = dict(list(self.shipped.items())[-self.max_parcels // 2:])
+    async def _paid_for(self, co: dict, h: str, escrow_id) -> bool | None:
+        """Does the escrow of this order hold the money for it? None: it cannot be asked just now, or this carrier knows
+        no escrow, and has to go by the seller's word."""
+        peer = self.peers.get(co["escrow"])
+        if peer is None or "escrow" not in peer.roles:
+            return False if self.peers_with_role("escrow") else None
+        try:
+            d = self.status_data(await self.send(peer.rpc_url, {"type": "agora.escrow.status", "escrowId": str(escrow_id)}),
+                                 "agora.escrow.status")
+        except Exception:  # noqa: BLE001
+            return None
+        return None if d is None else d.get("status") == "funded" and d.get("checkoutHash") == h
+
+    def _remember(self, h: str, parcel: dict) -> None:
+        self.note("parcel", {"hash": h, "set": parcel})
+        self.shipped[h] = parcel
+        if len(self.shipped) > self.max_parcels:
+            del self.shipped[next(iter(self.shipped))]
+
+    def housekeeping(self) -> None:
+        super().housekeeping()
+        now = clock.now()
+        if now - self._tidied_at > 86400.0:       # long after anything about them can still be asked
+            self._tidied_at = now
+            self.shipped = {h: p for h, p in self.shipped.items() if now - p.setdefault("at", now) < self.keep_parcels_s}
 
     async def on_track(self, ctx, data, handle):
         """Was this order delivered? Whoever has the signed checkout is a party to it, or its escrow."""

@@ -20,11 +20,20 @@ from .. import __version__, clock
 from ..a2a.card import build_agent_card, card_extension, sign_agent_card, skill, verify_agent_card
 from ..a2a.client import A2AClient
 from ..a2a.server import A2AServer, RequestContext, TaskHandle
-from ..a2a.types import (A2AError, Role, TaskNotCancelableError, TaskState, data_part, find_data, make_message,
+from ..a2a.types import (Role, TaskNotCancelableError, TaskState, data_part, find_data, make_message,
                          text_part)
-from ..crypto import KeyPair, SignatureError
+from ..crypto import KeyPair
 from ..protocol.records import sign_instruction, verify_instruction
-from ..protocol.schema import AGORA_EXTENSIONS, EXT_AGENTNET, EXT_GOSSIP, EXT_MANDATES, EXT_MARKET, ProtocolError
+from ..protocol.schema import (
+    AGORA_EXTENSIONS,
+    EXT_AGENTNET,
+    EXT_GOSSIP,
+    EXT_MANDATES,
+    EXT_MARKET,
+    ProtocolError,
+    is_text,
+    is_texts,
+)
 from ..protocol.store import CORE_KINDS, GOSSIP_KINDS, ObjectStore
 
 log = logging.getLogger("agora.agent")
@@ -119,6 +128,7 @@ class AgoraAgent:
         self.peers: dict[str, Peer] = {}
         self.max_peers = 60                       # peers kept, beyond the pinned ones
         self.hints: OrderedDict[str, frozenset | None] = OrderedDict()   # base URL -> topics, of agents heard of
+        self.nobody_there: OrderedDict[str, float] = OrderedDict()       # base URL -> when nobody sensible answered there
         self.known_topics: OrderedDict[str, None] = OrderedDict()        # topics heard of (to explore, and to hide among)
         self.carry: set[str] | None | str = "auto"   # topics to carry: worked out from what the agent does, or set by hand
         self.max_peers_per_host: int | None = None   # a node on the open network sets this: many names, one machine
@@ -178,6 +188,8 @@ class AgoraAgent:
     def fresh_nonce(self, nonce: str, max_age_s: float = 3600) -> bool:
         """Replay guard for signed requests: a nonce is accepted once while its request is young enough to verify."""
         now = clock.now()
+        if not isinstance(nonce, str) or not 0 < len(nonce) <= 64:       # they are kept, so they are short
+            return False
         if len(self._seen_nonces) > 4096:
             # kept as long as the request could still verify: its age limit plus the clock skew allowed for
             # requests dated slightly ahead
@@ -259,7 +271,7 @@ class AgoraAgent:
                 or not self.fresh_nonce(step["nonce"])):
             self.metrics.inc("steps_refused")
             return False
-        if len(self._checked_steps) > 512:
+        if len(self._checked_steps) > 128:
             self._checked_steps.clear()
         self._checked_steps[token] = step
         return True
@@ -297,7 +309,8 @@ class AgoraAgent:
         parts = [data_part(data)] + ([text_part(text)] if text else [])
         msg = make_message(Role.USER, parts, task_id=task_id, context_id=context_id)
         self.metrics.inc("a2a_sent")
-        return await self.client.send_message(rpc_url, msg)
+        # (what was said before is not sent back with every answer: we have it)
+        return await self.client.send_message(rpc_url, msg, configuration={"historyLength": 0})
 
     @staticmethod
     def status_data(result: dict, type_: str | None = None) -> dict | None:
@@ -316,18 +329,20 @@ class AgoraAgent:
         try:
             card = await self.client.fetch_card(base_url)
             did = verify_agent_card(card)
-        except (A2AError, SignatureError, ValueError, OSError) as exc:
+            params = (card_extension(card, EXT_MARKET) or {}).get("params") or {}
+            roles, url = params.get("roles", []), A2AClient.rpc_url_of(card)
+            if params.get("did") != did:  # the card must be signed by the DID it claims
+                return None
+            # (signed is not the same as sensible: anybody can sign anything)
+            if not is_texts(roles, 10, 40) or not is_text(url, 500) or not is_text(card.get("name"), 200, empty=True):
+                raise ValueError("the card says strange things")
+        except Exception as exc:  # noqa: BLE001  not reachable, not signed, or not a card
             log.debug("discover %s failed: %s", base_url, exc)
+            self.nobody_there[base_url] = clock.now()      # not tried again for a while, nor passed on: else an address
+            while len(self.nobody_there) > MAX_HINTS:      # where nobody is would go round among the agents for ever
+                self.nobody_there.popitem(last=False)
             return None
-        except Exception as exc:  # noqa: BLE001  (network errors from the HTTP client)
-            log.debug("discover %s failed: %s", base_url, exc)
-            return None
-        ext = card_extension(card, EXT_MARKET) or {}
-        params = ext.get("params") or {}
-        if params.get("did") != did:  # the card must be signed by the DID it claims
-            return None
-        peer = Peer(did, base_url, A2AClient.rpc_url_of(card), list(params.get("roles", [])), card["name"],
-                    topics=said, pinned=pinned)
+        peer = Peer(did, base_url, url, list(roles), card["name"], topics=said, pinned=pinned)
         self._add_peer(peer)
         return peer
 
@@ -429,7 +444,8 @@ class AgoraAgent:
         for i in introductions[:40] if isinstance(introductions, list) else []:
             i = {"base": i, "topics": []} if isinstance(i, str) else i if isinstance(i, dict) else {}
             base = i.get("base")
-            if not isinstance(base, str) or len(base) > 500 or base == self.base_url or base in have:
+            if (not isinstance(base, str) or len(base) > 500 or base == self.base_url or base in have
+                    or clock.now() - self.nobody_there.get(base, float("-inf")) < 6 * 3600.0):
                 continue
             topics, _ = read_want(i)
             self.hints.pop(base, None)
@@ -451,6 +467,8 @@ class AgoraAgent:
         topics, _ = read_want(data.get("want"))
         p = self.peers.get(data.get("from")) if isinstance(data.get("from"), str) else None
         if p is None:
+            if isinstance(data.get("base"), str):      # (it says so itself, so somebody is there)
+                self.nobody_there.pop(data["base"], None)
             self.hear_of([{"base": data.get("base"), "topics": "*" if topics is None else list(topics)}])
         elif p.topics is not None and not p.topics:
             p.topics = topics
