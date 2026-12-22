@@ -207,6 +207,12 @@ async def find_sellers(agent, need, enough: int = 3) -> int:
                             {topic(need.category), topic(need.category, True)})
 
 
+def _entries(agent, res) -> list[dict]:
+    """What is in the answer to a question. Whoever answers may be anyone: what is no list, and what is no entry, is left out."""
+    got = (agent.status_data(res, "agora.query.reply") or {}).get("items")
+    return [e for e in got[:20] if isinstance(e, dict)] if isinstance(got, list) else []
+
+
 def _items_from_reply(entries: list[dict], source: str, sender: str, in_network: bool) -> list[Candidate]:
     out = []
     for e in entries[:6]:
@@ -237,8 +243,7 @@ async def ask_peers(agent, need, limit: int = 3) -> list[Candidate]:
     for did, url in friends:
         try:
             res = await agent.send(url, signed_query(agent, did, need))
-            out += _items_from_reply((agent.status_data(res, "agora.query.reply") or {}).get("items", []), "friend",
-                                     did, True)
+            out += _items_from_reply(_entries(agent, res), "friend", did, True)
         except Exception:  # noqa: BLE001
             agent.metrics.inc("query_fail")
     await agent.ingest([c.endorsement_token or c.token for c in out])  # keep what we were told, verified
@@ -274,7 +279,7 @@ async def query_producers(agent, need, limit: int = 4) -> list[Candidate]:
     for did, (_, url) in targets:
         try:
             res = await agent.send(url, signed_query(agent, did, need, region=agent.profile.region))
-            got = _items_from_reply((agent.status_data(res, "agora.query.reply") or {}).get("items", []), "producer-query", did, False)
+            got = _items_from_reply(_entries(agent, res), "producer-query", did, False)
             for c in got:
                 if c.producer == did:       # it says itself that it has it (again)
                     agent.memory.no_deal.pop(c.offer_id, None)
@@ -398,7 +403,7 @@ async def ask_reviewers(agent, need, limit: int = 2) -> list[Candidate]:
     for did, url in targets:
         try:
             res = await agent.send(url, signed_query(agent, did, need, region=agent.profile.region, want="evidence"))
-            entries = (agent.status_data(res, "agora.query.reply") or {}).get("items", [])
+            entries = _entries(agent, res)
         except Exception:  # noqa: BLE001
             agent.metrics.inc("query_fail")
             continue

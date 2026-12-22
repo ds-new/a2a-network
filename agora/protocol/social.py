@@ -122,6 +122,15 @@ class OneTimeKey:
         return ChaCha20Poly1305(HKDF(algorithm=hashes.SHA256(), length=32, salt=None,
                                      info=b"agora/friend/v1|" + context.encode()).derive(shared))
 
+    @staticmethod
+    def usable(public: Any) -> bool:
+        """Can something be sealed for whoever has this key? (Better asked when it arrives than when somebody has said yes.)"""
+        try:
+            OneTimeKey()._cipher(public, "")
+        except Exception:  # noqa: BLE001  no text, no key, or one for which every secret is the same
+            return False
+        return True
+
     def seal(self, contact: dict, their_public: str, *, request: str, sender: str) -> str:
         """``request``: hash of the request this belongs to; ``sender``: whose details these are."""
         body = json.dumps(contact, ensure_ascii=False).encode()

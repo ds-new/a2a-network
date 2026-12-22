@@ -143,7 +143,8 @@ class AgoraAgent:
         self.nobody_there: OrderedDict[str, float] = OrderedDict()       # base URL -> when nobody sensible answered there
         self.known_topics: OrderedDict[str, None] = OrderedDict()        # topics heard of (to explore, and to hide among)
         self.carry: set[str] | None | str = "auto"   # topics to carry: worked out from what the agent does, or set by hand
-        self.max_peers_per_host: int | None = None   # a node on the open network sets this: many names, one machine
+        self.max_peers_per_host: int | None = None   # a node on the open network sets this: many names, one machine ...
+        self.machine_of: Callable[[str], str] = _host        # ... and this: which one it is, by the address behind the name
         self.keep_tasks_s = 86400.0                  # how long a finished task can still be read
         self.store.known, self.store.owner = self.knows, self.did
         self.rng = random.Random(rng_seed)
@@ -378,7 +379,7 @@ class AgoraAgent:
         self.peers[peer.did] = peer
         loose = [p for p in self.peers.values() if not p.pinned and p is not peer]
         if self.max_peers_per_host is not None and not peer.pinned:
-            here = [p for p in loose if _host(p.base_url) == _host(peer.base_url)]
+            here = [p for p in loose if self.machine_of(p.base_url) == self.machine_of(peer.base_url)]
             if len(here) >= self.max_peers_per_host:
                 del self.peers[self.net_rng.choice(here).did]
                 return

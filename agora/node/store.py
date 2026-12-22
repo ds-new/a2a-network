@@ -454,16 +454,10 @@ def buyer_catches_up(b, e: dict) -> None:
         if n is not None and all(x.need_id != n["need_id"] for x in b.profile.needs):
             b.profile.needs.append(Need(**n))
     elif e["op"] == "order_over":
+        from ..crypto import jws_decode_unverified  # noqa: PLC0415
         o = b.open_orders.pop(e["id"], None)
-        if e["status"] in ("completed", "refunded"):
-            b.memory.bought.add(e["offerId"])
-        if e["status"] == "refunded" and o is not None:
-            from ..crypto import jws_decode_unverified  # noqa: PLC0415
-            b.memory.went_back(jws_decode_unverified(o["offer"])[1], e["t"])
-        need = next((n for n in b.profile.needs if n.need_id == e.get("need")), None)
-        if need is not None and need.status != "satisfied":
-            need.status = "satisfied" if e["status"] == "completed" else "open"
-            need.satisfied_by = e["offerId"] if e["status"] == "completed" else None
+        if o is not None:           # (every order was written down when it was paid for)
+            b.order_ended(jws_decode_unverified(o["offer"])[1], e.get("need"), e["status"], e["t"])
     elif e["op"] == "friend":
         if e["url"] is None:
             b.friends.pop(e["did"], None)

@@ -206,6 +206,8 @@ class ObjectStore:
         self._held: dict[tuple[str, str], int] = defaultdict(int)               # (topic, class) -> how many
         self.floors: dict[tuple[str, str], float] = {}   # full (topic, class) -> objects issued before this are not taken
         self._by_author: dict[tuple[str, str], int] = defaultdict(int)     # (kind, author) -> how many (cards: one)
+        self._crowds: dict[tuple[str, str], list] = {}     # ... which ones, oldest first, for those who have sent more than their share
+        self._nth = 1 << 40
         self._article: dict[str, Parsed] = {}     # article (see schema.article) -> the newest offer of it
         self._latest: dict[str, tuple[float, str]] = {}   # ... and which one was the newest, when that is not here (any more)
         self._was: dict[str, str] = {}            # offer that was replaced -> the article it was for
@@ -344,6 +346,9 @@ class ObjectStore:
             self._held[(t, cls)] += 1
             heapq.heappush(self._ages[(t, cls)], o.age)
         self._by_author[o.by] += 1
+        if (crowd := self._crowds.get(o.by)) is not None:
+            self._nth += 1
+            heapq.heappush(crowd, (o.issued, self._nth, o))
         self._count[o.kind] += 1
         if math.isfinite(o.expires):
             heapq.heappush(self._expiry, o.end)
@@ -363,9 +368,8 @@ class ObjectStore:
     def _keep_within_limits(self, newest: Parsed) -> None:
         n, most = self._by_author[newest.by], self.per_author[newest.kind]
         if n > most and newest.author != self.owner and (n > 10 * most or not self.known(newest.author)):
-            mine = ((self._objects[("offer", k)] for k in self.offers_by_producer[newest.author]) if newest.kind == "offer" else
-                    (o for o in self._objects.values() if o.by == newest.by))      # (rare: not worth a list for every author)
-            oldest = min(mine, key=lambda o: o.issued)
+            oldest = (min((self._objects[("offer", k)] for k in self.offers_by_producer[newest.author]), key=lambda o: o.issued)
+                      if newest.kind == "offer" else self._oldest_of(newest.by))
             self._turn_down(oldest)
             self._remove(oldest)
         cls = newest.cls
@@ -389,6 +393,20 @@ class ObjectStore:
             for o in (strangers or of_kind)[:drop]:
                 self._turn_down(o)
                 self._remove(o)
+
+    def _oldest_of(self, by: tuple[str, str]) -> Parsed:
+        """The oldest object of an author that has more here than its share. A list for every author would be one for thousands
+        with a single object each; but whoever goes past its share once is likely to do it again, and with every one more we
+        would look through all there is."""
+        crowd = self._crowds.get(by)
+        if crowd is None:
+            if len(self._crowds) >= 2000:
+                del self._crowds[next(iter(self._crowds))]
+            crowd = self._crowds[by] = [(o.issued, n, o) for n, o in enumerate(x for x in self._objects.values() if x.by == by)]
+            heapq.heapify(crowd)
+        while self._objects.get(crowd[0][2].name) is not crowd[0][2]:       # (gone already)
+            heapq.heappop(crowd)
+        return crowd[0][2]
 
     def _remove(self, o: Parsed) -> None:
         if self._objects.pop(o.name, None) is None:
@@ -438,6 +456,7 @@ class ObjectStore:
         self._by_author[o.by] -= 1
         if self._by_author[o.by] <= 0:
             del self._by_author[o.by]
+            self._crowds.pop(o.by, None)
         self._count[o.kind] -= 1
         self.version += 1
 
@@ -482,6 +501,8 @@ class ObjectStore:
                 live = self._topics.get(at[0], {})
                 self._ages[at] = [e for e in heap if e[1] in live]
                 heapq.heapify(self._ages[at])
+        for by in [k for k, crowd in self._crowds.items() if len(crowd) > 2 * self._by_author[k] + 30]:
+            del self._crowds[by]       # (the same: made anew when it is needed again)
         return gone
 
     # ------------------------------------------------------------- comparing what two agents hold

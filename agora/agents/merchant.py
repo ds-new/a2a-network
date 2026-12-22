@@ -998,10 +998,14 @@ class MerchantAgent(AgoraAgent):
             for i in range(0, len(eids), 200):
                 try:
                     res = await self.send(escrow.rpc_url, {"type": "agora.escrow.status", "escrowIds": eids[i:i + 200]})
-                    for o in (self.status_data(res, "agora.escrow.statuses") or {}).get("orders", []):
-                        claimed += await self._follow_up(escrow, o)
+                    orders = list((self.status_data(res, "agora.escrow.statuses") or {}).get("orders", []))
                 except Exception:  # noqa: BLE001  the escrow could not be reached: next tick
                     continue
+                for o in orders:
+                    try:
+                        claimed += await self._follow_up(escrow, o)
+                    except Exception:  # noqa: BLE001  this one next tick (its carrier does not answer, say), and the others now
+                        continue
         return claimed
 
     async def _follow_up(self, escrow: Peer, o: dict) -> int:

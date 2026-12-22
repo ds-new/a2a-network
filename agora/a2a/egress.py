@@ -17,6 +17,7 @@ import asyncio
 import ipaddress
 import socket
 import ssl
+from concurrent.futures import ThreadPoolExecutor
 from typing import Iterable
 
 try:  # httpx, or its API-compatible successor httpx2
@@ -27,6 +28,7 @@ except ImportError:  # pragma: no cover
     import httpx2 as httpx  # type: ignore
 
 from .client import at
+from .limits import network_of
 
 PRIVATE = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fc00::/7")]
 NAT64 = ipaddress.ip_network("64:ff9b::/96")
@@ -96,14 +98,21 @@ class Egress(httpcore.AsyncNetworkBackend):
         self.may = {"public", "private"} if private else {"public"}
         self.ours = ours
         self.refused = 0
+        # looking up a name takes a thread until the answer is there, and names whose server never answers cost nothing: they
+        # have threads of their own, so that they do not take up those with which the bank is looked up
+        self.threads = ThreadPoolExecutor(32, thread_name_prefix="names")       # (more than can be asked for by strangers at a time)
+        self.called: dict[str, str] = {}         # name -> the address it was called at last
+        self.look_up = lambda host, port: socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
 
     async def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
         kw = dict(timeout=timeout, local_address=local_address, socket_options=socket_options)
         if (host.lower(), port) in self.named:
             return await self.inner.connect_tcp(host, port, **kw)
         try:
-            found = await asyncio.wait_for(asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM), timeout)
-        except (OSError, UnicodeError, asyncio.TimeoutError) as exc:
+            found = await asyncio.wait_for(asyncio.get_running_loop().run_in_executor(self.threads, self.look_up, host, port), timeout)
+        except TimeoutError as exc:
+            raise httpcore.ConnectTimeout(f"{host}: nobody says what its address is") from exc
+        except (OSError, UnicodeError) as exc:
             raise httpcore.ConnectError(f"{host}: no address ({exc})") from exc
         good = [a for a in dict.fromkeys(f[4][0] for f in found) if reach(a) in self.may and not self.ours(a)][:3]
         if not good:
@@ -111,10 +120,24 @@ class Egress(httpcore.AsyncNetworkBackend):
             raise httpcore.ConnectError(f"{host} is not an address to be called because somebody says so")
         for i, address in enumerate(good):
             try:
-                return await self.inner.connect_tcp(address, port, **kw)
+                stream = await self.inner.connect_tcp(address, port, **kw)
             except (httpcore.ConnectError, httpcore.ConnectTimeout):
                 if i == len(good) - 1:
                     raise
+                continue
+            self.called.pop(host.lower(), None)
+            if len(self.called) >= 10_000:
+                del self.called[next(iter(self.called))]
+            self.called[host.lower()] = address
+            return stream
+
+    def machine_of(self, url: str) -> str:
+        """Which machine a URL leads to, as far as it has been called: names cost nothing, and all of them can lead to one."""
+        host = at(url)[0]
+        try:
+            return network_of(str(undressed(self.called.get(host, host))), local=True)
+        except ValueError:       # a name that has not been called
+            return host
 
     async def connect_unix_socket(self, path, timeout=None, socket_options=None):
         raise httpcore.ConnectError("no agent lives in a file")

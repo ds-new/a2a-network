@@ -39,6 +39,7 @@ import uvicorn
 
 from .. import clock
 from ..a2a import egress
+from ..a2a.client import ROUND, Patience
 from ..a2a.limits import Limits, doorman
 from ..agents.base import AgoraAgent, Peer
 from ..agents.consumer import ConsumerAgent
@@ -405,7 +406,7 @@ class Node:
         """Serving now: get to know the others, say what we have and look for, and write down where we are."""
         await self.agent.bootstrap(self.cfg.bootstrap, pinned=True)
         await self.announce(opening=True)
-        self.snapshot()
+        self.last_snapshot()
 
     def open(self, identity: dict, services: Services) -> tuple[bool, int, int]:
         """Build the agent and bring it to where it was when it last stopped, however it stopped: the last
@@ -424,6 +425,8 @@ class Node:
             agent.client.keep_for(cfg.named, self.http_own)
         if not cfg.is_local:
             agent.max_peers_per_host = cfg.limits.peers_per_host   # names are free, machines are not
+            if self.egress is not None:
+                agent.machine_of = self.egress.machine_of
         if (b := buy_face(agent)) is not None:
             b.on_content = self._keep_content
         for p in self.services.all():
@@ -545,6 +548,7 @@ class Node:
     async def tick(self) -> dict:
         a, cfg = self.agent, self.cfg
         report: dict[str, Any] = {"tick": self.ticks + 1}
+        ROUND.set(Patience())
         b = buy_face(a)
         if b is not None and self.principal_key is not None and b.mandates_until() - clock.now() < 3600:
             b.renew_mandates(self.principal_key)
@@ -561,7 +565,7 @@ class Node:
             await part("bootstrapping", a.bootstrap(missing, pinned=True))   # bootstrap peers that were down at start
         if time.monotonic() - self.compared_at >= cfg.gossip_seconds:
             self.compared_at = time.monotonic()
-            await part("gossip", a.gossip_round(fanout=cfg.gossip_fanout))
+            await part("gossip", a.gossip_round(fanout=cfg.gossip_fanout), 2 * cfg.limits.answer_seconds)     # (with anybody who says hello)
         if b is not None:
             bought = await part("buying", a.buy_step() if isinstance(a, ProsumerAgent) else a.step())
             if bought is not None:
@@ -580,12 +584,16 @@ class Node:
         self.last_tick = report
         return report
 
-    async def _part(self, name: str, work) -> Any:
+    async def _part(self, name: str, work, within_s: float | None = None) -> Any:
         """One part of a tick. When it fails the others are done all the same: whatever a stranger sends, and whatever we
         make of it, orders that are paid for are followed up."""
         try:
-            return await work
-        except Exception:  # noqa: BLE001
+            async with asyncio.timeout(within_s):
+                return await work
+        except Exception as exc:  # noqa: BLE001
+            if within_s is not None and isinstance(exc, TimeoutError):
+                log.warning("%s: %s took too long in tick %d and was broken off", self.cfg.name, name, self.ticks + 1)
+                return None
             self.tick_errors += 1
             log.exception("%s: %s failed in tick %d", self.cfg.name, name, self.ticks + 1)
             return None
@@ -660,12 +668,18 @@ class Node:
             if wait > 0:
                 with contextlib.suppress(asyncio.TimeoutError):
                     await asyncio.wait_for(self.stop_event.wait(), wait)
-        self.snapshot()          # (a service does not write one after every tick)
+        self.last_snapshot()     # (a service does not write one after every tick)
         self.ticks_done = True
+
+    def last_snapshot(self) -> None:
+        """Unless something the principal asked for is being done just now: then it stays as it is. The log has everything that
+        has happened up to now, and what is not finished is found there after the next start."""
+        if not self.turn.locked():
+            self.snapshot()
 
     async def close(self) -> None:
         try:
-            self.snapshot()
+            self.last_snapshot()
         except Exception:  # noqa: BLE001
             log.exception("final snapshot failed")
         self.journal.close()

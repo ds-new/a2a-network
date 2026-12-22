@@ -12,6 +12,7 @@ use many banks or an on-chain rail behind the same AP2 mandate checks.
 
 from __future__ import annotations
 
+import asyncio
 import bisect
 from collections import defaultdict
 
@@ -316,6 +317,7 @@ class EscrowAgent(AgoraAgent):
         self.forgotten_s = 30 * 86400.0         # an order that nobody comes back to is closed so long after somebody could have closed it
         self._forgotten: list[str] = []
         self._being_paid: set[str] = set()       # contracts for which the bank has been asked just now, and has not answered yet
+        self.patience_s = 10.0       # with a carrier that is asked about a parcel: less than whoever waits for our answer has with us
         self._read_until = self._read_at = 0.0  # the bank's statement: up to when, and when it was read last
         self.absence_s = 12 * 3600.0       # away for longer than this (switched off, asleep), it could not be told anything ...
         self._there = [[clock.now(), clock.now()]]     # ... and this is when it could: from, to
@@ -886,7 +888,8 @@ class EscrowAgent(AgoraAgent):
             return True
         what = sign_instruction(self.key, {"type": "agora.call-off", "checkout": c["checkout"]})
         try:
-            d = self.status_data(await self.send(peer.rpc_url, {"type": "agora.call-off", "order": what})) or {}
+            async with asyncio.timeout(self.patience_s):
+                d = self.status_data(await self.send(peer.rpc_url, {"type": "agora.call-off", "order": what})) or {}
         except Exception:  # noqa: BLE001
             return False
         if d.get("type") == "agora.delivery" and c["status"] == "funded":
@@ -958,7 +961,8 @@ class EscrowAgent(AgoraAgent):
         if peer is None:
             return False
         try:
-            d = self.status_data(await self.send(peer.rpc_url, {"type": "agora.track", "checkout": c["checkout"]})) or {}
+            async with asyncio.timeout(self.patience_s):
+                d = self.status_data(await self.send(peer.rpc_url, {"type": "agora.track", "checkout": c["checkout"]})) or {}
         except Exception:  # noqa: BLE001
             return None
         if d.get("type") not in ("agora.delivery", "agora.delivery.none"):      # an error is no answer: it may have the parcel, and

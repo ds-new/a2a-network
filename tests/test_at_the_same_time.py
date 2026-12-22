@@ -12,6 +12,8 @@ from collections import Counter
 import httpx
 import pytest
 from test_hardening import cand, pay_into_escrow, shelf, shop_of
+from test_node import IDENT, doc, fake_services
+from test_open_network import human
 from test_prosumer import RAW, run, supplier
 from test_social import person
 from test_verified_v04c import DAY, HOUR, days, later, paper_of, tell, text
@@ -21,8 +23,14 @@ from agora.agents.base import reply
 from agora.agents.infra import EscrowAgent
 from agora.crypto import KeyPair, jws_decode_unverified
 from agora.node import store as st
+from agora.node.config import parse_config
+from agora.node.runtime import Node, build_agent
+from agora.protocol.mandates import checkout_mandate
 from agora.protocol.records import sign_instruction
 from agora.protocol.schema import PHYSICAL, make_intent
+from agora.protocol.social import OneTimeKey
+from agora.protocol.store import PER_AUTHOR, ObjectStore
+from agora.skills import market
 
 
 async def paid_for(w, buyer, shop):
@@ -178,6 +186,32 @@ def test_a_delivery_is_in_stock_before_anything_else_is_written_down():
     run(scenario)
 
 
+def test_the_log_makes_of_an_order_what_was_made_of_it_at_the_time():
+    """What was bought for a need is not bought a second time; what its owner picked out may be. After a restart both were the same."""
+    async def scenario(w):
+        one, other, alice = shop_of(w, inventory=1), shop_of(w, "other"), w.person("alice", ["coffee"], funds=300.0)
+        await w.up()
+        picked, needed = await one.produce("coffee"), await other.produce("coffee")
+        kept, log = json.loads(json.dumps(st.snapshot_buyer(alice), default=st._jsonable)), []
+        alice.note = lambda op, data: log.append(json.loads(json.dumps({"op": op, "t": clock.now(), **data}, default=st._jsonable)))
+        assert (await alice.buy(cand(picked), reservation=40))["status"] == "completed"
+        assert not alice.memory.bought
+        alice.profile.add_need(text="coffee", kind=PHYSICAL, category="coffee", max_price=40.0)
+        await alice.ingest([needed])
+        assert [p["status"] for p in (await alice.step())["purchases"]] == ["completed"]
+        assert list(alice.memory.bought) == [jws_decode_unverified(needed)[1]["offerId"]]
+        again = w.person("alice", ["coffee"])
+        st.restore_buyer(again, kept)
+        for e in log:
+            if e["op"] in ("order", "order_over"):
+                st.buyer_catches_up(again, e)
+        assert [e["op"] for e in log].count("order_over") == 2 and again.open_orders == {}
+        assert list(again.memory.bought) == list(alice.memory.bought)
+        assert [(n.status, n.satisfied_by) for n in again.profile.needs] == [(n.status, n.satisfied_by) for n in alice.profile.needs]
+        assert again.profile.needs[-1].status == "satisfied"
+    run(scenario)
+
+
 @pytest.mark.parametrize("early", [False, True])
 def test_a_parcel_that_is_there_and_back_before_its_seller_knows_goes_on_the_shelf(early):
     """The carrier has delivered, the buyer has sent it back, the escrow has refunded, and only then the seller hears that it has shipped at
@@ -240,6 +274,305 @@ def test_one_acceptance_at_a_time_and_what_was_bought_is_reported_whatever_happe
         await ben.ingest([tok])
         assert [p["status"] for p in (await ben.step())["purchases"]] == ["completed"]
     run(scenario)
+
+
+# ------------------------------------------------------------------ what every look a second time is good for (each fails without it)
+
+
+async def notice(who, shop, neg, eid):
+    """The buyer tells the seller that the money is in escrow."""
+    docs = dict(checkout=neg["checkout"], checkoutMandate=checkout_mandate(who.key, neg["checkout"]), openCheckoutMandate=who.open_checkout)
+    return await who.send(shop.rpc_url, {"type": "agora.funded", "escrowId": eid, **docs,
+                                         "signed": who.sign_step(shop.did, "agora.funded", None, escrowId=eid)})
+
+
+@pytest.mark.parametrize("question", ["agora.escrow.status", "agora.escrow.lock"])
+@pytest.mark.parametrize("units", [1, 5])
+def test_the_same_notice_twice_takes_one_unit_off_the_shelf(question, units):
+    """The first one waits for the escrow while the second one goes all the way."""
+    async def scenario(w):
+        shop, alice = shop_of(w, inventory=units), w.person("alice", ["coffee"], funds=300.0)
+        await w.up()
+        neg = await alice._negotiate(cand(await shop.produce("coffee")), 40.0)
+        eid, _, _ = await pay_into_escrow(w, alice, neg, tell=False)
+        send, gate, held = shop.client.send_message, asyncio.Event(), []
+
+        async def slow(url, msg, *a, **kw):
+            res = await send(url, msg, *a, **kw)
+            if msg["parts"][0]["data"]["type"] == question and not held:
+                held.append(1)
+                await gate.wait()
+            return res
+        shop.client.send_message = slow
+        first = asyncio.create_task(notice(alice, shop, neg, eid))
+        await asyncio.sleep(0.02)
+        await notice(alice, shop, neg, eid)
+        gate.set()
+        await first
+        for _ in range(3):
+            await shop.follow_up_orders()
+        c = w.escrow.contracts[eid]
+        assert (c["status"], c["delivered_at"] is not None) == ("funded", True)
+        assert shelf(shop).inventory == units - 1 and shop.metrics.counters["orders"] == 1
+    run(scenario)
+
+
+def test_the_last_unit_is_not_sold_out_for_the_one_who_has_it():
+    """The buyer tells the seller twice. The second notice has the last unit taken off the shelf, and it is about to be shipped; then the first
+    one gets its answer from the escrow, finds the shelf empty, and called the order off."""
+    async def scenario(w):
+        shop, alice = shop_of(w, inventory=1), w.person("alice", ["coffee"], funds=300.0)
+        await w.up()
+        neg = await alice._negotiate(cand(await shop.produce("coffee")), 40.0)
+        eid, _, _ = await pay_into_escrow(w, alice, neg, tell=False)
+        send, answered, shipped = shop.client.send_message, asyncio.Event(), asyncio.Event()
+
+        async def slow(url, msg, *a, **kw):
+            kind = msg["parts"][0]["data"]["type"]
+            if kind == "agora.ship":
+                await shipped.wait()
+            res = await send(url, msg, *a, **kw)
+            if kind == "agora.escrow.status" and not answered.is_set():
+                answered.set()
+                await asyncio.sleep(0.03)
+            return res
+        shop.client.send_message = slow
+        first = asyncio.create_task(notice(alice, shop, neg, eid))
+        await answered.wait()
+        second = asyncio.create_task(notice(alice, shop, neg, eid))
+        await asyncio.sleep(0.01)
+        assert shelf(shop).inventory == 0
+        await first
+        shipped.set()
+        await second
+        c = w.escrow.contracts[eid]
+        assert (c["status"], c["delivered_at"] is not None, shelf(shop).inventory) == ("funded", True, 0)
+    run(scenario)
+
+
+def test_two_buyers_and_one_unit_both_waiting_for_the_lock():
+    async def scenario(w):
+        shop = shop_of(w, inventory=1)
+        people = [w.person(n, ["coffee"], funds=300.0) for n in ("ann", "ben")]
+        await w.up()
+        tok, orders = await shop.produce("coffee"), []
+        for p in people:
+            neg = await p._negotiate(cand(tok), 40.0)
+            orders.append((p, neg, (await pay_into_escrow(w, p, neg, tell=False))[0]))
+        send = shop.client.send_message
+
+        async def slow(url, msg, *a, **kw):
+            res = await send(url, msg, *a, **kw)
+            if msg["parts"][0]["data"]["type"] == "agora.escrow.lock":
+                await asyncio.sleep(0.02)
+            return res
+        shop.client.send_message = slow
+        await asyncio.gather(*(notice(p, shop, n, e) for p, n, e in orders))
+        assert sorted((w.escrow.contracts[e]["status"], w.escrow.contracts[e]["delivered_at"] is not None) for _, _, e in orders) \
+            == [("cancelled", False), ("funded", True)]
+        assert shelf(shop).inventory == 0
+        books_balance(w)
+    run(scenario)
+
+
+def test_an_order_is_seen_through_once_whoever_gets_to_it():
+    """The carrier's answer was lost. The seller's own round and the buyer's second notice see it through at the same time."""
+    async def scenario(w):
+        shop, alice = shop_of(w, inventory=5), w.person("alice", ["coffee"], funds=300.0)
+        await w.up()
+        neg = await alice._negotiate(cand(await shop.produce("coffee")), 40.0)
+        eid, _, _ = await pay_into_escrow(w, alice, neg, tell=False)
+        send = shop.client.send_message
+
+        async def lost(url, msg, *a, **kw):
+            res = await send(url, msg, *a, **kw)
+            if msg["parts"][0]["data"]["type"] == "agora.ship":
+                raise ConnectionError("lost")
+            return res
+
+        async def slow(url, msg, *a, **kw):
+            res = await send(url, msg, *a, **kw)
+            await asyncio.sleep(0.01)
+            return res
+        shop.client.send_message = lost
+        await notice(alice, shop, neg, eid)
+        shop.client.send_message = slow
+        await asyncio.gather(shop._finish_order(eid), shop._finish_order(eid), notice(alice, shop, neg, eid))
+        assert (shop.metrics.counters["orders"], shop.sold_units["coffee"], shelf(shop).inventory) == (1, 1, 4)
+    run(scenario)
+
+
+def test_a_seller_claims_and_the_buyer_confirms_while_the_carrier_is_asked():
+    async def scenario(w):
+        shop, ann, ben = shop_of(w), w.person("ann", ["coffee"], funds=300.0), w.person("ben", ["coffee"], funds=300.0)
+        await w.up()
+        eid, _, _ = await pay_into_escrow(w, ann, await ann._negotiate(cand(await shop.produce("coffee")), 40.0))
+        await days(w, 3.4)
+        await paid_for(w, ben, shop)                                    # (somebody else's money is there as well)
+        send = w.escrow.client.send_message
+
+        async def meanwhile(url, msg, *a, **kw):
+            res = await send(url, msg, *a, **kw)
+            if msg["parts"][0]["data"]["type"] == "agora.track":
+                w.escrow.client.send_message = send
+                assert (await tell(ann, w.escrow, "agora.escrow.release", escrowId=eid))["type"] == "agora.settlement"
+            return res
+        w.escrow.client.send_message = meanwhile
+        assert (await tell(shop, w.escrow, "agora.escrow.claim", escrowId=eid))["type"] == "agora.error"
+        assert w.escrow.books[shop.did]["sales"] == 1
+        books_balance(w)
+    run(scenario)
+
+
+def test_a_carrier_that_does_not_answer_keeps_one_order_waiting_and_not_all():
+    """The seller asks for the money of two orders. For the first the escrow asks the carrier whether the parcel came back, and hears nothing. The
+    seller lost patience first, and never got to the second one."""
+    async def scenario(w):
+        shop, alice = shop_of(w), w.person("alice", ["coffee"], funds=300.0)
+        paper = shop
+        await w.up()
+        goods, _, _ = await pay_into_escrow(w, alice, await alice._negotiate(cand(await shop.produce("coffee")), 40.0))
+        news, _, _ = await pay_into_escrow(w, alice, await alice._negotiate(cand(await paper.publish(text("r", price=5.0, content="news"))), 40.0))
+        await days(w, 3.4)
+        w.escrow.patience_s = 0.05
+        ask, send = w.escrow.client.send_message, shop.client.send_message
+
+        async def nothing(url, msg, *a, **kw):
+            if msg["parts"][0]["data"]["type"] == "agora.track":
+                await asyncio.sleep(30)
+            return await ask(url, msg, *a, **kw)
+
+        async def with_a_little_patience(url, msg, *a, **kw):
+            try:
+                return await asyncio.wait_for(send(url, msg, *a, **kw), 0.5)
+            except TimeoutError:
+                raise httpx.ReadTimeout("no answer") from None
+        w.escrow.client.send_message, shop.client.send_message = nothing, with_a_little_patience
+        assert await shop.follow_up_orders() == 1
+        assert (w.escrow.contracts[goods]["status"], w.escrow.contracts[news]["status"]) == ("funded", "released")
+        w.escrow.patience_s = 30.0                                      # (and if the escrow has more patience than the seller, it is the same)
+        third, _, _ = await pay_into_escrow(w, alice, await alice._negotiate(cand(await paper.publish(text("s", price=5.0, content="more", title="more"))), 40.0))
+        await days(w, 3.4)
+        assert await shop.follow_up_orders() == 1 and w.escrow.contracts[third]["status"] == "released"
+    run(scenario)
+
+
+# ------------------------------------------------------------------ when the end of an order is written down, and when it is true
+
+
+def test_a_need_is_met_in_the_same_stroke_that_closes_its_order():
+    """She keeps the first of two parcels. While her agent asks about the second, the node is stopped, and writes its last snapshot: no order
+    in it, and the need still open. After the start it bought the same thing again."""
+    async def scenario(w):
+        shop, mei = shop_of(w), human(w, "mei")
+        await w.up()
+        for i in (1, 2):
+            need = mei.profile.add_need(text=f"beans {i}", kind=PHYSICAL, category="coffee", max_price=40.0)
+            await mei.buy(cand(await shop.produce("coffee")), reservation=40, need=need)
+        first, second = mei.open_orders
+        send, seen = mei.client.send_message, []
+
+        async def meanwhile(url, msg, *a, **kw):
+            if msg["parts"][0]["data"]["type"] == "agora.collect" or first not in mei.open_orders and not seen:
+                seen.append(json.loads(json.dumps(st.snapshot_buyer(mei), default=st._jsonable)))
+            return await send(url, msg, *a, **kw)
+        mei.client.send_message = meanwhile
+        await mei.judge(first, True)
+        (snap,) = [s for s in seen if first not in s["open_orders"]][:1]
+        assert [n["status"] for n in snap["needs"]] == ["satisfied", "pending"] and list(snap["open_orders"]) == [second]
+        await mei.judge(second, False)
+        assert [n.status for n in mei.profile.needs] == ["satisfied", "open"]
+    run(scenario)
+
+
+def test_the_last_snapshot_does_not_fall_into_what_somebody_has_begun(tmp_path):
+    async def scenario():
+        node = Node(parse_config(doc("consumer"), base_dir=tmp_path), http=httpx.AsyncClient())
+        node.agent = build_agent(node.cfg, identity=IDENT, services=fake_services())
+        written = []
+        node.snapshot = lambda: written.append(1)
+        async with node.turn:                                           # the principal has pressed something, and it is being done
+            node.last_snapshot()
+            assert written == []
+        node.last_snapshot()
+        assert written == [1]
+    asyncio.run(scenario())
+
+
+# ------------------------------------------------------------------ answers from anybody
+
+
+@pytest.mark.parametrize("items", [["x"], "x", {"offer": 1}, [None, {"offer": 5}, {"endorsement": 7}], 3])
+def test_a_shapeless_answer_costs_nobody_the_round(items):
+    async def scenario(w):
+        shop, alice, odd = shop_of(w), w.person("alice", ["coffee"], funds=300.0), shop_of(w, "odd")
+        await w.up()
+
+        async def on_query(ctx, data, handle):
+            return reply({"type": "agora.query.reply", "items": items})
+        odd.handlers["agora.query"] = on_query
+        odd.capabilities["coffee"]["advises"] = True
+        await odd.publish_capabilities()
+        await shop.publish_capabilities()
+        await w.gossip()
+        alice.friends[odd.did] = odd.rpc_url
+        need = alice.profile.add_need(text="coffee", kind=PHYSICAL, category="coffee", max_price=40.0)
+        need.attempts = 1
+        for ask in (market.ask_reviewers, market.ask_peers):
+            assert await ask(alice, need) == []
+        await shop.produce("coffee")
+        await w.gossip()
+        assert [p["status"] for p in (await alice.step())["purchases"]] == ["completed"]
+    run(scenario)
+
+
+def test_something_that_is_no_key_is_turned_away_at_the_door():
+    """She said yes to somebody who had sent no key along. The answer could not be sealed, and every round of the next two weeks ended there."""
+    async def scenario(w):
+        ann, eve = person(w, "ann"), person(w, "eve")
+        await w.up()
+        for bad in ("no key", "", 7, None, "A" * 43):                   # (the last one is a key: the one that makes every secret the same)
+            token = sign_instruction(eve.key, {"type": "agora.friend.request", "target": ann.did, "note": "hi", "card": eve.social.my_card(), "key": bad})
+            assert (await eve.send(ann.rpc_url, {"type": "agora.friend.request", "request": token}))
+            assert ann.social.incoming == {}, bad
+        ann.social.granted["h"] = {"to": eve.did, "url": eve.rpc_url, "key": OneTimeKey().dump(), "their_key": "no key", "at": clock.now()}      # from before
+        await ann.step()
+        assert ann.social.granted == {} and ann.metrics.counters["social_errors"] == 1
+    run(scenario)
+
+
+def test_an_author_with_too_many_objects_does_not_make_the_store_look_through_everything():
+    """One message with four hundred requests from one name, and for each of them the store went through all it had."""
+    clock.set_clock(clock.VirtualClock())
+
+    def ask(who, i):
+        later(1.0)
+        return make_intent(KeyPair.from_seed(who), consumer_url="http://x.example", text=f"coffee {i}", kind=PHYSICAL, category="coffee",
+                           max_price=30.0, region="SG")
+
+    class Counting(dict):
+        looks = 0
+
+        def values(self):
+            Counting.looks += 1
+            return super().values()
+    store = ObjectStore()
+    store.per_topic, store.per_kind = ({k: 10**6 for k in x} for x in (store.per_topic, store.per_kind))
+    for i in range(300):
+        store.add(ask(f"somebody {i}", i))
+    store._objects, crowd = Counting(store._objects), KeyPair.from_seed("a crowd").did
+    for i in range(60):
+        store.add(ask("a crowd", i))
+        mine = [p["text"] for _, p in store.intents.values() if p["consumer"] == crowd]
+        assert mine == [f"coffee {k}" for k in range(max(0, i + 1 - PER_AUTHOR["intent"]), i + 1)]        # the newest ones
+    assert Counting.looks == 1 and store.count("intent") == 300 + PER_AUTHOR["intent"]
+    # From now on it stays within its share. What it sends runs out after a while, and is not kept in some corner for good
+    for i in range(200):
+        later(DAY / 2)
+        store.gc()
+        store.add(ask("a crowd", i))
+    kept = [len(c) for c in store._crowds.values()]
+    assert 0 < store.count("intent") < PER_AUTHOR["intent"] and sum(kept) <= 2 * store.count("intent") + 31, kept
 
 
 # ------------------------------------------------------------------ everything at once
@@ -353,7 +686,7 @@ async def everything_at_once(w, seed):
     return {c["status"] for c in w.escrow.contracts.values()}
 
 
-@pytest.mark.parametrize("seed", range(12))
+@pytest.mark.parametrize("seed", range(50))
 def test_whatever_happens_at_the_same_time_every_order_is_settled_once(seed):
     run(lambda w: everything_at_once(w, seed))
 

@@ -192,7 +192,12 @@ class SocialLife:
         for did in [d for d, t in self.asked.items() if now - t > FORGET_S]:
             del self.asked[did]
         for h in list(self.granted):              # an acceptance that did not get through is tried again
-            report["friends"] += await self._send_acceptance(h)
+            try:
+                report["friends"] += await self._send_acceptance(h)
+            except Exception:  # noqa: BLE001  one that cannot be sent keeps nobody else waiting, and nothing will come of it
+                self.granted.pop(h, None)
+                self._keep_note()
+                self.agent.metrics.inc("social_errors")
         report["new_people"] = await self.look_around()
         self._suggest(now)
         for did, s in list(self.suggestions.items()):
@@ -255,7 +260,7 @@ class SocialLife:
         card = self._keep(r.get("card"))
         mutual = next((h for h, o in self.outgoing.items() if o["to"] == who), None)
         if (card is None or card["agent"] != who or who in self.blocked or who in self.agent.friends
-                or not isinstance(r.get("key"), str) or len(self.incoming) >= 50
+                or not OneTimeKey.usable(r.get("key")) or len(self.incoming) >= 50
                 or (mutual is None and who in self.asked and who not in self.suggestions)):
             return reply(RECEIVED)
         score, shared = self.match(card)

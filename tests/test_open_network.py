@@ -16,6 +16,7 @@ import ipaddress
 import json
 import re
 import ssl
+import threading
 import time
 from types import SimpleNamespace
 
@@ -23,9 +24,11 @@ import httpx
 import pytest
 
 from agora import clock
+from agora.a2a.client import ROUND, A2AClient, Patience
 from agora.a2a.egress import Egress, ours, reach
 from agora.a2a.egress import client as guarded_client
 from agora.a2a.limits import Limits, doorman
+from agora.agents.base import Peer
 from agora.agents.consumer import Reaction
 from agora.crypto import KeyPair
 from agora.mind.profile import Need
@@ -34,7 +37,7 @@ from agora.node.config import ConfigError, parse_config
 from agora.node.localnet import free_ports
 from agora.node.page import Page, buyers_view
 from agora.node.principal import HumanPrincipal
-from agora.node.runtime import Node, serve_app
+from agora.node.runtime import Node, Services, serve_app
 from agora.protocol.schema import INFORMATION, PHYSICAL, make_offer, verify_offer
 from agora.ranking.pipeline import Candidate
 from agora.sim.mock_llm import MockLLM
@@ -159,7 +162,7 @@ def test_what_kind_of_address_it_is():
         assert {a: reach(a) for a in addresses} == dict.fromkeys(addresses, kind)
 
 
-def test_a_public_node_calls_nobody_inside_its_network_because_somebody_says_so(monkeypatch):
+def test_a_public_node_calls_nobody_inside_its_network_because_somebody_says_so():
     import httpcore  # noqa: PLC0415
 
     class Wire:
@@ -177,14 +180,14 @@ def test_a_public_node_calls_nobody_inside_its_network_because_somebody_says_so(
                "meta.example": ["169.254.169.254"], "first-down.example": ["198.41.0.4", "93.184.216.34"], "bank.internal": ["10.0.0.9"]}
         asked = []
 
-        async def lookup(host, port, **kw):
+        def lookup(host, port):
             asked.append(host)
             if host not in dns and not host[0].isdigit():
                 raise OSError("unknown name")
             return [(2, 1, 6, "", (a, port)) for a in dns.get(host, [host])]
-        monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", lookup, raising=False)
         wire = Wire()
         guard = Egress(wire, named=["https://bank.internal:8443/", "http://127.0.0.1:9001"])
+        guard.look_up = lookup
         for host in ("evil.example", "lan.example", "meta.example", "127.0.0.1", "169.254.169.254", "10.0.0.5", "nowhere.example"):
             with pytest.raises(httpcore.ConnectError):
                 await guard.connect_tcp(host, 80)
@@ -203,6 +206,7 @@ def test_a_public_node_calls_nobody_inside_its_network_because_somebody_says_so(
             await guard.connect_tcp("both.example", 443)
         assert ours("127.0.0.1") and not ours("93.184.216.34") and not ours("2606:2800:21f:cb07:6820:80da:af6b:8b2c")
         inside = Egress(wire, private=True)                 # a network inside an organisation
+        inside.look_up = lookup
         assert await inside.connect_tcp("lan.example", 80) == "connected"
         for host in ("evil.example", "meta.example"):
             with pytest.raises(httpcore.ConnectError):
@@ -210,16 +214,101 @@ def test_a_public_node_calls_nobody_inside_its_network_because_somebody_says_so(
     asyncio.run(scenario())
 
 
-def test_a_certificate_is_checked_against_the_name_although_the_address_is_called(tmp_path, monkeypatch):
+def test_names_that_nobody_answers_for_do_not_hold_up_the_others():
+    """Looking up a name takes a thread. Twenty names whose server never answers, and after them the one of the bank."""
+    import httpcore  # noqa: PLC0415
+
+    class Wire:
+        async def connect_tcp(self, host, port, **kw):
+            await asyncio.get_running_loop().run_in_executor(None, time.sleep, 0)       # (the bank's name is looked up by the system's own threads)
+            return host
+
+    async def scenario():
+        gate = threading.Event()
+        guard = Egress(Wire(), named=["https://bank.example"])
+        guard.look_up = lambda host, port: gate.wait(20) and []
+        try:
+            strangers = [asyncio.create_task(guard.connect_tcp(f"x{i}.example", 443, timeout=0.3)) for i in range(20)]
+            await asyncio.sleep(0.05)
+            assert await asyncio.wait_for(guard.connect_tcp("bank.example", 443), 2) == "bank.example"
+            assert {type(e) for e in await asyncio.gather(*strangers, return_exceptions=True)} == {httpcore.ConnectTimeout}
+        finally:
+            gate.set()
+    asyncio.run(scenario())
+
+
+def test_a_round_does_not_wait_for_every_stranger_as_long_as_for_the_first():
+    """Dozens of strangers that never answer. Each may take its time, and all of them together may not: else a round of a node would
+    last for hours, whoever has them in it. And nobody is marked for it: it may be somebody else who says that they are there."""
+    async def scenario():
+        async def never(scope, receive, send):
+            if scope["path"] == "/slow":
+                await asyncio.sleep(3600)
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"{}"})
+        client = A2AClient(httpx.AsyncClient(transport=httpx.ASGITransport(app=never)))
+        client.deadline_s = 0.2
+        client.keep_for(["http://bank.example"], client.http)
+
+        async def ask(url) -> float:
+            t0 = time.monotonic()
+            with contextlib.suppress(httpx.ReadTimeout):
+                await client._request("GET", url)
+            return time.monotonic() - t0
+
+        async def a_round() -> list[float]:
+            ROUND.set(Patience())
+            await asyncio.gather(*(ask(f"http://x{i}.example/slow") for i in range(30)))      # (thirty at a time are waited for once)
+            took = [await ask(f"http://x{i}.example/slow") for i in range(25)]
+            assert await ask("http://bank.example/slow") > 0.19       # its own bank gets all the time there is
+            assert await ask("http://x0.example/quick") < 0.12 and (await client._request("GET", "http://x0.example/quick")) == b"{}"
+            return took
+        for _ in range(2):          # every round begins anew
+            took = await asyncio.create_task(a_round())
+            assert all(t > 0.19 for t in took[:8]) and all(t < 0.12 for t in took[10:]), took
+        assert ROUND.get() is None and await ask("http://x0.example/slow") > 0.19      # what is done outside of a round does not count
+        await client.aclose()
+    asyncio.run(scenario())
+
+
+def test_a_thousand_names_for_one_machine_are_one_machine(tmp_path):
+    """A name costs nothing, and all of them can lead to the same address: whoever told machines apart by name would soon know
+    nobody but the thousand agents of one."""
+    class Wire:
+        async def connect_tcp(self, host, port, **kw):
+            return host
+
+    async def scenario():
+        guard = Egress(Wire(), named=[])
+        far = {"honest.example": "198.51.100.7", "six.example": "2606:4700:1:2::1", "sixty.example": "2606:4700:1:2::99", "wrapped.example": "64:ff9b::c633:6407"}
+        guard.look_up = lambda host, port: [(2, 1, 6, "", (far.get(host, "93.184.216.34"), port))]
+        guard.may.add("none")                               # (addresses for documentation)
+        node = Node(parse_config({"agent": {"name": "bank", "role": "bank", "port": 1, "state_dir": "bank", "public_url": "https://bank.example"}},
+                                 base_dir=tmp_path))
+        node.egress = guard
+        node.open(st.load_or_create_identity(node.state_dir, with_principal=False), Services())
+        agent = node.agent
+        assert agent.max_peers_per_host == 4
+        for host in ["honest.example", "six.example"] + [f"x{i}.example" for i in range(50)] + ["sixty.example", "wrapped.example"]:
+            await guard.connect_tcp(host, 443)
+            agent._add_peer(Peer(f"did:key:{host}", f"https://{host}", f"https://{host}/a2a", [], host))
+        names = {p.name for p in agent.peers.values()}
+        assert set(far) <= names and len(names) == len(far) + 4, names
+        assert guard.machine_of("https://six.example/x") == guard.machine_of("https://sixty.example") == "2606:4700:1:2::/64"
+        assert guard.machine_of("https://wrapped.example") == guard.machine_of("https://honest.example") == "198.51.100.7"
+        assert guard.machine_of("https://unheard.example") == "unheard.example" and guard.machine_of("https://93.184.216.34:8443") == "93.184.216.34"
+        await node.close()
+    asyncio.run(scenario())
+
+
+def test_a_certificate_is_checked_against_the_name_although_the_address_is_called(tmp_path):
     certificates(tmp_path)
 
     async def scenario():
         server, task, port = await serve_app(hello, "127.0.0.1", 0, cert=tmp_path / "cert.pem", key=tmp_path / "key.pem")
 
-        async def lookup(host, port, **kw):
-            return [(2, 1, 6, "", ("127.0.0.1", port))]
-        monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", lookup, raising=False)
         c, guard = guarded_client(ssl.create_default_context(cafile=str(tmp_path / "ca.pem")), named=[])
+        guard.look_up = lambda host, port: [(2, 1, 6, "", ("127.0.0.1", port))]
         guard.may.add("none")                               # (the only addresses a test can have,
         guard.ours = lambda a: False                        # and they are this machine's)
         try:

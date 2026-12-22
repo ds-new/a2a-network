@@ -957,6 +957,7 @@ class ConsumerAgent(AgoraAgent):
         if outcome["status"] == "completed":
             if need.status != "satisfied":   # also when its deadline passed while the paid order was open
                 need.status, need.satisfied_by = "satisfied", it.offer_id
+            if need.satisfied_by == it.offer_id:      # (known since the order was closed: see order_ended)
                 report["needs_satisfied"].append(need.need_id)
             self.memory.producers[it.producer]["bought_ok"] += 1
             self.profile.learn(it.offer["category"], 1.0)
@@ -1501,10 +1502,23 @@ class ConsumerAgent(AgoraAgent):
                                      "units": o["quantity"] if o["kind"] == PHYSICAL else 1, "unitPrice": o["unitPrice"]})
             self.open_orders.pop(eid, None)
             self._asked_at.pop(eid, None)
+            self.order_ended(offer, ctx.get("need"), status)
             if status == "completed" and ctx.get("purpose") == "input" and self.on_input is not None:
                 self.on_input(offer["category"], o["quantity"] if o["kind"] == PHYSICAL else 1, float(o["unitPrice"]))
-            if status == "refunded":
-                self.memory.went_back(offer)
+
+    def order_ended(self, offer: dict, need_id: str | None, status: str, at: float | None = None) -> None:
+        """What the end of an order (which is off the list) means for the thing, and for the need it was for. Now, and not when
+        whoever closed the order gets to it: until then a snapshot may be written, with no order in it and the need still open, and
+        after a restart it would be bought a second time. (Also what the log means that is read after a crash.)"""
+        if status in ("completed", "refunded") and need_id is not None:      # (what the principal picks out may be bought again)
+            self.memory.bought.add(offer["offerId"])
+        if status == "refunded":
+            self.memory.went_back(offer, at)
+        need = next((n for n in self.profile.needs if n.need_id == need_id), None)
+        if need is not None and need.status != "satisfied" and status == "completed":
+            need.status, need.satisfied_by = "satisfied", offer["offerId"]
+        else:
+            self._reopen_need(need_id)
 
     async def _pay_for(self, eid: str, order: dict) -> str:
         """Have the bank pay for an order. "paid" (the receipt is on record now), "refused", or "unknown" (no answer

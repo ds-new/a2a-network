@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import itertools
 import json
+import time
+from contextvars import ContextVar
 from typing import Any, AsyncIterator, Iterable
 from urllib.parse import urlsplit
 
@@ -17,11 +20,36 @@ from .card import jsonrpc_url, verify_agent_card
 from .types import A2A_VERSION, AGENT_CARD_PATH, A2AError, InvalidAgentResponseError, checked_answer
 
 
-
 def at(url: str) -> tuple[str, int]:
     """Where a URL leads: host and port."""
     u = urlsplit(url)
     return (u.hostname or "").lower(), u.port or (443 if u.scheme == "https" else 80)
+
+
+class Patience:
+    """How long one round of an agent has been waiting for strangers (for several of them at a time: once), and how long it
+    waits for the next one. A round asks dozens of them, and any number of names and ports cost nothing: if each took all the time
+    an answer may take, the round would last for hours. So once it has waited as long as ten answers may take, the others get a
+    sixth of it each. Nobody is marked as slow: whose address it is, only the one who is there can say."""
+
+    def __init__(self) -> None:
+        self.waited, self._asked, self._since = 0.0, 0, 0.0
+
+    def __enter__(self) -> None:
+        if self._asked == 0:
+            self._since = time.monotonic()
+        self._asked += 1
+
+    def __exit__(self, *_) -> None:
+        self._asked -= 1
+        if self._asked == 0:
+            self.waited += time.monotonic() - self._since
+
+    def within(self, deadline_s: float) -> float:
+        return deadline_s if self.waited < 10 * deadline_s else deadline_s / 6
+
+
+ROUND: ContextVar["Patience | None"] = ContextVar("round", default=None)       # (of the task that goes round, and those it starts)
 
 
 class A2AClient:
@@ -83,11 +111,15 @@ class A2AClient:
         """The body of a successful response, whole and in time."""
         if self.deadline_s is None:
             return await self._read(method, url, **kw)
+        stranger = self._kept is None or at(url) not in self._kept[0]
+        patience = ROUND.get() if stranger else None
+        within = self.deadline_s if patience is None else patience.within(self.deadline_s)
         try:
-            async with asyncio.timeout(self.deadline_s):
-                return await self._read(method, url, **kw)
+            with patience or contextlib.nullcontext():
+                async with asyncio.timeout(within):
+                    return await self._read(method, url, **kw)
         except TimeoutError as exc:
-            raise httpx.ReadTimeout(f"no complete answer within {self.deadline_s:g} seconds") from exc
+            raise httpx.ReadTimeout(f"no complete answer within {within:g} seconds") from exc
 
     async def _read(self, method: str, url: str, **kw) -> bytes:
         """With ``max_response`` set, a response that is larger is not read to its end."""
