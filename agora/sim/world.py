@@ -35,7 +35,7 @@ import asyncio
 import math
 import random
 import statistics
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
@@ -601,7 +601,7 @@ class World:
     async def setup(self) -> None:
         clock.set_clock(self.vclock)
         ids.seed(self.cfg.seed)   # identifiers end up inside signed objects: seeded, a run can be repeated exactly
-        object_store.SHARED = object_store._Shared(500_000)   # one process for all: each object is verified and kept once
+        object_store.SHARED = object_store._Shared(30_000)   # one process for all: each object is verified and kept once
         crypto.STATS.clear()
         cfg, rng = self.cfg, self.rng
         if cfg.transport == "memory":
@@ -827,6 +827,8 @@ class World:
                     await o.accept_invite(c.invite())   # they know each other: one hands the other an invite
                 self.met_before.add(frozenset((o.did, c.did)))
         # latent demand and latent supply are announced: interest cards and capability cards
+        for f in {id(f): f for f in [*self.sellers, *self.buy_faces]}.values():
+            f.decision_log = deque(maxlen=60)      # (the report quotes the last few; a node keeps more for its principal)
         await self._gather([b.share_card() for b in self.buy_faces])
         if self.platform is not None:
             await platform_sim.open_doors(self, self.platform)

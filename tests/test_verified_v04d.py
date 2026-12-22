@@ -226,6 +226,26 @@ def test_nobody_can_spoil_a_statement_with_what_a_payment_is_called(reference):
     run(scenario)
 
 
+@pytest.mark.parametrize("reads", [True, False])
+def test_a_used_receipt_is_used_for_good(reads):
+    """What was used is forgotten after a month: by then a receipt is too old. What the statement has not been read as far as is not
+    too old to be sent back, so there nothing is forgotten (found when reading this over, in no version that anybody had)."""
+    async def scenario(w):
+        shop, alice = shop_of(w), w.person("alice", ["coffee"], funds=300.0)
+        await w.up()
+        assert (await alice.buy(cand(await shop.produce("coffee")), reservation=40))["status"] == "completed"
+        receipt = next(m["receipt"] for m in w.bank.done.values() if m["payee"] == w.escrow.did)
+        had = money(w, alice, shop)
+        if not reads:
+            del w.bank.handlers["agora.statement"]                          # a bank that does not know what that is
+        w.escrow._receipts.update({f"x{i}": clock.now() for i in range(1000)})
+        await days(w, 40)
+        assert (len(w.escrow._receipts) < 1000) == reads
+        d = alice.status_data(await alice.send(w.escrow.rpc_url, {"type": "agora.escrow.fund", "escrowId": "x", "receipt": receipt}))
+        assert d["type"] == "agora.error" and ("too old" if reads else "already used") in d["error"] and money(w, alice, shop) == had
+    run(scenario)
+
+
 # ------------------------------------------------------------------ what is on its way back
 
 
@@ -372,6 +392,11 @@ def test_too_dear_is_for_as_long_as_it_is():
         assert shop.too_much_for(alice.did, beans)
         later(7 * DAY)                                                      # and after a week it is worth a question, card or no card
         assert not shop.too_much_for(alice.did, beans)
+        shop.too_dear[alice.did, PHYSICAL, "coffee"] = (20.0, clock.now() - 8 * DAY)       # what she said last month is no part of what she says now
+        await alice.share_card()
+        await w.gossip()
+        await offered(shop, alice, thing("very rare", 48.0, title="very rare beans"))
+        assert list(shop.too_dear.values()) == [(48.0, clock.now())]
         again = type(shop)("roaster", port=shop.port, http=w.net.client(), brain=shop.brain)
         st.restore_seller(again, json.loads(json.dumps(st.snapshot_seller(shop), default=st._jsonable)))
         assert again.too_dear == shop.too_dear != {}
@@ -590,7 +615,6 @@ def test_one_bad_piece_does_not_shut_out_the_batch_for_ever():
 
         def shut(a=alice):
             return a.done_with({**offer, "offerId": "what it is called at another price"})
-        alice.memory.went_back(offer)                                       # (what a step books)
         assert shut()
         later(3 * DAY)
         assert not shut()

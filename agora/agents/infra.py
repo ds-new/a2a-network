@@ -654,7 +654,8 @@ class EscrowAgent(AgoraAgent):
     def housekeeping(self) -> None:
         super().housekeeping()
         now = clock.now()
-        old = min(now - self.receipt_age_s - 86400.0, self._read_until or now)      # (what has not been read yet may be one of these)
+        # (not while the statement has not been read as far: there, "not on this list" means that nobody has used it)
+        old = min(now - self.receipt_age_s - 86400.0, self._read_until)
         if len(self._receipts) > 1000:
             self._receipts = {k: t for k, t in self._receipts.items() if t >= old}
         if len(self._bounced) > 1000:      # (rare, and its payer may be away for long)

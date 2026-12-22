@@ -1073,12 +1073,15 @@ class MerchantAgent(AgoraAgent):
         """It has told us in the last week that this much is more than its principal wants to pay for such a thing. Something
         clearly cheaper is a reason to come back, and so is a card of theirs from after that which allows for more; the same
         again is not, and it is held against us."""
-        most, when = self.too_dear.get((did, offer["kind"], offer["category"]), (math.inf, 0.0))
-        price = offer["price"]["amount"]
-        if price <= CHEAPER * most or clock.now() - when > 7 * 86400.0:
-            return False
+        return offer["price"]["amount"] > CHEAPER * self._too_dear(did, offer["kind"], offer["category"])
+
+    def _too_dear(self, did: str, kind: str, category: str) -> float:
+        """The lowest price that they have said is too much, as far as that still stands."""
+        price, when = self.too_dear.get((did, kind, category), (math.inf, 0.0))
         card = self.subscriber_cards.get(did) or (self.store.interest_cards.get(did) or (None, None))[1]
-        return card is None or card["issuedAt"] <= when or price > (card_price_cap(card, offer["kind"], offer["category"]) or 0.0)
+        past = clock.now() - when > 7 * 86400.0 or (
+            card is not None and card["issuedAt"] > when and price <= (card_price_cap(card, kind, category) or 0.0))
+        return math.inf if past else price
 
     def grounds_for(self, did: str, intent_id: str | None = None) -> tuple[dict | None, str | None]:
         """What entitles us to approach this agent unasked: the need it broadcast, its subscription to us, or
@@ -1165,7 +1168,8 @@ class MerchantAgent(AgoraAgent):
             # (at the price they were shown: it may have come down since)
             what = (who, self.listings[sku].kind, cat)
             price = self.approached.get((who, sku), (0.0, self.offer_of_sku[sku][1]["price"]["amount"]))[1]
-            before = self.too_dear.pop(what, (math.inf, 0.0))[0]
+            before = self._too_dear(*what)
+            self.too_dear.pop(what, None)
             self.too_dear[what] = (min(price, before), clock.now())
             if len(self.too_dear) > 5_000:
                 for old in list(self.too_dear)[:1_000]:

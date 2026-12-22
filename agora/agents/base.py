@@ -673,5 +673,4 @@ class AgoraAgent:
         self.store.gc()
         self.server.forget_finished(self.keep_tasks_s)
         self._forget_owners()
-        if len(self._cache) > 64:
-            self._cache.clear()
+        self._cache = {k: hit for k, hit in self._cache.items() if hit[0] == self.store.version}

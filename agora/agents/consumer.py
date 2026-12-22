@@ -959,7 +959,6 @@ class ConsumerAgent(AgoraAgent):
             reasons = ["need-match"]
         elif outcome["status"] == "refunded":
             self.memory.producers[it.producer]["refunded"] += 1
-            self.memory.went_back(it.offer)
             reasons = None
         else:
             if outcome["status"] == "undelivered":
@@ -1498,6 +1497,8 @@ class ConsumerAgent(AgoraAgent):
                                      "units": o["quantity"] if o["kind"] == PHYSICAL else 1, "unitPrice": o["unitPrice"]})
             self.open_orders.pop(eid, None)
             self._asked_at.pop(eid, None)
+            if status == "refunded":
+                self.memory.went_back(offer)
 
     async def _pay_for(self, eid: str, order: dict) -> str:
         """Have the bank pay for an order. "paid" (the receipt is on record now), "refused", or "unknown" (no answer
