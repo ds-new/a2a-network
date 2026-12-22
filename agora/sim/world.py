@@ -179,6 +179,7 @@ class SimConfig:
     producer_learning: bool = True  # False: producers target from interest cards only, ignoring feedback
     seller_push: bool = True      # False: nobody approaches anybody; sellers publish and answer only
     buyer_pull: bool = True       # False: nobody goes looking; buyers only react to what reaches them
+    browse: bool = True           # False: they look only for what was asked for, and not for what might please
     evidence: bool = True         # False: buyers ignore test reports
     compare_quotes: bool = True   # False: one seller per need
     # ---- v0.4: what lets the economy say no (see the module's docstring)
@@ -265,7 +266,7 @@ class Principal:
             price_max={c: round(self.worth_about(PHYSICAL, c), 2) for c in self.favorites if c in PHYSICAL_CATS},
             info_price_max=round(max(self.worth_about(INFORMATION, c) for c in self.favorites if c in INFO_CATS), 2), attention_per_tick=rng.randint(4, 7),
             disclosure=rng.choices(["public", "subscribers", "private"], weights=[0.5, 0.35, 0.15])[0],
-            region=rng.choice(["SG", "US"]))
+            region=rng.choice(["SG", "US"]), browse=self.world.cfg.browse)
         return prof
 
     def stated_baseline(self, cat: str) -> float:

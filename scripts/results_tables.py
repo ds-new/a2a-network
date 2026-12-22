@@ -35,10 +35,12 @@ ARMS = {
     "platform-free": ("平台 C：可以议价，不抽成", "platform C: bargaining, takes nothing"),
     "no-seller-push": ("关掉卖方主动", "no seller approaches anyone"),
     "no-buyer-pull": ("关掉买方主动", "no buyer goes looking"),
+    "no-browse": ("买方只找提过的", "buyers look only for what was asked for"),
     "no-push-no-pull": ("都关掉", "neither"),
     "no-evidence": ("买方不看评测", "buyers ignore test reports"),
     "no-compare": ("一条需求只问一家", "one seller asked per request"),
     "wash": ("假货商给自己刷 4 个假买家", "the counterfeiter invents 4 customers"),
+    "all-x": ("人人带 X 技能", "everybody has X's skills"),
 }
 MEASURES: dict[str, tuple[str, str, int]] = {
     "deals": ("成交笔数（全部）", "deals (all)", 1),
@@ -150,13 +152,13 @@ class Page:
                           [[self.label(k), *(self.diff(a, "full", k) for a in arms)] for k in keys])
 
     def principle(self) -> list[str]:
-        arms = [a for a in ("full", "no-seller-push", "no-buyer-pull", "no-push-no-pull") if a in self.heads]
+        arms = [a for a in ("full", "no-seller-push", "no-browse", "no-buyer-pull", "no-push-no-pull") if a in self.heads]
         keys = ["deals", "need_fulfilment", "welfare.to_persons", "welfare.to_sellers", "welfare.value_created", "proposals_sent",
                 "network.a2a_messages_per_agent_round"]
         return self.table(["", *map(self.arm, arms)], [[self.label(k), *(self.col(a, k) for a in arms)] for k in keys])
 
     def principle_diff(self) -> list[str]:
-        arms = [a for a in ("no-seller-push", "no-buyer-pull") if a in self.heads]
+        arms = [a for a in ("no-seller-push", "no-browse", "no-buyer-pull") if a in self.heads]
         keys = ["deals", "need_fulfilment", "welfare.to_persons", "welfare.to_sellers", "welfare.value_created"]
         name = self.t("{}之后的变化", "change: {}")
         return self.table(["", *(name.format(self.arm(a)) for a in arms)], [[self.label(k), *(self.diff("full", a, k) for a in arms)] for k in keys])
@@ -186,7 +188,7 @@ class Page:
         return self.table([self.t("类型", "kind"), self.t("卖方 → 买方", "seller → buyer"), self.t("成交笔数", "deals"), self.t("成交额", "value")], rows)
 
     def aids(self) -> list[str]:
-        arms = [a for a in ("no-evidence", "no-compare", "wash") if a in self.heads]
+        arms = [a for a in ("no-evidence", "no-compare", "wash", "all-x") if a in self.heads]
         keys = ["need_fulfilment", "welfare.to_persons", "welfare.to_sellers", "needs_paid_over_list", "mean_true_quality_bought", "safety.paid_to_bad_actors"]
         return self.table(["", self.arm("full"), *(self.t("差：", "change: ") + self.arm(a) for a in arms)],
                           [[self.label(k), self.col("full", k), *(self.diff("full", a, k) for a in arms)] for k in keys])
@@ -250,11 +252,11 @@ class Page:
     SECTIONS = [
         ("platform", "网络和平台：谁得到了多少", "Network and platform: who gets what"),
         ("platform-diff", "网络减去平台（按种子配对）", "Network less platform (paired by seed)"),
-        ("principle", "第一原则：各关掉一半", "The first principle: one half at a time"),
-        ("principle-diff", "关掉一半之后的变化（按种子配对）", "What changes without one half (paired by seed)"),
+        ("principle", "第一原则：各关掉一部分", "The first principle: one part at a time"),
+        ("principle-diff", "关掉一部分之后的变化（按种子配对）", "What changes without one part (paired by seed)"),
         ("touch", "每笔成交最先由谁发起", "What set each deal in motion"),
         ("quadrants", "四个象限：谁卖给谁", "Goods and information, produced and consumed"),
-        ("aids", "取证、比价、刷单", "Evidence, comparing, staged customers"),
+        ("aids", "取证、比价、刷单、X 技能", "Evidence, comparing, staged customers, X's skills"),
         ("x-skills", "X 的推荐技能（同一网络里，一半人带、一半人不带）", "X's ranking skills (within one network, half of the persons each)"),
         ("facts", "其他", "Also"),
     ]

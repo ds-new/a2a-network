@@ -13,6 +13,7 @@ Comparisons (each turns one part of the first principle off):
 
     --no-seller-push     nobody approaches anybody: sellers publish and answer, never propose
     --no-buyer-pull      nobody goes looking: buyers only react to what reaches them
+    --no-browse          buyers go looking for what was asked for, and for nothing else
     --no-evidence        buyers ignore test reports
     --no-compare         one seller per need, no second price
     --platform           a central platform between persons and sellers (the baseline, see sim/platform.py)
@@ -61,7 +62,7 @@ def markdown(rep: dict) -> str:
     cfg = rep["config"]
     L = ["# Agora agent-network simulation report", "",
          f"{rep['agents']} agents, {cfg['rounds']} rounds, transport `{cfg['transport']}`, seed {cfg['seed']}. "
-         f"Switches: seller_push={cfg['seller_push']}, buyer_pull={cfg['buyer_pull']}, evidence={cfg['evidence']}, "
+         f"Switches: seller_push={cfg['seller_push']}, buyer_pull={cfg['buyer_pull']}, browse={cfg['browse']}, evidence={cfg['evidence']}, "
          f"compare_quotes={cfg['compare_quotes']}.", "",
          "## The first principle: who set each deal in motion", ""]
     L += _table(["first touch", "deals", "value"],
@@ -222,9 +223,10 @@ def summarize(reports: list[dict]) -> dict:
 
     heads = [headline(r) for r in reports]
     out: dict = {"seeds": [r["config"]["seed"] for r in reports],
-                 "switches": {k: reports[0]["config"][k] for k in ("seller_push", "buyer_pull", "evidence", "compare_quotes",
+                 "switches": {k: reports[0]["config"][k] for k in ("seller_push", "buyer_pull", "browse", "evidence", "compare_quotes",
                                                                    "suppliers", "data_vendors", "reviewers", "creators",
-                                                                   "platform", "platform_bargain", "platform_commission_bps", "wash", "budgets")}}
+                                                                   "platform", "platform_bargain", "platform_commission_bps", "wash", "budgets",
+                                                                   "x_fraction")}}
     for k in sorted({k for h in heads for k in h}):
         out[k] = ms([h.get(k) for h in heads])
     out["money_conserved_all"] = all(r["totals"]["money_conserved"] for r in reports)
@@ -249,6 +251,7 @@ def main() -> int:
     ap.add_argument("--no-producer-learning", action="store_true", help="comparison: producers ignore feedback")
     ap.add_argument("--no-seller-push", action="store_true", help="comparison: nobody approaches anybody")
     ap.add_argument("--no-buyer-pull", action="store_true", help="comparison: nobody goes looking")
+    ap.add_argument("--no-browse", action="store_true", help="comparison: buyers look only for what was asked for")
     ap.add_argument("--no-evidence", action="store_true", help="comparison: buyers ignore test reports")
     ap.add_argument("--no-compare", action="store_true", help="comparison: one seller per need")
     ap.add_argument("--platform", action="store_true", help="baseline: a central platform between persons and sellers")
@@ -257,6 +260,7 @@ def main() -> int:
     ap.add_argument("--classic", action="store_true", help="the v0.3 economy: full shelves, no budgets, every fake recognized")
     ap.add_argument("--wash", type=int, default=0, help="customers the counterfeit seller invents for itself")
     ap.add_argument("--social", type=float, default=None, help="share of persons open to meeting people (default 0.6)")
+    ap.add_argument("--x-share", type=float, default=0.5, help="share of persons whose agent has X's ranking skills (on a platform: all)")
     ap.add_argument("--v02-economy", action="store_true",
                     help="the v0.2 population: no suppliers, data vendors, reviewers or creators")
     ap.add_argument("--out", default="runs/latest")
@@ -274,7 +278,7 @@ def main() -> int:
                   scammers=not args.no_scammers, llm=args.llm, trajectories=args.trajectories,
                   producer_learning=not args.no_producer_learning, seller_push=not args.no_seller_push,
                   buyer_pull=not args.no_buyer_pull, evidence=not args.no_evidence,
-                  compare_quotes=not args.no_compare)
+                  compare_quotes=not args.no_compare, browse=not args.no_browse, x_fraction=args.x_share)
         cfg = SimConfig.scaled(args.agents, **kw) if args.agents else SimConfig(consumers=args.consumers, **kw)
         if args.classic:
             cfg = cfg.classic()
