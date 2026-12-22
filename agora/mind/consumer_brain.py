@@ -70,8 +70,9 @@ class ConsumerRuleBrain:
         return it.offer["price"]["amount"] > 0 or it.offer_id not in agent.memory.decided
 
     async def gather(self, agent, obs: dict) -> list[Decision]:
-        """Go and get what open needs require: search, ask producers, ask friends. What is found is added to
-        obs["items"]. Once per tick, whoever decides about it afterwards. Returns the requests to broadcast."""
+        """Go and get what open needs require: search, ask producers, ask friends. And with attention to spare, what
+        the principal might like among all that is known here. What is found is added to obs["items"]. Once per tick,
+        whoever decides about it afterwards. Returns the requests to broadcast."""
         if obs.get("gathered"):
             return []
         obs["gathered"] = True
@@ -109,6 +110,15 @@ class ConsumerRuleBrain:
                 decisions.append(Decision("intent", need.need_id, reason="search, producers and friends had nothing "
                                           "suitable; broadcasting a signed intent so producers can come to us"))
             need.attempts += 1
+        places = obs["browse"] = agent.places_to_browse(obs.get("attention_used", 0)) if self.pull else 0
+        tool = next((t for t in ("x_retrieve", "search_local") if skills.has(t)), None)
+        if places and tool:
+            known = {it.offer_id for it in obs["items"]}
+            for it in await skills.call(agent, tool, k=2 * places):   # (some of it will not pass the checks)
+                if it.offer_id not in known:
+                    it.source, it.meta["browsed"] = "search", True
+                    obs["items"].append(it)
+                    agent.browsed_at = obs["now"]
         return decisions
 
     async def _decide_items(self, agent, items, needs, obs) -> list[Decision]:
@@ -224,10 +234,13 @@ class ConsumerRuleBrain:
         places = slots - explore
         alien = {it.offer_id for it in eligible if it.source in UNASKED and agent.is_stranger(it.producer, it.offer["price"]["amount"])}
         few = agent.strangers_left(places) if len(eligible) > places or prof.attention_per_day is not None else places
+        own = obs.get("browse", places)       # how much of what the agent found by itself
         for round_ in (1, 2):
             for it in eligible:
-                if len(accepted) < places and it.offer_id not in accepted and (it.offer_id not in alien or few > 0):
+                found = it.meta.get("browsed", False)
+                if len(accepted) < places and it.offer_id not in accepted and (it.offer_id not in alien or few > 0) and (not found or own > 0):
                     few -= it.offer_id in alien
+                    own -= found
                     accepted.add(it.offer_id)
                     decisions.append(Decision("accept", it.offer_id, reason=self._accept_reason(agent, it, util, xs)))
             if prof.attention_per_day is not None:

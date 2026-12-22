@@ -84,7 +84,7 @@ config error: input[0].category: 'raw:tea' is not an input of any capability
 
 **[sell]**：`referral_bps`（300）、`regions`、`min_margin`（0.15）、`ttl_hours`（48）、`min_batch`（5）、`open_with_stock`（true）。`[[sell.capability]]`：`category`、`kind`、`unit_cost`、`base_price`、`inputs`、`input_price`、`min_quantity`、`trade`、`lead_days`、`paid_only`、`advises`。`[[sell.product]]`：上架用的模板：`category`、`title`、`description`、`tags`、`inventory`、`content` / `teaser`、`ttl_hours`。每个 capability 至少一份。
 
-**[buy]**：`region`、`disclosure`（public / subscribers / private）、`budget`（每 30 天的上限）、`max_item_price`、`max_order_amount`、`likes`、`dislikes`、`price_max`、`default_price_max`、`info_price_max`、`attention_per_tick`、`attention_per_day`（真人默认 12）、`exact_words`、`max_quantity`、`trade`、`explore`、`use_evidence`、`compare_quotes`、`use_x_skills`。`[[buy.need]]`：`text`、`kind`、`category`、`max_price`、`quantity`、`ttl_hours`、`purpose`，只在第一次启动时加入。`[[buy.checkout_item]]`：授权允许买什么，不写就按上面的设置推出来。
+**[buy]**：`region`、`disclosure`（public / subscribers / private）、`budget`（每 30 天的上限）、`max_item_price`、`max_order_amount`、`likes`、`dislikes`、`price_max`、`default_price_max`、`info_price_max`、`attention_per_tick`、`attention_per_day`（真人默认 12）、`exact_words`、`max_quantity`、`trade`、`browse`（注意力有空时，自己去找你可能喜欢的；个人默认开，做生意的默认关）、`explore`（偶尔看点你没提过的）、`use_evidence`、`compare_quotes`、`use_x_skills`。`[[buy.need]]`：`text`、`kind`、`category`、`max_price`、`quantity`、`ttl_hours`、`purpose`，只在第一次启动时加入。`[[buy.checkout_item]]`：授权允许买什么，不写就按上面的设置推出来。
 
 **[buy.social]**：写了才交友，不写就谁也不找、谁也不答。`adult = true`（必须）、`seeking`（friends / activity-partner / professional / language-exchange）、`languages`、`about`、`tags`、`contact`（只在两边都点头之后加密交给对方）。
 

@@ -68,6 +68,7 @@ class UserProfile:
     disclosure: str = "public"           # public | subscribers | private
     forward_to_friends: bool = True
     explore: bool = True                 # may the agent occasionally show something outside stated interests?
+    browse: bool = True                  # with attention to spare, does it look for what they might like among all it knows of?
     max_quantity: int = 2                # most units of one thing bought at once (a business buying inputs sets this high)
     trade: bool = False                  # buys inputs for its own production (raw materials, datasets)
     use_evidence: bool = True            # look for independent test reports before buying goods for a need

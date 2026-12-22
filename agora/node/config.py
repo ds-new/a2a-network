@@ -118,6 +118,7 @@ class BuyConfig:
     max_quantity: int = 2
     trade: bool = False
     explore: bool = False
+    browse: bool | None = None             # look for things nobody asked for, with attention to spare. Default: a person yes, a business no
     use_evidence: bool = True
     compare_quotes: bool = True
     use_x_skills: bool = False
@@ -481,7 +482,7 @@ def _buy(t: _Table) -> BuyConfig:
         attention_per_tick=t.num("attention_per_tick", 6, lo=0, integer=True),
         attention_per_day=t.num("attention_per_day", None, lo=0, integer=True), exact_words=t.bool("exact_words", True),
         max_quantity=t.num("max_quantity", 2, lo=1, integer=True), trade=t.bool("trade", False),
-        explore=t.bool("explore", False), use_evidence=t.bool("use_evidence", True),
+        explore=t.bool("explore", False), browse=t.bool("browse", None), use_evidence=t.bool("use_evidence", True),
         compare_quotes=t.bool("compare_quotes", True), use_x_skills=t.bool("use_x_skills", False),
         checkout_items=items, needs=[_need(x) for x in t.tables("need")],
         social=_social(x) if (x := t.sub("social")) is not None else None)

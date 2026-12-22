@@ -8,7 +8,7 @@ Sell drive:  demand_scan
 from __future__ import annotations
 
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from functools import lru_cache
 
 from .. import clock
@@ -127,16 +127,25 @@ async def labels_check(agent, items: list[Candidate]) -> dict[str, tuple[str, st
 
 def within_reach(agent, offer: dict, need=None) -> bool:
     """Could the principal have this at all: does it ship to them, is it not sold by the lot only, and for a request, can
-    its price come down to the limit? Asked before the best few are taken: what cannot be had takes up no place."""
-    most = need.quantity if need is not None else agent.profile.max_quantity
-    return (offer.get("minQuantity", 1) <= most
-            and (offer["kind"] != PHYSICAL or agent.profile.region in offer["shipping"]["regions"])
-            and (need is None or offer["price"]["amount"] <= need.max_price * (1.15 if agent.haggle else 1.0)))
+    its price come down to the limit? If nothing was asked for: is it new to them, and within what they said they would
+    look at? Asked before the best few are taken: what cannot be had takes up no place."""
+    p, price = agent.profile, offer["price"]["amount"]
+    if (offer.get("minQuantity", 1) > (need.quantity if need is not None else p.max_quantity)
+            or offer["kind"] == PHYSICAL and p.region not in offer["shipping"]["regions"]):
+        return False
+    if need is not None:
+        return price <= need.max_price * (1.15 if agent.haggle else 1.0)
+    return (offer["offerId"] not in agent.memory.decided and offer["category"] not in p.dislikes
+            and price <= p.price_ceiling(offer["kind"], offer["category"]) and (p.trade or not offer.get("trade")))
+
+
+VARIETY = 0.85        # what one more of the same category counts for, next to the one before
 
 
 async def search_local(agent, need=None, k: int = 10, explore: bool = False) -> list[Candidate]:
-    """Search verified offers already known: for a need, for the principal's interests, or (explore=True)
-    in categories the principal never mentioned and the agent has barely tried."""
+    """Search verified offers already known: for a need, for the principal's interests (newest first, and the more
+    there is of one category, the less one more of it counts), or (explore=True) in categories the principal never
+    mentioned and the agent has barely tried."""
     now = clock.now()
     want = text_vector(need.text) if need is not None else None
     scored = []
@@ -145,8 +154,6 @@ async def search_local(agent, need=None, k: int = 10, explore: bool = False) -> 
             continue
         if p["producer"] == agent.did or not within_reach(agent, p, need):
             continue
-        if p.get("trade") and need is None and not agent.profile.trade:
-            continue   # production inputs are not something to browse or explore for an end user
         cat = p["category"]
         if need is not None:
             if cat != need.category or p["kind"] != need.kind:
@@ -155,8 +162,7 @@ async def search_local(agent, need=None, k: int = 10, explore: bool = False) -> 
                 continue
             s = float(agent.text_vec(oid, p) @ want)
         elif explore:
-            if (oid in agent.memory.decided or cat in agent.profile.dislikes or cat in agent.profile.stated_likes
-                    or agent.memory.categories[cat]["shown"] >= 2):
+            if cat in agent.profile.stated_likes or agent.memory.categories[cat]["shown"] >= 2:
                 continue
             s = -agent.memory.categories[cat]["shown"] + 0.1 * agent.rng.random()
         else:
@@ -165,6 +171,12 @@ async def search_local(agent, need=None, k: int = 10, explore: bool = False) -> 
                 continue
         scored.append((s + 1e-9 * p["createdAt"], oid, tok, p))
     scored.sort(reverse=True)
+    if need is None and not explore:
+        n: Counter = Counter()
+        for i, (s, oid, tok, p) in enumerate(scored):
+            scored[i] = (s * VARIETY ** n[p["category"]], oid, tok, p)
+            n[p["category"]] += 1
+        scored.sort(reverse=True)
     return [Candidate(oid, tok, p, "search") for _, oid, tok, p in scored[:k]]
 
 

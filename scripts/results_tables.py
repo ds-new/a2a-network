@@ -26,6 +26,7 @@ from typing import Any, Callable
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from agora.sim.compare import holm, load, paired  # noqa: E402
+from agora.sim.world import SimConfig  # noqa: E402
 
 ARMS = {
     "full": ("智能体网络", "agent network"),
@@ -120,8 +121,7 @@ class Page:
     # ------------------------------------------------------------------ the tables
     def intro(self) -> list[str]:
         seeds, c = sorted(self.full), self.reps["full"][0]["config"]
-        n = self.reps["full"][0]["agents"]
-        n = n if isinstance(n, int) else len(n)
+        n = SimConfig(**{k: v for k, v in c.items() if k in SimConfig.__dataclass_fields__}).agents
         same = all(sorted(h) == seeds for h in self.heads.values())
         return [self.t(
             f"{n} 个智能体（{c['consumers']} 个个人），{c['rounds']} 轮、每轮 {c['round_hours']:g} 小时，随机种子 {seeds[0]}–{seeds[-1]}"

@@ -563,7 +563,7 @@ class World:
                            price_max={c: round(p * 1.3, 2) for c, p in inputs.items()},
                            info_price_max=round(max(inputs.values()) * 2.0, 2) if kind == INFORMATION else 5.0,
                            region=region, max_quantity=2 * self.cfg.lot[1] if kind == PHYSICAL else 1, attention_per_tick=2,
-                           explore=False, use_evidence=False, forward_to_friends=False, trade=True,
+                           explore=False, browse=False, use_evidence=False, forward_to_friends=False, trade=True,
                            compare_quotes=self.cfg.compare_quotes, kinds=(kind,))
         top = max(inputs.values())
         self._fund(owner.key.did, capital)

@@ -145,6 +145,7 @@ class ConsumerAgent(AgoraAgent):
         self.unseen: OrderedDict[str, dict] = OrderedDict()   # offer id -> let through, the principal has not looked yet
         self.strangers_at: deque = deque(maxlen=2000)   # ... and which of these came from strangers
         self.shown_at: deque = deque(maxlen=2000) # when things were put before the principal (for a budget per day)
+        self.browsed_at = 0.0                     # when the agent last found something nobody had asked for
         self.max_unseen = 300
         self.confirm_within_s = 48 * 3600.0       # no word about goods that arrived: after this long they are taken as good
         self.first_seen: dict[str, str] = {}      # offer id -> how it first came to the agent's attention
@@ -312,10 +313,19 @@ class ConsumerAgent(AgoraAgent):
             return slots
         if self.profile.attention_per_day is None:
             return -(-slots // 2)
-        now = clock.now()
-        while self.strangers_at and self.strangers_at[0] <= now - 86400.0:
-            self.strangers_at.popleft()
-        return max(0, min(slots, -(-self.profile.attention_per_day // 2) - len(self.strangers_at)))
+        day_ago = clock.now() - 86400.0
+        return max(0, min(slots, -(-self.profile.attention_per_day // 2) - sum(t > day_ago for t in self.strangers_at)))
+
+    def places_to_browse(self, used: int = 0) -> int:
+        """How many things that nobody asked for, and nobody came with, may the agent put before its principal now?
+        As many as there is attention left in this tick. With a budget per day they come one at a time, spread over
+        the day: when it is spent in the morning, nothing is left for what comes in the evening."""
+        p, now = self.profile, clock.now()
+        free = max(0, p.attention_per_tick - used)
+        if not p.browse or not free or p.attention_per_day is None:
+            return free if p.browse else 0
+        last = max(self.browsed_at, self.shown_at[-1] if self.shown_at else 0.0)
+        return int(now - last >= 86400.0 / p.attention_per_day)
 
     async def refresh_records(self, dids: list[str]) -> None:
         """What do the escrows we pay through say about these sellers? Asked before relying on them, and
@@ -709,16 +719,19 @@ class ConsumerAgent(AgoraAgent):
     async def step(self) -> dict:
         self.housekeeping()
         now = clock.now()
+        for times in (self.shown_at, self.strangers_at):
+            while times and times[0] <= now - 86400.0:
+                times.popleft()
         if self.profile.attention_per_day is not None:
-            while self.shown_at and self.shown_at[0] <= now - 86400.0:
-                self.shown_at.popleft()
             self.profile.attention_per_tick = max(0, self.profile.attention_per_day - len(self.shown_at))
         items = [c for c in self.queue if c.offer["expiresAt"] >= now and c.offer_id not in self.memory.decided]
         self.queue = []
         obs = {"now": now, "items": items, "exclude": set()}
         decisions = await self.brain.decide(self, obs)
-        for c in obs["items"]:  # what the agent went and found itself this tick
-            self.first_seen.setdefault(c.offer_id, c.source)
+        taken = {d.target for d in decisions if d.action in ("accept", "buy")}
+        for c in obs["items"]:  # what the agent went and found itself this tick (what it only leafed through does not count)
+            if not c.meta.get("browsed") or c.offer_id in taken:
+                self.first_seen.setdefault(c.offer_id, c.source)
         if len(self.first_seen) > 6000:  # a long-running agent forgets the oldest
             for oid in list(self.first_seen)[:2000]:
                 del self.first_seen[oid]
@@ -1167,6 +1180,10 @@ class ConsumerAgent(AgoraAgent):
                 accepted += 1
                 if accepted > self.profile.attention_per_tick:
                     continue
+                if by_id[d.target].meta.get("browsed"):       # (with a budget per day, these come one at a time)
+                    if obs.get("browse", 1) <= 0:
+                        continue
+                    obs["browse"] = obs.get("browse", 1) - 1
                 if "need" in d.args:      # "and this is what they asked for" closes the request: only if it is, and is free
                     n, it = needs.get(d.args["need"]), by_id[d.target]
                     if n is None or it.offer["price"]["amount"] > 0 or need_fit(self, it, n) < ConsumerRuleBrain().need_fit_min:

@@ -173,6 +173,7 @@ def _profile(cfg: NodeConfig) -> UserProfile:
                        default_price_max=b.default_price_max, info_price_max=b.info_price_max,
                        attention_per_tick=b.attention_per_tick, attention_per_day=b.attention_per_day,
                        exact_words=b.exact_words, max_quantity=max_q, trade=trade, explore=b.explore,
+                       browse=b.browse if b.browse is not None else not trade,
                        use_evidence=b.use_evidence, compare_quotes=b.compare_quotes, region=b.region,
                        disclosure=b.disclosure)
 

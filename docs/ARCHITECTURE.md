@@ -89,6 +89,7 @@ ProsumerAgent（一个 did:key、一个 A2A 端点、一个对象库、一张 Ag
    - **先取证**：对每条自用的实体需求，问一次做这个品类评测的智能体（`ask_reviewers`）。它们的评测进本地对象库，它们背书的在售 Offer 成为候选。
    - 手里没有合适候选时逐级升级：认识的卖方不到 3 家就先问几个携带这个话题的智能体（`find_sellers`）→ 本地检索（`search_local`，有 X 技能时用 `x_retrieve`）→ 问做这类东西的卖方（`query_producers`，没有现货的可以当场做）→ 第二轮起问朋友（`ask_peers`）→ 仍没有就广播签名求购。
    - 已经给委托人看过的免费信息不算满足需求：再看一遍不是新消息。
+   - **没人提需求，也去找**（`browse`）：注意力有空，就在自己知道的 Offer 里挑几样委托人可能喜欢、没见过、买得起、送得到的（`x_retrieve` 或 `search_local`，同一品类挑得越多，再多一样越不值），和别人送上门的一起排队。按天限量时一次一样，摊在一天里，免得早上用光、晚上来了好东西却没了名额。只等别人送上门的话，个人的注意力有两三成是空着的，创造的价值比平台少一成多；这是平台基线查出来的（见 `docs/DESIGN-v0.4.md`）。
 2. **硬性拒绝**：被屏蔽的卖方、标注方或安全规则判 DROP 的、委托人说过不要的品类、不发货到本地区的、信任低于下限的、起订量超过自己一次买的量的（`min-quantity`）、不是自己要的生产投入（`trade`）。下单前先向自己信任的托管方要这些卖方的成交记录（`agora.record`）。
 3. **为需求下单**
    - 每个候选的价值 `worth = 匹配度 × (0.5 + 0.5×信任) × (1 + 0.7×(q̂ − 0.5))`，`q̂` 来自 `evidence` 技能，没有任何实测时该项为 1；排序用 `worth − 0.15×价格/预算`。
@@ -159,7 +160,7 @@ ProsumerAgent（一个 did:key、一个 A2A 端点、一个对象库、一张 Ag
 | 技能 | 内部实现 | 谁调用、什么时候 |
 |---|---|---|
 | `x_rank` | candidate-pipeline 框架上的小流水线：Phoenix-lite 多行为打分 → 价值模型 → 作者多样性 → 内容去重 → DPP | 买方：有资格的条目超出注意力额度时排先后；挑探索条目 |
-| `x_retrieve` | Phoenix 双塔召回 | 买方：为需求检索本地已验证的 Offer |
+| `x_retrieve` | Phoenix 双塔召回 | 买方：检索本地已验证的 Offer，为一条需求，或者为空着的注意力 |
 | `x_safety` | visibility-filtering 规则 + 订阅的标注方标签 | 买方：安全判定（不调用就用基础的 `labels_check`） |
 | `x_reputation` | user-cred-v2 风格的 PageRank | 买方：信任分，与自身经验混合 |
 | `x_audience` | SimClusters（Louvain 社区 + KnownFor/InterestedIn） | 卖方：找相似受众 |
