@@ -166,6 +166,7 @@ class SimConfig:
     creators: int = 3             # persons who also sell what they write
     rounds: int = 21
     round_hours: float = 8.0
+    gossip: int = 6               # how often in a round every agent compares notes with two others (a node: at every tick)
     transport: str = "memory"     # "memory" (the same bytes, no sockets) or "http" (one uvicorn server per agent)
     seed: int = 7
     scammers: bool = True
@@ -257,6 +258,7 @@ class Principal:
         self.worth: dict[str, list[float]] = defaultdict(list)   # offer -> what it was worth when it arrived
         self.sent_back: set[str] = set()
         self.disappointed: Counter = Counter()    # seller -> things that arrived broken
+        self.rounds_lived = 0
 
     # ------------------------------------------------------------ what they say
     def stated_profile(self, rng: random.Random) -> UserProfile:
@@ -409,22 +411,27 @@ class Principal:
         self.cheated_by.add(producer)
 
     def maybe_need(self) -> dict | None:
-        if self.rng.random() > 0.25:
+        """What this person finds it needs this round. That comes from its own life and not from what it was shown: drawn
+        apart from everything else, it is the same in every version of the world that a comparison looks at (whether
+        it still wants the thing, and can pay for it, depends on what it has bought there)."""
+        self.rounds_lived += 1
+        rng = random.Random(f"{self.world.cfg.seed}/{self.name}/needs/{self.rounds_lived}")
+        if rng.random() > 0.25:
             return None
         cats = list(self.affinity)
-        cat = self.rng.choices(cats, weights=[self.affinity[c] ** 2 for c in cats])[0]
+        cat = rng.choices(cats, weights=[self.affinity[c] ** 2 for c in cats])[0]
         left = self.left()
         if cat in PHYSICAL_CATS:
             ref, items, _ = PHYSICAL_CATS[cat]
             want = self.appetite(PHYSICAL, cat)
             if want < 0.55 or left < 0.8 * ref:   # has just got some, or cannot afford it this week: not a need
                 return None
-            return {"text": f"need {self.rng.choice(items)} ({cat})", "kind": PHYSICAL, "category": cat,
+            return {"text": f"need {rng.choice(items)} ({cat})", "kind": PHYSICAL, "category": cat,
                     "max_price": round(min(left, self.worth_about(PHYSICAL, cat)), 2)}
         items, _ = INFO_CATS[cat]
         if left < 1.0:
             return None
-        return {"text": f"need a good read on {self.rng.choice(items)} ({cat})", "kind": INFORMATION,
+        return {"text": f"need a good read on {rng.choice(items)} ({cat})", "kind": INFORMATION,
                 "category": cat, "max_price": round(min(left, self.worth_about(INFORMATION, cat)), 2)}
 
     # ------------------------------------------------------------ people
@@ -1043,7 +1050,8 @@ class World:
         fb_before = {m.did: (m.metrics.counters.get("feedback_accept", 0), m.metrics.counters.get("feedback_reject", 0),
                              m.metrics.counters.get("proposals", 0)) for m in self.sellers}
         prod = await self._gather([step() for step in self.sell_steps])     # every sell drive
-        await self._gather([a.gossip_round(fanout=2) for a in self.agents])
+        for _ in range(self.cfg.gossip):
+            await self._gather([a.gossip_round(fanout=2) for a in self.agents])
         for a in (self.bank, self.logistics, *self.escrows):   # the others do this in their own step
             await a.upkeep()
         reports = await self._gather([b.step() for b in self.buy_faces])    # every buy drive

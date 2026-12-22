@@ -283,7 +283,7 @@ class SocialLife:
         token = sign_instruction(a.key, {
             "type": "agora.friend.accept", "target": g["to"], "request": h, "key": key.public,
             "contact": key.seal(self.prefs.contact, g["their_key"], request=h, sender=a.did)})
-        res = await a._push(g["url"], {"type": "agora.friend.accept", "accept": token, "card": a._friends_card()})
+        res = await a._push(g["url"], {"type": "agora.friend.accept", "accept": token, "card": a.card_for(g["to"])})
         if res is None:
             return False                 # not reachable just now: tried again at the next tick
         del self.granted[h]
@@ -319,7 +319,7 @@ class SocialLife:
         confirm = sign_instruction(a.key, {
             "type": "agora.friend.confirm", "target": ok["by"], "request": h,
             "contact": key.seal(self.prefs.contact, ok["key"], request=h, sender=a.did)})
-        return reply({"type": "agora.friend.ok", "confirm": confirm, "card": a._friends_card()})
+        return reply({"type": "agora.friend.ok", "confirm": confirm, "card": a.card_for(ok["by"])})
 
     def _now_friends(self, did: str, url: str, card) -> None:
         self.agent.metrics.inc("friends_made")

@@ -118,6 +118,11 @@ def is_texts(x: Any, most: int = 50, each: int = 200) -> bool:
     return isinstance(x, list) and len(x) <= most and all(is_text(t, each) for t in x)
 
 
+def is_did(x: Any) -> bool:
+    """The name of an agent or of an account."""
+    return is_text(x, 200) and x.startswith("did:")
+
+
 def _validity_ok(p: dict, issued: str, expires: str, kind: str) -> bool:
     """Dates are numbers, in order, not ahead of the clock and not further apart than this kind may live."""
     a, b = p.get(issued), p.get(expires)
@@ -181,13 +186,14 @@ def check_checkout(p: dict) -> dict:
                or not is_amount(fee)
                or abs(sum(i["unitPrice"] * i["quantity"] for i in items) + fee - total["amount"]) > 0.005 * len(items) + 0.005
                or not _referral_ok(ref, False) or not isinstance(ref.get("chain"), list)
-               or len(ref["chain"]) > MAX_ENDORSEMENT_DEPTH or any(not isinstance(d, str) for d in ref["chain"])
+               or len(ref["chain"]) > MAX_ENDORSEMENT_DEPTH or not all(is_did(d) for d in ref["chain"])
+               or not (p.get("payTo") is None or is_did(p["payTo"])) or not is_did(p.get("escrow"))
                or not is_amount(p.get("iat")) or not is_amount(p.get("exp"))
                or not 0 < p["exp"] - p["iat"] <= MAX_CHECKOUT_TTL_S)
     except (ArithmeticError, TypeError, KeyError, AttributeError):   # numbers too large to add up are not numbers we take
         bad = True
     if bad:
-        raise ProtocolError("checkout: a quantity, price, total, referral rate or date is out of range")
+        raise ProtocolError("checkout: a quantity, price, total, referral rate, date or account is out of range")
     return p
 
 
@@ -300,6 +306,39 @@ def make_offer(
 
 def verify_offer(token: str) -> dict:
     return check_offer(verify_signed("offer", token, "producer", "offerId"))
+
+
+# what may change about an article while it stays the same article: its price, how much there is, for how long, on what terms
+TERMS = frozenset({"offerId", "price", "inventory", "createdAt", "expiresAt", "referral", "producerUrl"})
+_articles: dict[str, str | None] = {}
+
+
+def referrers(endorsers: list[str], offer: dict) -> list[str]:
+    """Who gets a share for passing an offer on: the last ``maxDepth`` of those who did. Nobody, if that is 0."""
+    depth = offer["referral"]["maxDepth"]
+    return list(endorsers[-depth:]) if depth > 0 else []
+
+
+def shelf_mark(offer: dict) -> str:
+    """The place an offer has on its seller's shelf: the seller's number for the thing, whatever is said about it today.
+    Good for "this again, from them" (what waits to be looked at, what was sent back), not for what is owed: see ``article``."""
+    return f"{offer['producer']}|{offer['sku']}" if offer.get("sku") else offer["offerId"]
+
+
+def article(offer: dict) -> str | None:
+    """What a (verified) offer is an offer of, whatever it costs today: its seller, the seller's number for it, and
+    all that is said about the thing itself. Two offers that say different things are offers of two things, whatever
+    number they carry: a number alone would let a seller put something else behind what somebody has recommended, or is just
+    about to buy. None for an offer without a number: it stands for itself."""
+    if not offer.get("sku"):
+        return None
+    oid = offer["offerId"]
+    if oid not in _articles:
+        if len(_articles) >= 20_000:
+            for old in list(_articles)[:5_000]:
+                del _articles[old]
+        _articles[oid] = content_id({k: v for k, v in offer.items() if k not in TERMS})
+    return _articles[oid]
 
 
 # --------------------------------------------------------------------------- #
@@ -458,7 +497,9 @@ def checkout_hash(token: str) -> str:
 def make_interest_card(key: KeyPair, *, agent_url: str, kinds: list[str], categories: dict[str, float],
                        avoid: list[str], price_max: dict[str, float], max_per_day: int, region: str | None,
                        disclosure: str = "public", ttl_hours: float = 72.0, max_quantity: int = 2,
-                       trade: bool = False, info_price_max: float | None = None) -> str:
+                       trade: bool = False, info_price_max: float | None = None, for_did: str | None = None) -> str:
+    """``for_did``: a card that is not public is made out to the one agent it is given to. Nobody else can use it,
+    and nobody can be approached on the strength of a card that somebody passed on."""
     if disclosure not in DISCLOSURE:
         raise ProtocolError(f"unknown disclosure {disclosure!r}")
     t = clock.now()
@@ -471,7 +512,14 @@ def make_interest_card(key: KeyPair, *, agent_url: str, kinds: list[str], catego
                "issuedAt": t, "expiresAt": t + ttl_hours * 3600}
     if info_price_max is not None:   # priceMax is about goods; this is the most a piece of information may cost
         payload["infoPriceMax"] = round(float(info_price_max), 2)
+    if for_did is not None and disclosure != "public":
+        payload["for"] = for_did
     return make_signed("interest", payload, key, "cardId")
+
+
+def card_is_for(card: dict, did: str | None) -> bool:
+    """May this agent act on an interest card? On a public one everybody may, on any other only who it was made out to."""
+    return card["disclosure"] == "public" or (did is not None and card.get("for") == did)
 
 
 def card_price_cap(card: dict, kind: str, category: str) -> float | None:
@@ -489,7 +537,7 @@ def verify_interest_card(token: str) -> dict:
         and all(is_text(c, 80) and is_amount(x) for c, x in p["priceMax"].items())
         and is_count(p["maxPerDay"], 0) and p["disclosure"] in DISCLOSURE and is_count(p.get("maxQuantity", 1))
         and (p.get("region") is None or is_text(p["region"], 80))
-        and (p.get("infoPriceMax") is None or is_amount(p["infoPriceMax"]))
+        and (p.get("infoPriceMax") is None or is_amount(p["infoPriceMax"])) and (p.get("for") is None or is_did(p["for"]))
         and _validity_ok(p, "issuedAt", "expiresAt", "interest")))
     return p
 

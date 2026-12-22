@@ -110,7 +110,7 @@ class PlatformBrain(ConsumerRuleBrain):
     def _can_have(self, agent, c: Candidate) -> bool:
         """Is this something new to this person that they could buy? What is not does not take up a place in the feed."""
         p, o = agent.profile, c.offer
-        return (c.offer_id not in agent.memory.decided and self.platform.in_stock(o) and c.producer not in agent.blocked
+        return (agent.memory.is_news(o) and self.platform.in_stock(o) and c.producer not in agent.blocked
                 and o["category"] not in p.dislikes and (p.trade or not o.get("trade"))
                 and (c.kind == INFORMATION or p.region in o["shipping"]["regions"]) and o.get("minQuantity", 1) <= p.max_quantity
                 and o["price"]["amount"] <= p.price_ceiling(c.kind, o["category"]))
@@ -118,7 +118,7 @@ class PlatformBrain(ConsumerRuleBrain):
     async def decide(self, agent, obs: dict):
         everything = 10 ** 6
         found = []
-        for ranked in (await x_retrieve(agent, None, k=everything), await search_local(agent, None, k=everything)):
+        for ranked in (await x_retrieve(agent, None, k=everything, explore=True), await search_local(agent, None, k=everything)):
             found += [c for c in ranked if self._can_have(agent, c)][:self.feed]
         known = {c.offer_id for c in obs["items"]}
         for c in found:

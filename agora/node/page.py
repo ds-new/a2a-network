@@ -135,10 +135,11 @@ class Page:
         if waiting is None:
             raise NoSuchThing("this is no longer waiting for you")
         offer = jws_decode_unverified(waiting["offer"])[1]
-        limit = body.get("maxPrice", offer["price"]["amount"])
+        price = (b.store.current(offer) or (None, offer))[1]["price"]["amount"]       # today's, which is what the page shows
+        limit = body.get("maxPrice", price)
         if what == "buy" and (isinstance(limit, bool) or not isinstance(limit, (int, float)) or limit <= 0):
             raise ConfigError("body.maxPrice", f"expected a price, got {limit!r}")
-        report = await b.reacted(offer["offerId"], Reaction(set(WHAT[what]), wants_buy=what == "buy" and offer["price"]["amount"] > 0,
+        report = await b.reacted(offer["offerId"], Reaction(set(WHAT[what]), wants_buy=what == "buy" and price > 0,
                                                             reservation=float(limit) if what == "buy" else 0.0))
         self.node.record_deals(report)
         return {"purchases": [{k: o.get(k) for k in ("status", "amount", "escrowId")} for o in report["purchases"]],
@@ -230,6 +231,7 @@ def buyers_view(b: ConsumerAgent, node) -> dict:
     """What a person wants to know about what their agent did for them."""
     names = {p.did: p.name.split(":", 1)[-1] for p in b.peers.values()}
     needs = {n.need_id: n.text for n in b.profile.needs}
+    wanted = {n.need_id: n.quantity for n in b.profile.needs if n.is_open(clock.now())}
     now = clock.now()
 
     def why(o: dict, w: dict) -> list[str]:
@@ -250,6 +252,7 @@ def buyers_view(b: ConsumerAgent, node) -> dict:
                "category": o["category"], "price": o["price"]["amount"], "currency": o["price"].get("currency", "USD"),
                "producer": o["producer"], "producerName": names.get(o["producer"], ""), "source": w["source"], "pitch": w["pitch"],
                "from": w.get("from"), "why": why(o, w), "caution": w["visibility"] != "ALLOW", "at": w["at"],
+               "quantity": wanted.get(w.get("need"), 1),             # how many the button buys
                "expired": o["expiresAt"] < now, "trust": b.trust_view(o["producer"])}
         if o["kind"] == INFORMATION and not o["price"]["amount"]:
             out["content"] = o.get("content")

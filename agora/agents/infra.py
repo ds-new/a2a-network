@@ -46,6 +46,8 @@ from ..protocol.schema import (
     PHYSICAL,
     ProtocolError,
     checkout_hash,
+    is_amount,
+    is_count,
     is_money,
     referral_splits,
     verify_checkout,
@@ -74,7 +76,7 @@ class BankAgent(AgoraAgent):
         self.keep_receipts_s = 60 * 86400.0
         self.max_orders = 200                              # transfers in one message
         self.handlers.update({"agora.pay": self.on_pay, "agora.paid": self.on_paid, "agora.transfer": self.on_transfer,
-                              "agora.balance": self.on_balance})
+                              "agora.balance": self.on_balance, "agora.statement": self.on_statement})
 
     def card_skills(self):
         return super().card_skills() + [
@@ -123,7 +125,22 @@ class BankAgent(AgoraAgent):
             self.balances[m["payee"]] = round(self.balances[m["payee"]] + m["amount"], 2)
             if m.get("agent"):
                 self.spent.setdefault(f"{m['payer']}|{m['agent']}", []).append((m["at"], m["amount"]))
+            else:
+                self._budget_back(m)
             self.done[f"{m['payer']}|{m['reference']}"] = m
+
+    def _budget_back(self, m: dict) -> None:
+        """An agent paid for an order under its budget, and the money, or part of it, comes back from where it went:
+        so much of the budget is free again. (Else two parcels sent back would end the shopping for the month.) An
+        escrow names the order it pays something back for: ``<order>:...``, or ``bounce:<receipt>:<order>:...``."""
+        ref = str(m["reference"]).split(":")
+        paid = self.done.get(f"{m['payee']}|{ref[2] if ref[0] == 'bounce' and len(ref) > 2 else ref[0]}")
+        if paid is None or not paid.get("agent") or paid["payee"] != m["payer"]:
+            return
+        back = min(m["amount"], round(paid["amount"] - paid.get("back", 0.0), 2))      # never more than was paid
+        if back > 0:
+            paid["back"] = round(paid.get("back", 0.0) + back, 2)
+            self.spent.setdefault(f"{paid['payer']}|{paid['agent']}", []).append((paid["at"], -back))
 
     def _already(self, payer: str, reference: str, payee: str, amount: float) -> str | None:
         """The receipt, if this very payment was made before. The same reference with other terms is refused."""
@@ -148,7 +165,7 @@ class BankAgent(AgoraAgent):
         spent = self.spent_since(payer, agent, since)
         before = self.done.get(f"{payer}|{data.get('reference')}")   # paid already: it does not count twice
         if before and before.get("agent") == agent and before["at"] >= since:
-            spent -= before["amount"]
+            spent -= before["amount"] - before.get("back", 0.0)
         principal, pm = verify_payment_chain(op_token, pm_token, spent=spent)
         if pm["transaction_id"] != data.get("reference"):
             raise MandateError("payment reference does not match the mandate's transaction_id")
@@ -168,7 +185,11 @@ class BankAgent(AgoraAgent):
         """Was this payment carried out? An agent asks that did not hear our answer. What it gets is final: a payment
         that was not carried out by now never will be (the order may still be on its way here), so the agent can act
         on a "no" at once. And it is about the past only. The same payment sent again might be refused for what
-        has changed since (the budget, the term of the mandate, a clock), which says nothing about the first one."""
+        has changed since (the budget, the term of the mandate, a clock), which says nothing about the first one.
+
+        Only for a payer that has no account here the "no" is not final, and says so: nothing is remembered about people
+        this bank does not know, and an account may be opened while the order is on its way. The date that comes with it
+        tells the agent when its order has run out by this bank's clock; then it is."""
         q = verify_instruction(data["instruction"], "agora.paid")
         payer, agent = open_mandate_parties(data["openPaymentMandate"], VCT_OPEN_PAYMENT, any_age=True)
         ref = q.get("reference")
@@ -177,10 +198,12 @@ class BankAgent(AgoraAgent):
         d = self.done.get(f"{payer}|{ref}")
         if d is not None and not d.get("never"):
             return reply({"type": "agora.payment.receipt", "receipt": d["receipt"]})
-        if d is None and payer in self.balances:   # (who has no account here cannot pay anyway: nothing to remember)
+        if payer not in self.balances:
+            return reply({"type": "agora.payment.none", "reference": ref, "final": False, "at": clock.now()})
+        if d is None:
             self.note("never", {"payer": payer, "reference": ref})
             self.call_off(payer, ref, clock.now())
-        return reply({"type": "agora.payment.none", "reference": ref})
+        return reply({"type": "agora.payment.none", "reference": ref, "final": True})
 
     def spent_since(self, payer: str, agent: str, since: float) -> float:
         return round(sum(x for t, x in self.spent.get(f"{payer}|{agent}", ()) if t >= since), 2)
@@ -226,6 +249,23 @@ class BankAgent(AgoraAgent):
         did = verify_instruction(data["instruction"], "agora.balance")["by"]
         return reply({"type": "agora.balance", "did": did, "balance": round(self.balances.get(did, 0.0), 2)})
 
+    async def on_statement(self, ctx, data, handle):
+        """What came in on an account since a moment, oldest first: the receipts, 200 at a time (``skip`` those that were
+        read already). For its holder only. An escrow finds payments with it whose payer went off without a word."""
+        q = verify_instruction(data["instruction"], "agora.statement")
+        since, skip = q.get("since"), q.get("skip", 0)
+        if q.get("target") != self.did or not is_amount(since) or not is_count(skip, 0):
+            raise ProtocolError("a statement is asked for from one bank, since a date")
+        got = []
+        for m in reversed(self.done.values()):          # (in the order they were made)
+            if m["at"] < since - 3600.0:
+                break
+            if m.get("payee") == q["by"] and m["at"] > since:
+                got.append(m)
+        got.reverse()
+        return reply({"type": "agora.statement", "receipts": [m["receipt"] for m in got[skip: skip + 200]],
+                      "more": len(got) > skip + 200, "at": clock.now()})
+
 
 # --------------------------------------------------------------------------- #
 # Escrow
@@ -264,11 +304,15 @@ class EscrowAgent(AgoraAgent):
         self._receipts: dict[str, float] = {}   # bank receipts already acted on (each one funds or bounces once), and when
         self._in_hand: set[str] = set()         # ... and those being acted on at this moment: in no snapshot
         self.receipt_age_s = 30 * 86400.0       # older ones are not taken, so what was done with them can be forgotten
+        self._bounced: dict[str, list] = {}     # receipts of payments that were sent back -> [when, how much, why]
+        self.unclaimed_s = 86400.0              # money that came in and that nobody has said a word about goes back after this
+        self._read_until = self._read_at = 0.0  # the bank's statement: up to when, and when it was read last
         self.handlers.update({"agora.escrow.open": self.on_open, "agora.escrow.fund": self.on_fund,
                               "agora.escrow.status": self.on_status, "agora.escrow.release": self.on_release,
                               "agora.escrow.dispute": self.on_dispute, "agora.escrow.cancel": self.on_cancel,
                               "agora.escrow.delivered": self.on_delivered, "agora.escrow.collect": self.on_collect,
                               "agora.escrow.reclaim": self.on_reclaim, "agora.escrow.claim": self.on_claim,
+                              "agora.escrow.returned": self.on_returned,
                               "agora.escrow.lock": self.on_lock, "agora.record": self.on_record,
                               "agora.escrow.complain": self.on_complain,
                               "agora.escrow.closed": self.on_closed})
@@ -365,6 +409,8 @@ class EscrowAgent(AgoraAgent):
         if r["payee"] != self.did:
             raise ProtocolError("this payment was not made to this escrow")
         tid = r["transactionId"]
+        if (back := self._bounced.get(tid)) is not None:       # the answer to that has not arrived, or it was away for long
+            return reply({"type": "agora.escrow.fund_refused", "escrowId": data.get("escrowId"), "reason": back[2], "returned": back[1]})
         if tid in self._receipts or tid in self._in_hand:
             raise ProtocolError("this payment receipt was already used")
         if clock.now() - r["at"] > self.receipt_age_s:
@@ -392,9 +438,9 @@ class EscrowAgent(AgoraAgent):
         elif r["at"] > c["co"]["exp"] + 300:   # the bank dates it: when it is shown here does not matter
             why = "the quote had expired when it was paid"
         if why is not None:   # (named after the receipt: shown again after a failure, it is returned once all the same)
-            await self._pay([(r["payer"], r["amount"], "bounce")], f"bounce:{tid}", r["currency"])
-            self.note("receipt", {"id": tid})
-            self._receipts[tid] = clock.now()
+            await self._pay([(r["payer"], r["amount"], "bounce")], f"bounce:{tid}:{r['reference']}"[:180], r["currency"])
+            self.note("receipt", {"id": tid, "back": [r["amount"], why]})
+            self._bounced[tid] = [clock.now(), r["amount"], why]
             self.metrics.inc("payments_returned")
             return reply({"type": "agora.escrow.fund_refused", "escrowId": meant_for, "reason": why, "returned": r["amount"]})
         self._change(r["reference"], receipt=tid, status="funded", payer=r["payer"], funded_at=clock.now())
@@ -498,12 +544,57 @@ class EscrowAgent(AgoraAgent):
                 self.metrics.inc("settlements_finished_later")
             except Exception:  # noqa: BLE001  next time
                 continue
+        try:
+            await self.read_statement()
+        except Exception:  # noqa: BLE001  the bank cannot be reached: next time
+            self.metrics.inc("statements_failed")
+
+    async def read_statement(self, every_s: float = 3600.0) -> int:
+        """Look at what has come in. An agent that goes off between paying and showing the receipt here (a power cut, and
+        a month of holidays after it) leaves money behind that no order has. What nobody has said a word about for a
+        day goes back to where it came from; if the agent comes to show the receipt after all, that is what it is told.
+        Returns how many payments went back."""
+        now = clock.now()
+        if self.bank is None or now - self._read_at < every_s:
+            return 0
+        since, until = max(self._read_until, now - self.receipt_age_s + 86400.0), now - self.unclaimed_s
+        skip, returned, all_done = 0, 0, True
+        while True:
+            ask = sign_instruction(self.key, {"type": "agora.statement", "target": self.bank.did, "since": since, "skip": skip})
+            d = self.status_data(await self.send(self.bank.rpc_url, {"type": "agora.statement", "instruction": ask}), "agora.statement")
+            if d is None:
+                raise ProtocolError("the bank gives no statement")
+            for token in d["receipts"]:
+                tid = str(jws_decode_unverified(token)[1].get("transactionId"))
+                if tid in self._receipts or tid in self._bounced or tid in self._in_hand:
+                    continue
+                r = verify_payment_receipt(token, bank=self.bank.did)
+                if r["payee"] != self.did or r["at"] > until:      # whoever paid in the last day is about to show it
+                    continue
+                self._in_hand.add(tid)
+                try:
+                    await self._take_payment(r, None)
+                    returned += 1
+                except Exception:  # noqa: BLE001  looked at again next time
+                    all_done = False
+                finally:
+                    self._in_hand.discard(tid)
+            if not d.get("more"):
+                break
+            skip += len(d["receipts"])
+        self._read_at = now
+        if all_done:
+            self._read_until = max(self._read_until, until)
+        self.metrics.inc("unclaimed_returned", returned)
+        return returned
 
     def housekeeping(self) -> None:
         super().housekeeping()
         now, old = clock.now(), clock.now() - self.receipt_age_s - 86400.0
         if len(self._receipts) > 1000:
             self._receipts = {k: t for k, t in self._receipts.items() if t >= old}
+        if len(self._bounced) > 1000:      # (rare, and its payer may be away for long)
+            self._bounced = {k: x for k, x in list(self._bounced.items())[-100_000:] if x[0] >= now - 400 * 86400.0}
         if now - self._tidied_at > 86400.0:
             self._tidied_at = now
             for c in self.contracts.values():
@@ -730,22 +821,72 @@ class EscrowAgent(AgoraAgent):
             raise ProtocolError("only the seller can claim a funded escrow")
         if c["delivered_at"] is None or clock.now() < self._claimable_at(c):
             raise ProtocolError("too early: no delivery on record, or the buyer still has time to answer")
+        if c["co"]["lineItems"][0]["kind"] == PHYSICAL:
+            # the parcel may have come back, and the buyer's agent is off, or its word has not got here
+            back = await self._came_back(eid)
+            if c["status"] != "funded":
+                raise ProtocolError("the order has been settled meanwhile")
+            if back:
+                return await self._refund(eid, "returned")
+            if back is None and clock.now() < self._claimable_at(c) + self.ask_carrier_s:
+                raise ProtocolError("the carrier cannot be asked just now whether the parcel came back: try again later")
         self.metrics.inc("claimed")
         return await self._pay_out(eid, UNCONFIRMED)
 
+    async def _came_back(self, eid: str) -> bool | None:
+        """Does the carrier of a delivered order have the parcel again? None: it cannot be asked just now."""
+        c = self.contracts[eid]
+        peer = self.peers.get(c["co"]["shipping"]["carrier"])
+        if peer is None:
+            return False
+        try:
+            d = self.status_data(await self.send(peer.rpc_url, {"type": "agora.track", "checkout": c["checkout"]})) or {}
+        except Exception:  # noqa: BLE001
+            return None
+        try:
+            return d.get("returned") is not None and self._proves(c, d["returned"]) == "returned"
+        except Exception:  # noqa: BLE001  what cannot be read proves nothing
+            return False
+
+    async def on_returned(self, ctx, data, handle):
+        """The carrier has a parcel back and says so itself: its receipt is what the buyer gets its money back for,
+        whether or not the buyer's agent is there to show it."""
+        eid = data["escrowId"]
+        c = self.contracts[eid]
+        if c["status"] != "funded":
+            raise ProtocolError("there is no funded order to refund")
+        if c["co"]["lineItems"][0]["kind"] != PHYSICAL or self._proves(c, data["proof"]) != "returned":
+            raise ProtocolError("this is not proof that this order came back")
+        return await self._refund(eid, "returned")
+
     async def on_cancel(self, ctx, data, handle):
         """The seller calls an order off before it is settled (sold out, cannot ship): the payer gets
-        everything back. Only the seller can do this, and it can only cost the seller itself."""
+        everything back. Only the seller can do this, and it can only cost the seller itself.
+
+        What has been delivered cannot be called off: the instruction may be from before (it was late, not lost), and
+        the buyer would have the goods and the money. A seller that wants to give the money back for something it
+        did deliver says so (``delivered: true``). That is a refund, and goes on its record as one: else a seller of
+        fakes would call an order off as soon as it hears that the parcel is on its way back."""
         instr = verify_instruction(data["instruction"], "agora.cancel")
         eid = instr["escrowId"]
         c = self.contracts[eid]
         co = c["co"]
         if instr["by"] != co["merchant"] or c["status"] not in ("open", "funded"):
             raise ProtocolError("only the seller can cancel an order that is not settled yet")
+        knows = instr.get("delivered") is True
+        if c["status"] == "funded" and c.get("locked_at") is not None and c["delivered_at"] is None and co["lineItems"][0]["kind"] == PHYSICAL:
+            sure = await self._find_parcel(eid)
+            if c["status"] != "funded":
+                raise ProtocolError("only the seller can cancel an order that is not settled yet")
+            if not sure:
+                raise ProtocolError("the carrier cannot be asked just now whether this order was delivered: try again later")
+        if c["delivered_at"] is not None and not knows:
+            raise ProtocolError("the order was delivered")
         amount = co["total"]["amount"]
         splits = [{"to": c["payer"], "amount": amount, "role": "refund"}] if c["status"] == "funded" else []
         self._unpaid.pop(eid, None)
-        return await self._settle(eid, "cancelled", str(instr.get("reason", "seller-cancelled"))[:80], splits)
+        return await self._settle(eid, "refunded" if c["delivered_at"] is not None else "cancelled",
+                                  str(instr.get("reason", "seller-cancelled"))[:80], splits)
 
     async def on_dispute(self, ctx, data, handle):
         """The buyer wants its money back for something that was delivered. What decides is evidence: a text that is
@@ -815,11 +956,12 @@ class LogisticsAgent(AgoraAgent):
         super().__init__(*a, **kw)
         self.confirm_delivery = confirm_delivery   # callable(checkout payload) -> bool: was the parcel handed over?
         self.confirm_return = confirm_return       # callable(checkout payload) -> bool: did the parcel come back?
-        # checkout hash -> {"receipt", "returned": the return receipt or None, "escrow", "escrowId", "told": does the
-        # escrow know?}
+        # checkout hash -> {"receipt", "returned": the return receipt or None, "expects": the checkout of a parcel that is on
+        # its way back, "escrow", "escrowId", "told", "toldBack": does the escrow know of the delivery, and of the return?}
         self.shipped: dict[str, dict] = {}
         self._to_tell: dict[str, None] = {}    # parcels their escrow has not confirmed knowing about
         self.max_parcels, self.keep_parcels_s = 100_000, 60 * 86400.0     # how many are remembered, and for how long
+        self._off: dict[str, None] = {}        # of these, the ones that were called off: at most a tenth
         self._tidied_at = 0.0
         self.handlers.update({"agora.ship": self.on_ship, "agora.return": self.on_return, "agora.track": self.on_track,
                               "agora.call-off": self.on_call_off})
@@ -891,48 +1033,85 @@ class LogisticsAgent(AgoraAgent):
     def _remember(self, h: str, parcel: dict) -> None:
         self.note("parcel", {"hash": h, "set": parcel})
         self.shipped[h] = parcel
+        if parcel.get("never"):         # (calling off costs nothing: that must not push out what is known about real parcels)
+            self._off[h] = None
+            if len(self._off) > self.max_parcels // 10:
+                self._forget(next(iter(self._off)))
         if len(self.shipped) > self.max_parcels:
-            del self.shipped[next(iter(self.shipped))]
+            self._forget(next(iter(self.shipped)))
+
+    def _forget(self, h: str) -> None:
+        self.shipped.pop(h, None)
+        self._off.pop(h, None)
+        self._to_tell.pop(h, None)
 
     def housekeeping(self) -> None:
         super().housekeeping()
         now = clock.now()
         if now - self._tidied_at > 86400.0:       # long after anything about them can still be asked
             self._tidied_at = now
-            self.shipped = {h: p for h, p in self.shipped.items() if now - p.setdefault("at", now) < self.keep_parcels_s}
+            for h in [h for h, p in self.shipped.items() if now - p.setdefault("at", now) >= self.keep_parcels_s]:
+                self._forget(h)
 
     async def on_track(self, ctx, data, handle):
         """Was this order delivered? Whoever has the signed checkout is a party to it, or its escrow."""
         co = verify_checkout_signature(data["checkout"])
-        parcel = self.shipped.get(checkout_hash(data["checkout"]))
+        h = checkout_hash(data["checkout"])
+        parcel = self.shipped.get(h)
         if parcel is None or parcel.get("never"):
             return reply({"type": "agora.delivery.none", "merchant": co["merchant"]})
-        return reply({"type": "agora.delivery", "delivery": parcel["receipt"]})
+        if parcel.get("expects") and parcel["returned"] is None and self._is_back(parcel["expects"]):
+            self._sign_for_return(h, parcel["expects"])         # (it is in the house, and nobody has looked yet)
+        return reply({"type": "agora.delivery", "delivery": parcel["receipt"],
+                      **({"returned": parcel["returned"]} if parcel["returned"] else {})})
+
+    @staticmethod
+    def untold(parcel: dict) -> bool:
+        return not parcel.get("told", True) or bool(parcel.get("returned")) and not parcel.get("toldBack")
 
     async def _tell_escrow(self, h: str) -> None:
-        """Put a delivery on record at the escrow that holds the money for it (if it is one this carrier knows)."""
+        """Put a delivery, and a parcel that came back, on record at the escrow that holds the money for it (if it is
+        one this carrier knows)."""
         parcel = self.shipped.get(h) or {}
         peer = self.peers.get(parcel.get("escrow", ""))
-        if peer is None:
-            self._to_tell.pop(h, None)   # the seller tells it
+        if peer is None or not isinstance(parcel.get("escrowId"), str):
+            self._to_tell.pop(h, None)   # the seller tells it, or the buyer
             return
-        try:
-            answer = self.status_data(await self.send(peer.rpc_url, {
-                "type": "agora.escrow.delivered", "escrowId": parcel["escrowId"], "proof": parcel["receipt"]}))
-        except Exception:  # noqa: BLE001  not reachable: at the next tick
-            return
-        if answer is not None:   # noted, or the order is closed already: either way nothing more to say
-            self._to_tell.pop(h, None)
-            parcel["told"] = True
+        for what, proof, told in (("agora.escrow.delivered", "receipt", "told"), ("agora.escrow.returned", "returned", "toldBack")):
+            if not parcel.get(proof) or parcel.get(told):
+                continue
+            try:
+                answer = self.status_data(await self.send(peer.rpc_url, {"type": what, "escrowId": parcel["escrowId"], "proof": parcel[proof]}))
+            except Exception:  # noqa: BLE001  not reachable: at the next tick
+                return
+            if answer is None:
+                return
+            parcel[told] = True          # noted, or the order is closed already: either way nothing more to say
+        self._to_tell.pop(h, None)
 
     async def upkeep(self) -> None:
         self.housekeeping()
+        for h, parcel in list(self.shipped.items()):
+            if parcel.get("expects") and parcel["returned"] is None and self._is_back(parcel["expects"]):
+                self._sign_for_return(h, parcel["expects"])
         for h in list(self._to_tell):
             await self._tell_escrow(h)
 
+    def _is_back(self, checkout_token: str) -> bool:
+        return self.confirm_return is None or bool(self.confirm_return(verify_checkout_signature(checkout_token)))
+
+    def _sign_for_return(self, h: str, checkout_token: str) -> None:
+        co = verify_checkout_signature(checkout_token)
+        self.metrics.inc("returns")
+        token = make_delivery(self.key, checkout_hash=h, merchant=co["merchant"], buyer=co["buyer"], status="returned", region=None)
+        self.note("parcel", {"hash": h, "set": {"returned": token}})
+        self.shipped[h]["returned"] = token
+        self._to_tell[h] = None
+
     async def on_return(self, ctx, data, handle):
         """The buyer sends a parcel back. The answer is the receipt for it, once it is here; until then the buyer is told
-        that it is expected, and asks again."""
+        that it is expected, and asks again. The escrow hears of it from this carrier too: the buyer may be away when
+        the parcel comes in, or its agent may go off with the receipt in its hand."""
         order = verify_instruction(data["order"], "agora.return-order")
         co = verify_checkout_signature(order["checkout"])
         if order["by"] != co["buyer"]:
@@ -942,13 +1121,12 @@ class LogisticsAgent(AgoraAgent):
         if parcel is None or parcel.get("never"):
             raise ProtocolError("this carrier did not deliver that order")
         if parcel["returned"] is None:
-            if self.confirm_return is not None and not self.confirm_return(co):
+            if not self._is_back(order["checkout"]):
+                if not parcel.get("expects"):
+                    self.note("parcel", {"hash": h, "set": {"expects": order["checkout"]}})
+                    parcel["expects"] = order["checkout"]
                 return reply({"type": "agora.return.expected", "checkoutHash": h})
-            self.metrics.inc("returns")
-            token = make_delivery(self.key, checkout_hash=h, merchant=co["merchant"], buyer=co["buyer"], status="returned",
-                                  region=None)
-            self.note("parcel", {"hash": h, "set": {"returned": token}})
-            parcel["returned"] = token
+            self._sign_for_return(h, order["checkout"])
         return reply({"type": "agora.delivery", "delivery": parcel["returned"]})
 
 

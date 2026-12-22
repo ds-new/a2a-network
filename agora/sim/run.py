@@ -251,6 +251,7 @@ def main() -> int:
     ap.add_argument("--no-producer-learning", action="store_true", help="comparison: producers ignore feedback")
     ap.add_argument("--no-seller-push", action="store_true", help="comparison: nobody approaches anybody")
     ap.add_argument("--no-buyer-pull", action="store_true", help="comparison: nobody goes looking")
+    ap.add_argument("--gossip", type=int, default=6, metavar="N", help="how often in 8 hours every agent compares notes with two others")
     ap.add_argument("--no-browse", action="store_true", help="comparison: buyers look only for what was asked for")
     ap.add_argument("--no-evidence", action="store_true", help="comparison: buyers ignore test reports")
     ap.add_argument("--no-compare", action="store_true", help="comparison: one seller per need")
@@ -278,7 +279,7 @@ def main() -> int:
                   scammers=not args.no_scammers, llm=args.llm, trajectories=args.trajectories,
                   producer_learning=not args.no_producer_learning, seller_push=not args.no_seller_push,
                   buyer_pull=not args.no_buyer_pull, evidence=not args.no_evidence,
-                  compare_quotes=not args.no_compare, browse=not args.no_browse, x_fraction=args.x_share)
+                  compare_quotes=not args.no_compare, browse=not args.no_browse, x_fraction=args.x_share, gossip=args.gossip)
         cfg = SimConfig.scaled(args.agents, **kw) if args.agents else SimConfig(consumers=args.consumers, **kw)
         if args.classic:
             cfg = cfg.classic()

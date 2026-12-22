@@ -92,12 +92,12 @@ const WORDS = {
     askCat: "Category", askMax: "Up to, each", askQty: "How many", askGo: "Go and get it", asked: "Your agent is looking for it.",
     waiting: "Waiting for you", nothing: "Nothing needs you. Your agent lets things in as they come; look again later.",
     auto: "This node answers by fixed rules, so nothing waits here. To decide yourself, set mode = \"human\" under [principal] in its configuration.",
-    from: "from {who}", unknown: "a seller your agent has not met", price: "{n} {cur}", free: "Free",
+    from: "from {who}", unknown: "a seller your agent has not met", price: "{n} {cur}", several: "{n} {cur} each, {q} pieces: {all} {cur}", free: "Free",
     record: "Orders so far: {sales}. Different buyers: {buyers}. Sent back: {refunds}.", noRecord: "Nothing sold on record yet.", complaints: "Buyers who complained: {n}.",
     before: "You have bought from them before.", label: "Labelled: {what}.", caution: "Your agent is not sure about this one.",
     expired: "The offer has run out", read: "Read it", teaser: "It promises:",
     whyneed: "For your request: {x}", whynear: "Close to what you asked for, but not by its words: {x}", whylike: "Because you like {x}", whyexplore: "Something new for you: {x}", whyfriend: "A friend passed it on: {x}", whyintent: "They answered your request",
-    buy: "Buy, up to", like: "More like this", no: "Not for me", hide: "Never from them", share: "Tell friends",
+    buy: "Buy, up to", buySeveral: "Buy {q}, each up to", like: "More like this", no: "Not for me", hide: "Never from them", share: "Tell friends",
     arrived: "Arrived: is it what was promised?", arrivedText: "{q} × {title}, {n} paid and held in escrow. If you say nothing by {when}, it counts as fine.",
     arrivedLate: "{q} × {title}, {n} paid and held in escrow. It arrived a while ago, and from {when} on the seller can take the money: have a look soon.",
     goingBack: "Going back", goingBackText: "{q} × {title}. You get your {n} when the carrier has the parcel. If it does not by {when}, the seller is paid.", keepAfterAll: "Keep it after all",
@@ -127,12 +127,12 @@ const WORDS = {
     askCat: "类别", askMax: "单价上限", askQty: "数量", askGo: "去找", asked: "智能体已经在找了。",
     waiting: "等你决定", nothing: "现在没有要你决定的事。有合适的东西进来时会放在这里。",
     auto: "这个节点按固定规则替你回答，所以这里不会有东西等你。想自己决定，请在配置的 [principal] 里设置 mode = \"human\"。",
-    from: "来自 {who}", unknown: "智能体还不认识的卖家", price: "{n} {cur}", free: "免费",
+    from: "来自 {who}", unknown: "智能体还不认识的卖家", price: "{n} {cur}", several: "每件 {n} {cur}，{q} 件共 {all} {cur}", free: "免费",
     record: "卖出 {sales} 单，买家 {buyers} 位，退货 {refunds} 单。", noRecord: "还没有成交记录。", complaints: "{n} 位买家投诉过。",
     before: "你以前向他们买过。", label: "被标注为：{what}。", caution: "智能体对这一条不太放心。",
     expired: "报价已经过期", read: "阅读", teaser: "它承诺：",
     whyneed: "为了你的需求：{x}", whynear: "接近你的需求，但字面上不完全符合：{x}", whylike: "因为你喜欢 {x}", whyexplore: "给你看点新的：{x}", whyfriend: "朋友转给你的：{x}", whyintent: "他们回应了你的需求",
-    buy: "购买，最多出", like: "多来点这样的", no: "不感兴趣", hide: "不再看这个卖家", share: "告诉朋友",
+    buy: "购买，最多出", buySeveral: "购买 {q} 件，每件最多出", like: "多来点这样的", no: "不感兴趣", hide: "不再看这个卖家", share: "告诉朋友",
     arrived: "货到了，和承诺的一样吗？", arrivedText: "{q} × {title}，{n} 已付，由托管方保管。{when} 之前不表态，就按没问题处理。",
     arrivedLate: "{q} × {title}，{n} 已付，由托管方保管。货到了有一阵子了，{when} 起卖家就可以取走货款，请尽快看一看。",
     goingBack: "正在退回", goingBackText: "{q} × {title}。承运方收到包裹后，{n} 退给你；{when} 前还没收到，货款就归卖家。", keepAfterAll: "还是留下",
@@ -204,11 +204,12 @@ function trust(x) {
   return el("p", { class: "soft small" }, out.join(lang === "zh" ? "" : " "), x.labels.length ? el("span", { class: "bad" }, " " + t("label", { what: x.labels.join(", ") })) : null);
 }
 function letIn(o) {
-  const priced = o.price > 0, limit = el("input", { type: "number", min: "0.01", step: "0.01", value: money(o.price), "aria-label": t("buy") });
+  const priced = o.price > 0, q = o.quantity > 1 ? o.quantity : 1, buy = q > 1 ? t("buySeveral", { q }) : t("buy");
+  const limit = el("input", { type: "number", min: "0.01", step: "0.01", value: money(o.price), "aria-label": buy });
   const react = (what, extra) => (b) => act(b, "react", { offerId: o.offerId, what, ...extra?.() }, (d) => d.purchases?.length ? status(d.purchases[0].status) : t("done"));
   return el("li", {},
     el("p", { class: "others" }, o.title),
-    el("p", {}, priced ? t("price", { n: money(o.price), cur: o.currency }) : t("free"), " ", t("from", { who: o.producerName || t("unknown") })),
+    el("p", {}, priced ? t(q > 1 ? "several" : "price", { n: money(o.price), cur: o.currency, q, all: money(q * o.price) }) : t("free"), " ", t("from", { who: o.producerName || t("unknown") })),
     o.description && o.description !== o.title ? el("p", { class: "others small" }, o.description) : null,
     o.caution ? el("p", { class: "bad small" }, t("caution")) : null,
     el("p", { class: "soft small" }, t("why" + o.why[0], { x: o.why[1] }).replace(/[:：]\s*$/, "")),
@@ -216,7 +217,7 @@ function letIn(o) {
     o.teaser ? el("p", { class: "others small" }, t("teaser"), " ", o.teaser) : null,
     o.content ? el("details", {}, el("summary", {}, t("read")), el("pre", { class: "others" }, o.content)) : null,
     el("div", { class: "answers" },
-      priced && !o.expired ? [btn(t("buy"), "yes", react("buy", () => ({ maxPrice: Number(limit.value) }))), limit] : o.expired ? el("span", { class: "soft small" }, t("expired")) : null,
+      priced && !o.expired ? [btn(buy, "yes", react("buy", () => ({ maxPrice: Number(limit.value) }))), limit] : o.expired ? el("span", { class: "soft small" }, t("expired")) : null,
       btn(t("like"), "", react("like")), btn(t("no"), "", react("no")), btn(t("share"), "plain", react("share")), btn(t("hide"), "plain", react("hide"))));
 }
 function arrived(o) {

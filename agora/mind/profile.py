@@ -142,7 +142,7 @@ class UserProfile:
             return {c: round(w, 1) for c, w in ranked[:4]}
         return {c: round(w, 2) for c, w in ranked[:8]}
 
-    def interest_card(self, key: KeyPair, agent_url: str) -> str | None:
+    def interest_card(self, key: KeyPair, agent_url: str, for_did: str | None = None) -> str | None:
         if self.disclosure == "private":
             return None
         cats = self.card_categories()
@@ -151,7 +151,7 @@ class UserProfile:
                                   price_max={c: self.price_ceiling(PHYSICAL, c) for c in cats},
                                   max_per_day=self.max_per_producer_per_day, region=self.region,
                                   disclosure=self.disclosure, max_quantity=self.max_quantity, trade=self.trade,
-                                  info_price_max=self.info_price_max)
+                                  info_price_max=self.info_price_max, for_did=for_did)
 
     # ------------------------------------------------------------ from words
     @classmethod

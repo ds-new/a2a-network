@@ -34,15 +34,15 @@ import asyncio
 import json
 import math
 from collections import Counter, defaultdict, deque
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Callable
 
 from .. import clock
 from ..a2a.card import skill
 from ..a2a.types import data_part, make_artifact
-from ..crypto import jws_decode_unverified
+from ..crypto import jws_decode_unverified, text_hash
 from ..mind.brain import Decision, LLMBrain
-from ..mind.memory import Memory, Recent
+from ..mind.memory import CHEAPER, Memory, Recent
 from ..mind.producer_brain import ProducerRuleBrain
 from ..mind.skills import SkillRegistry
 from ..protocol.mandates import verify_checkout_chain
@@ -53,12 +53,15 @@ from ..protocol.schema import (
     INFORMATION,
     PHYSICAL,
     ProtocolError,
+    article,
     checkout_hash,
     endorsement_chain,
     make_capability_card,
+    card_is_for,
     make_checkout,
     make_endorsement,
     make_offer,
+    referrers,
     verify_checkout,
     verify_feedback,
     verify_interest_card,
@@ -156,6 +159,8 @@ class MerchantAgent(AgoraAgent):
         self.feedback_stats: dict[str, Counter] = defaultdict(Counter)
         self.consumer_stats: dict[tuple[str, str], Counter] = defaultdict(Counter)
         self.proposed: set[tuple[str, str]] = set()
+        self.approached: dict[tuple[str, str], float] = {}     # (agent, article number) -> when it was last sent this
+        self.too_dear: dict[tuple[str, str], float] = {}       # (agent, category) -> the lowest price it said was too much
         self.blocked_by: set[str] = set()
         self.subscribers: dict[str, str] = {}
         self.subscriber_cards: dict[str, dict] = {}
@@ -220,6 +225,8 @@ class MerchantAgent(AgoraAgent):
         day = int(now // 86400)
         if len(self.sent) > 500:
             self.sent = Counter({k: n for k, n in self.sent.items() if k[1] == day})
+        if len(self.approached) > 2000:
+            self.approached = {x: t for x, t in self.approached.items() if clock.now() - t < 86400.0}
         if len(self.proposed) + len(self._feedback_from) + len(self._endorsed) > 2000:
             live = {p["offerId"] for _, p in self.offer_of_sku.values() if p["expiresAt"] >= now}
             self.proposed = {x for x in self.proposed if x[1] in live}
@@ -434,9 +441,8 @@ class MerchantAgent(AgoraAgent):
         reader can check that the author really bought from the producer it rates."""
         cat, producer = sample["category"], sample["producer"]
         self.advice[(producer, cat)] = {"score": round(float(score), 3), "at": clock.now()}
-        n = len(self.listings) + 1
         listing = Listing(
-            sku=f"report-{n}", kind=INFORMATION, title=title or f"[test] {sample['title']}",
+            sku=f"report-{text_hash(settlement + str(sample['offerId']))[-16:]}", kind=INFORMATION, title=title or f"[test] {sample['title']}",
             description=f"We bought and tested {sample['title']} ({cat}): score {score:.2f} of 1",
             category=cat, tags=["test-report", cat], list_price=0.0,
             content=body or f"Bought through escrow, tested, scored {score:.2f}.", quality=quality, honest=honest,
@@ -468,14 +474,14 @@ class MerchantAgent(AgoraAgent):
         self.blocked_by.discard(instr["by"])
         if data.get("card"):
             card = verify_interest_card(data["card"])
-            if card["agent"] == instr["by"]:
+            if card["agent"] == instr["by"] and card_is_for(card, self.did):
                 self.subscriber_cards[card["agent"]] = card
         return reply({"type": "agora.follow.ok"})
 
     async def on_interest_share(self, ctx, data, handle):
         card = verify_interest_card(data["card"])
         cur = self.subscriber_cards.get(card["agent"])
-        if card["agent"] in self.subscribers and (cur is None or card["issuedAt"] >= cur["issuedAt"]):
+        if card["agent"] in self.subscribers and card_is_for(card, self.did) and (cur is None or card["issuedAt"] >= cur["issuedAt"]):
             self.subscriber_cards[card["agent"]] = card
         return reply({"type": "agora.ack"})
 
@@ -524,10 +530,11 @@ class MerchantAgent(AgoraAgent):
                      f"Quote: {offer['title']} x{neg['qty']} at {price:.2f}")
 
     def article_of(self, x: dict) -> str | None:
-        """Which article is meant by an offer of ours, or by a line of a quote we signed? An article has had other offers
-        before the current one, and what was agreed on one of these counts, also if we do not remember it any more."""
+        """Which of our listings is meant by an offer of ours, or by a line of a quote we signed? An article has had other
+        offers before the current one, and what was agreed on one of these counts, also if we do not remember it any
+        more. (Not if something else has got its number since.)"""
         sku = self.sku_of_offer.get(x["offerId"], x.get("sku"))
-        return sku if sku in self.listings else None
+        return sku if sku in self.listings and self.listings[sku].title == x["title"] else None
 
     async def on_rfq(self, ctx, data, handle):
         """A buyer asks for a price. The request is signed, so the buyer is who it says it is."""
@@ -537,6 +544,13 @@ class MerchantAgent(AgoraAgent):
         sku = self.article_of(offer) if offer["producer"] == self.did else None
         if sku is None or rfq.get("offerId") != offer["offerId"]:
             raise ProtocolError("not my offer")
+        if offer["expiresAt"] < clock.now():        # its terms (the referral rate, say) are not ours any more
+            raise ProtocolError("this offer has run out")
+        now_on_sale = self.offer_of_sku[sku][1]
+        if offer["offerId"] != now_on_sale["offerId"] and (article(offer) is None or article(offer) != article(now_on_sale)):
+            # at another price it is the same thing still. If the text is a new one, the old text is not to be had any more:
+            # who sold it all the same could not deliver, and every such order would be a refund on its record
+            raise ProtocolError("this offer has been replaced by one that says something else")
         listing = self.listings[sku]
         if listing.kind == INFORMATION and listing.list_price <= 0:
             await handle.reject(reply({"type": "agora.error", "error": "free: the content is in the offer"}))
@@ -578,9 +592,9 @@ class MerchantAgent(AgoraAgent):
         chain: list[str] = []
         if data.get("endorsement"):
             ch = endorsement_chain(data["endorsement"])
-            if (ch["offer"]["offerId"] == offer["offerId"]      # or an offer of the same article, from before its price changed
-                    or ch["offer"]["producer"] == self.did and offer.get("sku") and ch["offer"].get("sku") == offer["sku"]):
-                chain = ch["endorsers"][-offer["referral"]["maxDepth"]:]
+            same = article(offer)
+            if ch["offer"]["offerId"] == offer["offerId"] or (same is not None and article(ch["offer"]) == same):   # (from before its price changed)
+                chain = referrers(ch["endorsers"], offer)
         escrow = next((self.escrows[d] for d in rfq.get("escrows", []) if d in self.escrows), None)
         if escrow is None:
             await handle.reject(reply({"type": "agora.error", "error": "no mutually trusted escrow"}))
@@ -689,6 +703,8 @@ class MerchantAgent(AgoraAgent):
             return "unknown item"
         if self.listings[sku].kind == PHYSICAL and self.listings[sku].inventory < item["quantity"]:
             return "sold out"
+        if self.listings[sku].kind == INFORMATION and co.get("contentHash") != text_hash(self.listings[sku].content or ""):
+            return "this text has been replaced since"
         return None
 
     async def on_funded(self, ctx, data, handle):
@@ -760,7 +776,8 @@ class MerchantAgent(AgoraAgent):
         # over only when the escrow has it on record.
         order = {"buyer": co["buyer"], "checkout": co_token, "escrow": co["escrow"], "sku": listing.sku, "qty": item["quantity"],
                  "category": listing.category, "at": clock.now(),
-                 "fulfil": None, "noted": False, "free": listing.kind == PHYSICAL or not listing.honest}
+                 "fulfil": None, "noted": False, "free": listing.kind == PHYSICAL or not listing.honest,
+                 **({"text": listing.content} if listing.kind == INFORMATION else {})}
         self.note("order_taken", {"id": eid, "order": order})
         self.order_taken(eid, order)
 
@@ -803,6 +820,8 @@ class MerchantAgent(AgoraAgent):
             listing = self.listings.get(order["sku"])
             if listing is None:
                 raise Refused("this seller no longer has the item")
+            if order.get("text") is not None:      # what was bought, whatever is under that number by now
+                listing = replace(listing, content=order["text"])
             self._filled(eid, await self.fulfil(listing, order["checkout"], eid))
         except Refused:
             if await self._call_off(eid) and order["escrow"] in self.escrows:
@@ -980,6 +999,8 @@ class MerchantAgent(AgoraAgent):
                                   "agora.settlement")
             if st:   # (refused, it is asked about again next tick: the reason may pass, or it is settled by then)
                 await self._close_order(eid, st["settlement"])
+                if jws_decode_unverified(st["settlement"])[1].get("status") != "released":
+                    return 0                 # (the parcel had come back: there is nothing to claim)
                 self.metrics.inc("orders_claimed")
                 return 1
         return 0
@@ -1041,6 +1062,16 @@ class MerchantAgent(AgoraAgent):
         something through again. An open request of its own is answered all the same."""
         return self.crowded.get(did, (0, 0))[1] >= self.tick_no
 
+    def sent_lately(self, did: str, offer: dict) -> bool:
+        """Has this agent heard of the article from us in the last day? A price that has come down since is a reason to
+        come back tomorrow, not to come back three times today."""
+        return clock.now() - self.approached.get((did, str(offer.get("sku"))), -math.inf) < 86400.0
+
+    def too_much_for(self, did: str, offer: dict) -> bool:
+        """It has told us that this much is more than its principal wants to pay for such a thing. Something clearly
+        cheaper is a reason to come back; the same again is not, and it is held against us."""
+        return offer["price"]["amount"] > CHEAPER * self.too_dear.get((did, offer["category"]), math.inf)
+
     def grounds_for(self, did: str, intent_id: str | None = None) -> tuple[dict | None, str | None]:
         """What entitles us to approach this agent unasked: the need it broadcast, its subscription to us, or
         its interest card. (reference to put in the signed proposal, the object itself to hand back.)"""
@@ -1061,6 +1092,7 @@ class MerchantAgent(AgoraAgent):
             self.metrics.inc("not_approached_no_grounds")
             return False
         self.proposed.add((did, offer["offerId"]))
+        self.approached[(did, str(offer.get("sku")))] = clock.now()
         self.sent[(did, int(clock.now() // 86400))] += 1
         self.metrics.inc("proposals")
         sig = {"type": "agora.proposal", "target": did, "offerId": offer["offerId"], "pitch": pitch[:240],
@@ -1103,7 +1135,7 @@ class MerchantAgent(AgoraAgent):
             tell(self, "propose", fb["offerId"], fb["decision"], value, fb["from"])
         cat, who, why = self.listings[sku].category, fb["from"], set(fb["reasons"])
         accepted = fb["decision"] in ("accept", "purchased")
-        if "need-closed" in why:   # it had found what it asked for: says nothing about the offer
+        if "need-closed" in why or why == {"duplicate"}:   # it had found what it asked for, or knows this already: says nothing about the offer
             self.metrics.inc("feedback_too_late")
             return
         st = self.feedback_stats[cat]
@@ -1120,6 +1152,12 @@ class MerchantAgent(AgoraAgent):
             self.consumer_stats[(who, cat)]["accept" if accepted else "reject"] += 1
             if accepted:
                 self.crowded.pop(who, None)
+        if "too-expensive" in why and not accepted:
+            price = (self.store.offers.get(fb["offerId"]) or self.offer_of_sku[sku])[1]["price"]["amount"]
+            self.too_dear[(who, cat)] = min(price, self.too_dear.pop((who, cat), math.inf))
+            if len(self.too_dear) > 5_000:
+                for old in list(self.too_dear)[:1_000]:
+                    del self.too_dear[old]
         if "blocked" in why:
             self.blocked_by.add(who)
         if why & {"blocked", "unsolicited"}:   # it does not follow us (any more)
@@ -1341,7 +1379,7 @@ class MerchantAgent(AgoraAgent):
                 a = demand.get(offer["category"], {}).get("audience", {}).get(to)
                 if a is None or (to, d.target) in self.proposed or self.sent_today(to) + planned[to] >= a["maxPerDay"]:
                     continue
-                if self.leave_alone(to) and a["source"] != "intent":
+                if a["source"] != "intent" and (self.leave_alone(to) or self.sent_lately(to, offer) or self.too_much_for(to, offer)):
                     continue
                 if offer["kind"] == PHYSICAL and a.get("region") and a["region"] not in offer["shipping"]["regions"]:
                     continue

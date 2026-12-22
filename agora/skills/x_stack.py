@@ -91,11 +91,13 @@ async def x_rank(agent, items: list[Candidate], k: int | None = None) -> dict[st
     return out
 
 
-async def x_retrieve(agent, need=None, k: int = 20) -> list[Candidate]:
+async def x_retrieve(agent, need=None, k: int = 20, explore: bool = False) -> list[Candidate]:
+    """What X's retrieval model finds for the principal among the offers known here: for a need, for their taste, or
+    (``explore``) whatever their taste is said to be."""
     now = clock.now()
     pool = [(oid, tok, p) for oid, (tok, p) in agent.store.offers.items()
-            if oid not in agent.memory.bought and oid not in agent.memory.unsafe and p["producer"] not in agent.blocked and p["producer"] != agent.did
-            and p["expiresAt"] >= now and within_reach(agent, p, need)
+            if not agent.memory.done_with(p) and p["producer"] not in agent.blocked and p["producer"] != agent.did
+            and p["expiresAt"] >= now and within_reach(agent, p, need, explore)
             and (need is None or (p["category"] == need.category and p["kind"] == need.kind))]
     if not pool:
         return []

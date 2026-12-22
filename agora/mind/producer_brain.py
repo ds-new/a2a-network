@@ -112,7 +112,7 @@ class ProducerRuleBrain:
                     continue
                 if offer.get("about") and offer["about"]["producer"] == did:
                     continue  # a test report is not pitched to the producer it rates
-                if a["source"] != "intent" and agent.leave_alone(did):
+                if a["source"] != "intent" and (agent.leave_alone(did) or agent.sent_lately(did, offer) or agent.too_much_for(did, offer)):
                     continue
                 st = agent.consumer_stats[(did, cat)] if self.learn else {"accept": 0, "reject": 0}
                 w = float(a["weight"])

@@ -6,14 +6,16 @@ It only reads (the last snapshot and the log after it, as a restart would), so i
 network, on one that was killed, and on one that is running (then an order that is being paid out this
 instant may look unfinished). For every contract of an escrow it checks, in the bank's ledger:
 
-    open                  nothing was paid out for it
+    open                  nothing was paid out for it; if it was paid, the escrow has not heard of it yet
     funded                its total came in once, and nothing went out
     released, refunded    its total came in once, and exactly the shares of the signed settlement went out, once
     cancelled             what came in, if anything, went back
     settling              the total came in; either all shares went out or none yet
 
-and that the escrow's account holds its fees, the money of open orders, and nothing else. Exit code 1 if
-something does not add up.
+and that the escrow's account holds its fees, the money of open orders, and nothing else. Money that came in and
+that no order has got is listed: for a short while that is as it should be (its payer is about to show the receipt), and
+after a day the escrow sends it back. What is older than two days should not be there. Exit code 1 if something
+does not add up.
 """
 
 from __future__ import annotations
@@ -79,14 +81,24 @@ def audit(bank_dir: Path, escrow_dirs: list[Path], *, opening: float | None = No
             problems.append(f"{did} is overdrawn by {-b:.2f}")
     held = fees = 0.0
     counts: dict[str, int] = defaultdict(int)
+    waiting: list[str] = []
+    last = max((m["at"] for m in moves), default=0.0)
     for path in escrow_dirs:
         me, contracts = escrow_books(path)
-        came, went = defaultdict(float), defaultdict(list)
+        came, went, when = defaultdict(float), defaultdict(list), {}
         paid_with = {}
         for m in moves:
             if m["payee"] == me:
                 came[m["reference"]] += m["amount"]
+                when[m["reference"]] = m["at"]
                 paid_with[jws_decode_unverified(m["receipt"])[1]["transactionId"]] = m["reference"]
+        def idle(ref: str, amount: float, when: dict = when) -> None:
+            """Money that this escrow has and no order of its has got."""
+            days = (last - when.get(ref, last)) / 86400.0
+            waiting.append(f"{amount:.2f} came in for order {ref} {days:.1f} days ago")
+            if days > 2:
+                problems.append(waiting[-1] + ", and was neither taken nor sent back")
+
         loose = 0.0          # paid to this escrow for an order it does not have, and not sent back yet
         for m in moves:
             if m["payer"] == me:
@@ -117,9 +129,14 @@ def audit(bank_dir: Path, escrow_dirs: list[Path], *, opening: float | None = No
             else:
                 ok = not out and (abs(got - due) < CENT if status == "funded" else True)
                 held += got
+                if status == "open" and got > CENT:
+                    idle(eid, got)
             if not ok:
                 problems.append(f"order {eid} is {status}: {got:.2f} of {due:.2f} came in, {out} went out, due {shares}")
-        loose = sum(v for v in came.values() if abs(v) > CENT)
+        for ref, v in came.items():
+            if abs(v) > CENT:
+                loose += v
+                idle(ref, v)
         if went:
             problems.append(f"paid out for orders the escrow does not have: {dict(went)}")
         held += loose
@@ -130,7 +147,7 @@ def audit(bank_dir: Path, escrow_dirs: list[Path], *, opening: float | None = No
             problems.append(f"escrow {me} has {balances[me]:.2f}; fees {fees:.2f} and open orders {held:.2f} explain "
                             f"{fees + held:.2f}")
     return {"problems": problems, "orders": dict(counts), "money": round(total, 2), "held": round(held, 2),
-            "fees": round(fees, 2)}
+            "fees": round(fees, 2), "waiting": waiting}
 
 
 def _account(moves: list[dict], did: str) -> float:
@@ -141,8 +158,9 @@ def report(res: dict) -> str:
     n = sum(res["orders"].values())
     head = (f"books: {n} orders ({', '.join(f'{k} {v}' for k, v in sorted(res['orders'].items())) or 'none'}), "
             f"{res['money']:.2f} in the bank, {res['held']:.2f} held in escrow, {res['fees']:.2f} earned by it")
-    return head + ("; bank and escrow agree on every one" if not res["problems"] else
-                   "\nDO NOT ADD UP:\n  " + "\n  ".join(res["problems"]))
+    return (head + ("; bank and escrow agree on every one" if not res["problems"] else
+                    "\nDO NOT ADD UP:\n  " + "\n  ".join(res["problems"]))
+            + ("\npaid, and not taken by the escrow yet:\n  " + "\n  ".join(res["waiting"]) if res["waiting"] else ""))
 
 
 def main(argv: list[str] | None = None) -> int:

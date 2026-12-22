@@ -151,7 +151,8 @@ def test_a_snapshot_taken_while_a_payment_goes_back_does_not_lose_it(tmp_path):
         await esc.boot()
         d = a.status_data(await a.send(f"{esc.url}/a2a", show))
         assert d["type"] == "agora.escrow.fund_refused" and d["returned"] == 30.0
-        assert a.status_data(await a.send(f"{esc.url}/a2a", show))["type"] == "agora.error"      # and only once
+        again = a.status_data(await a.send(f"{esc.url}/a2a", show))          # told again, and only told
+        assert again["type"] == "agora.escrow.fund_refused" and again["returned"] == 30.0
         assert bank.node.agent.balances[key.did] == crashtest.FUNDS["alice"] and bank.node.agent.balances[esc.did] == 0
         for h in m.hosts.values():
             h.node.journal.close()

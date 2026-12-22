@@ -125,18 +125,24 @@ async def labels_check(agent, items: list[Candidate]) -> dict[str, tuple[str, st
     return out
 
 
-def within_reach(agent, offer: dict, need=None) -> bool:
+LIKED = 0.3          # how much a category has to be to the principal's taste for the agent to look around in it
+
+
+def within_reach(agent, offer: dict, need=None, explore: bool = False) -> bool:
     """Could the principal have this at all: does it ship to them, is it not sold by the lot only, and for a request, can
-    its price come down to the limit? If nothing was asked for: is it new to them, and within what they said they would
-    look at? Asked before the best few are taken: what cannot be had takes up no place."""
+    its price come down to the limit? If nothing was asked for: is it news to them, to their taste (or, to explore,
+    something they have not said anything about), within what they said they would look at, and not one more thing from a
+    seller they have seen enough of today? Asked before the best few are taken: what is not to be shown takes up no place."""
     p, price = agent.profile, offer["price"]["amount"]
     if (offer.get("minQuantity", 1) > (need.quantity if need is not None else p.max_quantity)
             or offer["kind"] == PHYSICAL and p.region not in offer["shipping"]["regions"]):
         return False
     if need is not None:
         return price <= need.max_price * (1.15 if agent.haggle else 1.0)
-    return (offer["offerId"] not in agent.memory.decided and offer["category"] not in p.dislikes
-            and price <= p.price_ceiling(offer["kind"], offer["category"]) and (p.trade or not offer.get("trade")))
+    return (offer["category"] not in p.dislikes and (explore or p.like(offer["category"]) >= LIKED)
+            and price <= p.price_ceiling(offer["kind"], offer["category"]) and (p.trade or not offer.get("trade"))
+            and offer["offerId"] not in agent.memory.passed and agent.memory.may_ask(offer["offerId"]) and agent.memory.is_news(offer)
+            and agent.finds_left(offer["producer"]) > 0)
 
 
 VARIETY = 0.85        # what one more of the same category counts for, next to the one before
@@ -150,9 +156,9 @@ async def search_local(agent, need=None, k: int = 10, explore: bool = False) -> 
     want = text_vector(need.text) if need is not None else None
     scored = []
     for oid, (tok, p) in agent.store.offers.items():
-        if oid in agent.memory.bought or oid in agent.memory.unsafe or p["producer"] in agent.blocked or p["expiresAt"] < now:
+        if agent.memory.done_with(p) or p["producer"] in agent.blocked or p["expiresAt"] < now:
             continue
-        if p["producer"] == agent.did or not within_reach(agent, p, need):
+        if p["producer"] == agent.did or not within_reach(agent, p, need, explore):
             continue
         cat = p["category"]
         if need is not None:
@@ -167,9 +173,7 @@ async def search_local(agent, need=None, k: int = 10, explore: bool = False) -> 
             s = -agent.memory.categories[cat]["shown"] + 0.1 * agent.rng.random()
         else:
             s = agent.profile.like(cat)
-            if s < 0.3:
-                continue
-        scored.append((s + 1e-9 * p["createdAt"], oid, tok, p))
+        scored.append((s + 1e-9 * (p["createdAt"] - now), oid, tok, p))        # (the newer of two that are liked the same)
     scored.sort(reverse=True)
     if need is None and not explore:
         n: Counter = Counter()

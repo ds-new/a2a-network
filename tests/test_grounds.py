@@ -13,7 +13,7 @@ from test_hardening import cand, shelf, shop_of
 from test_prosumer import Net, Owner, run, supplier  # noqa: F401  (Net: the fixture behind run)
 
 from agora import clock
-from agora.agents.consumer import MAX_STRIKES
+from agora.agents.consumer import MAX_STRIKES, TOO_DEAR
 from agora.crypto import KeyPair
 from agora.protocol.records import sign_instruction
 from agora.protocol.schema import PHYSICAL, make_intent, make_interest_card, verify_intent, verify_interest_card, verify_offer
@@ -186,22 +186,27 @@ def test_losing_out_on_attention_is_not_a_fault_and_makes_the_seller_step_back()
 
 def test_a_shop_that_is_a_little_too_dear_is_not_shut_out_for_good():
     """Somebody with little to spend used to block one honest shop after another: six offers a few per cent over the
-    limit, and nothing it sent was read any more, not even after it had cut its prices."""
+    limit, and nothing it sent was read any more, not even after it had cut its prices. (Not for ever, though: who goes on
+    sending what has been called too expensive lives on our time.)"""
     async def scenario(w):
         shop, alice = shop_of(w), w.person("alice", ["coffee"], browse=False)
         alice.profile.price_max["coffee"] = 27.0
-        alice.brain.accept_threshold = 0.6
+        alice.brain.accept_threshold = 0.55
         await w.up()
         await shop.ingest([await alice.share_card()])
-        for _ in range(9):
+        for i in range(8):
             tok = await shop.produce("coffee")
             assert await shop.propose(alice.did, alice.rpc_url, tok, verify_offer(tok))
             rep = await alice.step()
             assert rep["reasons"] == {"too-expensive": 1}
+            assert alice.memory.producers[shop.did]["proposed"] == max(0, i + 1 - TOO_DEAR)
             clock.get_clock().advance(DAY / 3)
-        assert alice.blocked == set() and alice.memory.producers[shop.did]["proposed"] == 0
-        assert shop.feedback_stats["coffee"]["too-expensive"] >= 1       # the shop has been told, and can come down
-        # what nobody could take for a match still counts
+        assert alice.blocked == set()
+        # the shop has been told, and an honest one comes back when it has come down
+        offer = verify_offer(tok)
+        assert shop.feedback_stats["coffee"]["too-expensive"] == 8 and shop.too_much_for(alice.did, offer)
+        assert not shop.too_much_for(alice.did, {**offer, "price": {"amount": 28.0, "currency": "USD"}})
+        # what nobody could take for a match counts at once
         alice.memory.producers[shop.did]["proposed"] = 6
         assert [d.action for d in alice.brain._relationships(alice) if d.target == shop.did] == ["block"]
     run(scenario)

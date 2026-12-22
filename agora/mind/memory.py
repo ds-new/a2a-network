@@ -5,10 +5,14 @@ from __future__ import annotations
 from collections import defaultdict, deque
 
 from .. import clock
+from ..protocol.schema import article, shelf_mark
 
 
 def _counter() -> defaultdict:
     return defaultdict(float)
+
+
+CHEAPER = 0.95       # a price has to come down to this share of the lowest one seen before the same thing is news again
 
 
 class Recent:
@@ -25,6 +29,9 @@ class Recent:
         if len(self._items) > self.limit:
             for old in list(self._items)[: max(1, self.limit // 10)]:
                 del self._items[old]
+
+    def discard(self, x) -> None:
+        self._items.pop(x, None)
 
     def update(self, items) -> None:
         for x in items:
@@ -52,10 +59,56 @@ class Memory:
         self.categories: dict[str, defaultdict] = defaultdict(_counter)  # shown/positive
         self.labs: dict[str, defaultdict] = defaultdict(_counter)        # n/err: how far a reviewer's scores were from our own experience
         self.decided = Recent()   # offers already shown or turned down (not re-shown)
+        self.seen: dict[str, tuple[float, float]] = {}   # article shown to the principal -> the lowest price it was seen at, and when last
+        self.no_deal: dict[str, float] = {}      # offer -> when its seller last would not give us a price for it
+        self.passed = Recent(5_000)   # what the agent came across by itself and did not think worth showing: not looked at again
         self.bought = Recent()    # offers already bought (never bought twice)
-        self.unsafe = Recent()    # offers turned down as unsafe/blocked/untrusted (never reconsidered)
+        self.unsafe = Recent()    # offers turned down as unsafe/blocked/untrusted (never reconsidered), and things not to buy again
         self.read = Recent()      # hashes of texts the principal has: free ones they were shown, others they bought
         self.offered = Recent()   # hashes of texts they were offered: the same one in a new offer is no news (they may still buy it)
+
+    def avoid(self, offer: dict) -> None:
+        """Not this thing again, whatever it costs tomorrow: it was sent back, or was paid for and did not come. (An offer
+        changes with every change of its price. What was wrong with the thing does not.)"""
+        self.unsafe.update((offer["offerId"], shelf_mark(offer)))
+
+    def think_again(self, offer: dict) -> None:
+        """It came after all, or the order is over and the money is back."""
+        self.unsafe.discard(offer["offerId"])
+        self.unsafe.discard(shelf_mark(offer))
+
+    def done_with(self, offer: dict) -> bool:
+        """Bought already, or not to be bought."""
+        return offer["offerId"] in self.bought or offer["offerId"] in self.unsafe or shelf_mark(offer) in self.unsafe
+
+    def turned_down(self, offer_id: str) -> None:
+        """Its seller will not give us a price for this (it is sold out, most of the time)."""
+        self.no_deal.pop(offer_id, None)
+        self.no_deal[offer_id] = clock.now()
+        if len(self.no_deal) > 5_000:
+            for old in list(self.no_deal)[:1_000]:
+                del self.no_deal[old]
+
+    def may_ask(self, offer_id: str) -> bool:
+        """Is it any use to ask for a price for this? Not on the day its seller has said no, unless it comes back with it."""
+        return clock.now() - self.no_deal.get(offer_id, float("-inf")) >= 86400.0
+
+    def saw(self, offer: dict) -> None:
+        """The principal has been shown this."""
+        what, price = article(offer), offer["price"]["amount"]
+        if what is not None:
+            self.seen[what] = (min(price, self.seen.pop(what, (price, 0.0))[0]), clock.now())
+            if len(self.seen) > 20_000:
+                for old in list(self.seen)[:2_000]:
+                    del self.seen[old]
+
+    def is_news(self, offer: dict) -> bool:
+        """Would this be new to the principal? Every change of a price makes a new offer; that alone does not make the
+        same mug news. It is again if it has become clearly cheaper than they have ever seen it, and not on the same day."""
+        if offer["offerId"] in self.decided:
+            return False
+        before = self.seen.get(article(offer) or "")
+        return before is None or 0 < offer["price"]["amount"] <= CHEAPER * before[0] and clock.now() - before[1] >= 86400.0
 
     def forget_strangers(self, keep, most: int = 3000) -> None:
         """Beyond ``most`` producers, those nothing ever came of are forgotten, the oldest first. ``keep(did)``

@@ -18,6 +18,8 @@ principal's profile, never from engagement predictions.
 
 from __future__ import annotations
 
+from collections import Counter
+
 from ..protocol.schema import PHYSICAL
 from ..skills.market import UNTESTED_Q, need_fit
 from .brain import Decision
@@ -84,7 +86,7 @@ class ConsumerRuleBrain:
                     and skills.has("ask_reviewers")):
                 need.asked_reviewers = True
                 endorsed = [g for g in await skills.call(agent, "ask_reviewers", need=need)
-                            if g.offer_id not in agent.memory.bought and g.offer_id not in agent.memory.unsafe]
+                            if not agent.memory.done_with(g.offer)]
                 items = self._dedupe(items + endorsed)
                 obs["items"].extend(endorsed)
             if any(self._would_do(agent, it, need) for it in items):
@@ -101,8 +103,7 @@ class ConsumerRuleBrain:
                 if any(self._would_do(agent, g, need) for g in got):
                     break
             known = {it.offer_id for it in items}
-            fresh = [g for g in found if g.offer_id not in agent.memory.bought and g.offer_id not in agent.memory.unsafe
-                     and g.offer_id not in known]
+            fresh = [g for g in found if not agent.memory.done_with(g.offer) and g.offer_id not in known]
             items = self._dedupe(items + fresh)
             obs["items"].extend(fresh)
             if (not any(self._would_do(agent, g, need) for g in fresh) and need.attempts >= 1
@@ -132,6 +133,8 @@ class ConsumerRuleBrain:
         # 2) hard rejections (items seen before and found again for a need are dropped silently)
         ok = []
         for it in items:
+            if not agent.memory.may_ask(it.offer_id):
+                continue            # its seller said today that it cannot be had
             verdict = safety.get(it.offer_id, ("ALLOW", None))[0]
             it.visibility = verdict  # the principal sees warnings the agent decided to show anyway
             if verdict == "INTERSTITIAL":
@@ -178,8 +181,10 @@ class ConsumerRuleBrain:
                     sellers.add(it.producer)
                     others.append([it.offer_id, round(worth(it), 4)])
             t = tested.get(best.offer_id, {})
+            asked = {best.offer_id, *(oid for oid, _ in others)}
             decisions.append(Decision("buy", best.offer_id, {"need": need.need_id, "reservation": need.max_price,
-                                                             "worth": round(worth(best), 4), "alternatives": others},
+                                                             "worth": round(worth(best), 4), "alternatives": others,
+                                                             "then": [it.offer_id for it in ranked if it.offer_id not in asked and it.offer["price"]["amount"] > 0][:4]},
                                       reason=f"best match for need '{need.text}': fit {fits[best.offer_id][1]:.2f}, "
                                              f"trust {trust.get(best.producer, 0.5):.2f}, list {price} vs limit {need.max_price}"
                                              + (f", tested quality {t['q']:.2f} from {t['n']} report(s)" if t.get("n") else "")
@@ -197,7 +202,8 @@ class ConsumerRuleBrain:
                                           reason=f"close to '{need.text}', but its words say otherwise"))
 
         # 4) curation within the attention budget (only for things not decided before)
-        rest = [it for it in ok if it.offer_id not in taken and it.offer_id not in agent.memory.decided]
+        rest = [it for it in ok if it.offer_id not in taken
+                and (agent.memory.is_news(it.offer) or it.source == "intent" and it.offer_id not in agent.memory.decided)]
         util = {it.offer_id: self._utility(agent, it, trust) for it in rest}
         eligible = [it for it in rest if util[it.offer_id] >= self.accept_threshold]
         explore_pool = [it for it in rest if util[it.offer_id] < self.accept_threshold
@@ -234,19 +240,32 @@ class ConsumerRuleBrain:
         accepted: set[str] = set()
         places = slots - explore
         alien = {it.offer_id for it in eligible if it.source in UNASKED and agent.is_stranger(it.producer, it.offer["price"]["amount"])}
-        few = agent.strangers_left(places) if len(eligible) > places or prof.attention_per_day is not None else places
-        own = obs.get("browse", places)       # how much of what the agent found by itself
+        limited = len(eligible) > places or prof.attention_per_day is not None
+        few, few_found = (agent.strangers_left(places, found=x) if limited else places for x in (False, True))
+        own, today = obs.get("browse", places), Counter()       # what the agent found by itself: how much of it, and of each seller
         for round_ in (1, 2):
             for it in eligible:
-                found = it.meta.get("browsed", False)
-                if len(accepted) < places and it.offer_id not in accepted and (it.offer_id not in alien or few > 0) and (not found or own > 0):
-                    few -= it.offer_id in alien
-                    own -= found
-                    accepted.add(it.offer_id)
-                    decisions.append(Decision("accept", it.offer_id, reason=self._accept_reason(agent, it, util, xs)))
+                found, strange = it.meta.get("browsed", False), it.offer_id in alien
+                if len(accepted) >= places or it.offer_id in accepted or (strange and few <= 0):
+                    continue
+                if found:
+                    if own <= 0 or (strange and few_found <= 0) or today[it.producer] >= agent.finds_left(it.producer):
+                        continue
+                    own -= 1
+                    few_found -= strange
+                    today[it.producer] += 1
+                few -= strange
+                accepted.add(it.offer_id)
+                decisions.append(Decision("accept", it.offer_id, reason=self._accept_reason(agent, it, util, xs)))
             if prof.attention_per_day is not None:
                 break                 # what strangers leave free today, somebody known may need later today
-            few = places              # what is not looked at in this tick is lost: strangers can have what is left
+            few = few_found = places  # what is not looked at in this tick is lost: strangers can have what is left
+        finds = [it for it in items if it.meta.get("browsed")]
+        for it in finds:              # not worth showing, and nobody waits for an answer: it is not picked up a second time
+            if it.offer_id not in accepted and util.get(it.offer_id, 0.0) < self.accept_threshold:
+                agent.memory.passed.add(it.offer_id)
+        if finds and not obs.get("model") and not any(it.offer_id in accepted for it in finds):
+            agent.browsed_at = 0.0    # there is more on the shelf: the next tick will do (with a model, each look costs a question)
         if explore:
             pick_from = sorted(explore_pool, key=lambda it: (xs.get(it.offer_id, {}).get("score", 0.0) if xs
                                                               else util[it.offer_id]), reverse=True)
@@ -267,8 +286,8 @@ class ConsumerRuleBrain:
             if it.offer_id in accepted or it.source == "search":
                 continue
             price_cap = prof.price_ceiling(it.kind, it.offer["category"])
-            if it.offer["price"]["amount"] > price_cap:
-                why = "too-expensive"
+            if it.offer["price"]["amount"] > price_cap and self._appeal(agent, it, trust) >= self.accept_threshold:
+                why = "too-expensive"       # that, and nothing else
             elif util[it.offer_id] < self.accept_threshold:
                 why = "off-topic"
             else:
@@ -304,13 +323,16 @@ class ConsumerRuleBrain:
         return None
 
     @staticmethod
-    def _utility(agent, it, trust: dict) -> float:
-        prof = agent.profile
-        cat = it.offer["category"]
-        ceiling = prof.price_ceiling(it.kind, cat)
-        over = max(0.0, it.offer["price"]["amount"] / ceiling - 1.0) if ceiling > 0 else 0.0
+    def _appeal(agent, it, trust: dict) -> float:
+        """What it is worth to the principal to see it, if it is not too expensive."""
         social = 0.08 * agent.memory.friend_precision(it.meta.get("from", "")) if it.source == "friend" else 0.0
-        return prof.like(cat) * (0.55 + 0.45 * trust.get(it.producer, 0.5)) - 0.6 * over + social
+        return agent.profile.like(it.offer["category"]) * (0.55 + 0.45 * trust.get(it.producer, 0.5)) + social
+
+    @classmethod
+    def _utility(cls, agent, it, trust: dict) -> float:
+        ceiling = agent.profile.price_ceiling(it.kind, it.offer["category"])
+        over = max(0.0, it.offer["price"]["amount"] / ceiling - 1.0) if ceiling > 0 else 0.0
+        return cls._appeal(agent, it, trust) - 0.6 * over
 
     @staticmethod
     def _accept_reason(agent, it, util, xs) -> str:

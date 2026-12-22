@@ -364,6 +364,7 @@ def snapshot_buyer(b) -> dict:
         "likes": dict(prof.likes),
         "evidence": {k: list(v) for k, v in prof.evidence.items()},
         "decided": sorted(b.memory.decided), "bought": sorted(b.memory.bought), "unsafe": sorted(b.memory.unsafe),
+        "seen": {a: list(x) for a, x in b.memory.seen.items()}, "found": [list(x) for x in b.found],
         "read": list(b.memory.read), "offered": list(b.memory.offered), "said": dict(b.profile.said),
         "blocked": sorted(b.blocked), "subscriptions": dict(b.subscriptions), "producer_urls": dict(b.producer_urls),
         "friends": dict(b.friends),
@@ -405,6 +406,8 @@ def restore_buyer(b, s: dict) -> None:
         if cat not in s.get("likes", {}):
             prof.likes.pop(cat, None)
     b.memory.decided |= set(s.get("decided", []))
+    b.memory.seen.update({a: (float(p), float(t)) for a, (p, t) in s.get("seen", {}).items()})
+    b.found.extend(tuple(x) for x in s.get("found", []))
     b.memory.bought |= set(s.get("bought", []))
     b.memory.read |= s.get("read", [])
     b.memory.offered |= s.get("offered", [])
@@ -440,13 +443,19 @@ def buyer_catches_up(b, e: dict) -> None:
     """One entry of the log, applied to a buy drive that was restored from the snapshot before it."""
     if e["op"] == "order":
         b.open_orders.setdefault(e["id"], {}).update(e["set"])
+        if e["set"].get("offer"):        # (it may have been closed since: then only the log knows)
+            from ..crypto import jws_decode_unverified  # noqa: PLC0415
+            b._no_longer_waiting(jws_decode_unverified(e["set"]["offer"])[1])
         n = e.get("need")
         if n is not None and all(x.need_id != n["need_id"] for x in b.profile.needs):
             b.profile.needs.append(Need(**n))
     elif e["op"] == "order_over":
-        b.open_orders.pop(e["id"], None)
+        o = b.open_orders.pop(e["id"], None)
         if e["status"] in ("completed", "refunded"):
             b.memory.bought.add(e["offerId"])
+        if e["status"] == "refunded" and o is not None:
+            from ..crypto import jws_decode_unverified  # noqa: PLC0415
+            b.memory.avoid(jws_decode_unverified(o["offer"])[1])
         need = next((n for n in b.profile.needs if n.need_id == e.get("need")), None)
         if need is not None and need.status != "satisfied":
             need.status = "satisfied" if e["status"] == "completed" else "open"
@@ -487,6 +496,7 @@ def catch_up(agent, entries: list[dict]) -> None:
                 seller_catches_up(seller, e)
     if buyer is not None:
         needs_wait_for_their_orders(buyer)
+        buyer.take_stock()
 
 
 def needs_wait_for_their_orders(b) -> None:
@@ -505,7 +515,7 @@ def snapshot_seller(m) -> dict:
         "crowded": {d: list(x) for d, x in m.crowded.items()}, "tick_no": m.tick_no,
         "feedback_from": sorted([list(x) for x in m._feedback_from]), "last_markdown": dict(m.last_markdown),
         "subscriber_cards": dict(m.subscriber_cards),
-        "advice": [[*k, v] for k, v in m.advice.items()],
+        "advice": [[*k, v] for k, v in m.advice.items()], "too_dear": [[*k, v] for k, v in m.too_dear.items()],
         "offers": {sku: tok for sku, (tok, _) in m.offer_of_sku.items()},
         "sku_of_offer": {o: sku for o, sku in m.sku_of_offer.items() if sku in m.listings},   # (an order can be for an earlier offer)
         "proposed": sorted([list(x) for x in m.proposed]), "blocked_by": sorted(m.blocked_by),
@@ -556,6 +566,7 @@ def restore_seller(m, s: dict) -> None:
     m.last_markdown.update(s.get("last_markdown", {}))
     m.subscriber_cards.update(s.get("subscriber_cards", {}))
     m.advice.update({(p, c): v for p, c, v in s.get("advice", [])})
+    m.too_dear.update({(d, c): float(v) for d, c, v in s.get("too_dear", [])})
 
 
 def seller_catches_up(m, e: dict) -> None:
@@ -608,7 +619,8 @@ def bank_catches_up(bank, e: dict) -> None:
 def snapshot_escrow(esc) -> dict:
     # the receipts already acted on are part of the escrow's books: forgetting them would let an old
     # receipt be "returned" a second time out of other customers' money
-    return {"contracts": esc.contracts, "receipts": dict(esc._receipts), "books": esc.books, "seq": esc._seq}
+    return {"contracts": esc.contracts, "receipts": dict(esc._receipts), "bounced": dict(esc._bounced), "books": esc.books,
+            "seq": esc._seq, "read_until": esc._read_until}
 
 
 def restore_escrow(esc, s: dict) -> None:
@@ -617,6 +629,8 @@ def restore_escrow(esc, s: dict) -> None:
     esc.contracts.update(s.get("contracts", {}))
     old = s.get("receipts", {})
     esc._receipts.update(old if isinstance(old, dict) else dict.fromkeys(old, clock.now()))   # (v0.3 kept no dates)
+    esc._bounced.update(s.get("bounced", {}))
+    esc._read_until = float(s.get("read_until", 0.0))
     esc.books.update(s.get("books", {}))
     esc._seq = int(s.get("seq", 0))
     if "books" not in s:             # written by v0.3: count the contracts that are still there
@@ -640,7 +654,10 @@ def escrow_catches_up(esc, e: dict) -> None:
     from ..protocol.schema import checkout_hash  # noqa: PLC0415
 
     if e["op"] == "receipt":
-        esc._receipts[e["id"]] = e["t"]
+        if e.get("back"):
+            esc._bounced[e["id"]] = [e["t"], *e["back"]]
+        else:
+            esc._receipts[e["id"]] = e["t"]
     elif e["op"] == "contract":
         eid, new = e["id"], e["set"]
         c = esc.contracts.setdefault(eid, {})
@@ -664,15 +681,18 @@ def snapshot_carrier(carrier) -> dict:
 
 def restore_carrier(carrier, s: dict) -> None:
     carrier.shipped.update({h: x for h, x in s.get("shipped", {}).items() if isinstance(x, dict)})
-    carrier._to_tell.update({h: None for h, x in carrier.shipped.items() if not x.get("told", True)})
+    carrier._to_tell.update({h: None for h, x in carrier.shipped.items() if carrier.untold(x)})
+    carrier._off.update({h: None for h, x in carrier.shipped.items() if x.get("never")})
 
 
 def carrier_catches_up(carrier, e: dict) -> None:
     if e["op"] == "parcel":
         p = carrier.shipped.setdefault(e["hash"], {})
         p.update(e["set"])
-        if not p.get("told", True):   # (if the escrow knows already, telling it again does no harm)
+        if carrier.untold(p):         # (if the escrow knows already, telling it again does no harm)
             carrier._to_tell[e["hash"]] = None
+        if p.get("never"):
+            carrier._off[e["hash"]] = None
 
 
 def snapshot_labeler(lab) -> dict:

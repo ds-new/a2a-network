@@ -104,7 +104,10 @@ def test_a_price_that_was_cut_while_the_first_offer_waited():
         await shop.step()
         clock.get_clock().advance(60)
         assert len(alice.queue) == 1 and await shop.markdown("coffee") == 1
-        await shop.step()
+        await shop.step()                                            # (it does not knock twice on one day with the same thing)
+        assert len(alice.queue) == 1
+        tok, cheap = next(iter(shop.offer_of_sku.values()))
+        assert await shop.propose(alice.did, alice.rpc_url, tok, cheap)          # another seller might
         waiting = [c.offer["price"]["amount"] for c in alice.queue]
         assert len(waiting) == 2 and waiting[1] < waiting[0]
         rep = await alice.step()
@@ -504,7 +507,7 @@ LIMITS = {"_strikes": 4096, "sent": 500, "_seen": 60_000, "consumer_stats": 5000
           "_seen_nonces": 4097, "hints": 2000, "known_topics": 1000, "producers": 3000, "producer_urls": 6000,
           "decided": 20_000, "unsafe": 20_000, "bought": 20_000, "first_seen": 6000, "inbox": 300, "history": 1000,
           "examples": 400, "events": 400, "records": 3000, "answered_intents": 500, "shown": 8192, "needs": 300,
-          "_was": 5000, "offers": 2100}   # (one per listing while it is valid; what others send has the store's own limits)
+          "_was": 5000, "approached": 2000, "offers": 2100}   # (one per listing while it is valid; what others send has the store's own limits)
 
 
 def test_what_can_grow_stops_at_its_limit():

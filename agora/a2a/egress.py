@@ -34,24 +34,52 @@ NAT64 = ipaddress.ip_network("64:ff9b::/96")
 def reach(address: str) -> str:
     """What kind of address this is: "public", "private" (an organisation's own network), or "none": this
     machine, this link, a group, or nobody at all."""
-    ip = ipaddress.ip_address(address.partition("%")[0])
-    if ip.version == 6:     # an IPv4 address in other clothes is that address
-        inner = ip.ipv4_mapped or ip.sixtofour or (ip.teredo[1] if ip.teredo else None)
-        if inner is None and ip in NAT64:
-            inner = ipaddress.ip_address(int(ip) & 0xFFFFFFFF)
-        if inner is not None:
-            return reach(str(inner))
+    ip = undressed(address)
     if any(ip in net for net in PRIVATE if net.version == ip.version):
         return "private"
     return "public" if ip.is_global and not ip.is_multicast else "none"
 
 
+def undressed(address: str):
+    """An IPv4 address in the clothes of an IPv6 address is that IPv4 address."""
+    ip = ipaddress.ip_address(address.partition("%")[0])
+    if ip.version == 6:
+        inner = ip.ipv4_mapped or ip.sixtofour or (ip.teredo[1] if ip.teredo else None)
+        if inner is None and ip in NAT64:
+            inner = ipaddress.ip_address(int(ip) & 0xFFFFFFFF)
+        return ip if inner is None else inner
+    return ip
+
+
 def ours(address: str) -> bool:
-    """Is this an address of this machine? (Nobody can bind to any other.)"""
-    address = address.partition("%")[0]
+    """Is this an address of this machine?"""
+    ip = undressed(address)
+    # From where would it be called? Only one of our own is called from itself. (Nothing is sent.)
+    # Nobody can bind to an address that is not theirs, either; except where the system has been told to allow it (hosts
+    # behind keepalived or haproxy), and there it proves nothing: a node that relied on it would call nobody
+    return _source_for(ip) == ip or _binds(ip) and not _binds(NOBODYS[ip.version])
+
+
+NOBODYS = {4: ipaddress.ip_address("203.0.113.77"), 6: ipaddress.ip_address("2001:db8::77")}     # (for documentation)
+
+
+def _udp(ip) -> socket.socket:
+    return socket.socket(socket.AF_INET6 if ip.version == 6 else socket.AF_INET, socket.SOCK_DGRAM)
+
+
+def _source_for(ip):
     try:
-        with socket.socket(socket.AF_INET6 if ":" in address else socket.AF_INET, socket.SOCK_DGRAM) as s:
-            s.bind((address, 0))
+        with _udp(ip) as s:
+            s.connect((str(ip), 9))
+            return ipaddress.ip_address(s.getsockname()[0].partition("%")[0])
+    except (OSError, ValueError):
+        return None
+
+
+def _binds(ip) -> bool:
+    try:
+        with _udp(ip) as s:
+            s.bind((str(ip), 0))
     except OSError:
         return False
     return True

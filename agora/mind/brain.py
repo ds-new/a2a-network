@@ -187,7 +187,7 @@ class LLMBrain:
         agent.metrics.inc("llm_decisions", len(decisions))
         covered = {d.target for d in decisions if d.target} | {d.args["need"] for d in decisions if d.args.get("need")}
         used = sum(d.action == "accept" for d in decisions)
-        rest = await self.fallback.decide(agent, {**obs, "exclude": covered, "attention_used": used})
+        rest = await self.fallback.decide(agent, {**obs, "exclude": covered, "attention_used": used, "model": True})
         return early + decisions + [d for d in rest if d.target not in covered]
 
     @staticmethod

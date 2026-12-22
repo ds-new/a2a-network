@@ -31,7 +31,7 @@ from typing import Callable, Iterable
 from .. import clock
 from ..crypto import SeenGood, SignatureError, jws_decode_unverified
 from .records import verify_label, verify_record, verify_review, verify_settlement
-from .schema import (TYP, ProtocolError, endorsement_chain, verify_capability_card, verify_intent,
+from .schema import (TYP, ProtocolError, article, card_is_for, endorsement_chain, verify_capability_card, verify_intent,
                      verify_interest_card, verify_offer)
 
 _KIND_BY_TYP = {v: k for k, v in TYP.items()}
@@ -193,8 +193,11 @@ class ObjectStore:
         self._held: dict[tuple[str, str], int] = defaultdict(int)               # (topic, class) -> how many
         self.floors: dict[tuple[str, str], float] = {}   # full (topic, class) -> objects issued before this are not taken
         self._by_author: dict[tuple[str, str], dict[str, None]] = defaultdict(dict)   # (kind, author) -> keys, oldest first
-        self._article: dict[tuple[str, str], Parsed] = {}   # (seller, its number for the article) -> the newest offer of it
-        self._was: dict[str, tuple[str, str]] = {}          # offer that was replaced -> the article it was for
+        self._article: dict[str, Parsed] = {}     # article (see schema.article) -> the newest offer of it
+        self._latest: dict[str, tuple[float, str]] = {}   # ... and which one was the newest, also when that has run out
+        self._was: dict[str, str] = {}            # offer that was replaced -> the article it was for
+        self._turned: dict[bytes, tuple[float, str, tuple[str, ...]]] = {}   # what is out there and not kept here (see _turn_down)
+        self._uncounted: dict[tuple[str, str], set[bytes]] = defaultdict(set)   # on a topic past its limit: from those we deal with
         self._count: dict[str, int] = defaultdict(int)
         self._expiry: list[tuple[float, str, str]] = []
         self._seen: dict[bytes, None] = {}   # digests of tokens looked at lately, good or bad: not looked at twice
@@ -216,7 +219,8 @@ class ObjectStore:
             return None
         if wanted is not None and not wanted(obj.kind, obj.topics):
             return None
-        if len(token) > MAX_OF_KIND.get(obj.kind, MAX_TOKEN) or not (self._shareable(obj) or self.known(obj.payload["agent"])):
+        if len(token) > MAX_OF_KIND.get(obj.kind, MAX_TOKEN) or (
+                obj.kind == "interest" and obj.author != self.owner and not card_is_for(obj.payload, self.owner)):
             # (an interest card that is not public was given to somebody. It is not theirs to pass on, and whoever
             # acts on it approaches people who have not asked for that)
             self.refused += 1
@@ -234,29 +238,56 @@ class ObjectStore:
                 del self._seen[old]
         self._seen[digest] = None
 
+    def _turn_down(self, o: Parsed) -> None:
+        """Another agent has this and we do not want it, for a reason of our own (we know something newer, its author has more
+        than enough here). Our list of what we have names it as well, for a day: else whoever has it sends it with every
+        exchange, and enough of that keeps everything else from getting through."""
+        if len(self._turned) >= 4000:
+            for k in list(self._turned)[:1000]:
+                del self._turned[k]
+        self._turned[o.gid] = (min(o.expires, clock.now() + 86400.0), o.kind, o.topics)
+
+    def _replaced(self, o: Parsed, what: str) -> None:
+        self._turn_down(o)
+        if len(self._was) >= 5000:
+            for k in list(self._was)[:2500]:
+                del self._was[k]
+        self._was[o.key] = what
+
     def _insert(self, o: Parsed) -> bool:
         now = clock.now()
-        if o.expires < now or o.issued > now + 300 or (o.kind, o.key) in self._objects:
+        if o.issued > now + 300 or (o.kind, o.key) in self._objects:
+            return False
+        what = article(o.payload) if o.kind == "offer" else None
+        if what is not None:
+            # what its seller said last about an article counts, also when that has run out: what it said before does not
+            # come back then (it may still be going round)
+            last = self._latest.get(what)
+            if last is not None and (o.issued, o.key) < last:
+                self._replaced(o, what)
+                return False
+            self._latest.pop(what, None)
+            self._latest[what] = (o.issued, o.key)
+            if len(self._latest) > 5000:
+                for k in list(self._latest)[:1000]:
+                    if k not in self._article:
+                        del self._latest[k]
+            if (cur := self._article.get(what)) is not None:
+                self._replaced(cur, what)
+                self._remove(cur)
+        if o.expires < now:
             return False
         if o.kind == "settlement" and self.trusted_escrows and o.author not in self.trusted_escrows:
+            self._turn_down(o)
             return False   # the word of an escrow this agent does not trust proves nothing to it
         if o.kind in ("interest", "capability"):   # one card per agent: the newest
             mine = self._by_author.get((o.kind, o.author))
             if mine:
                 cur = self._objects[(o.kind, next(iter(mine)))]
+                self._turn_down(o if cur.issued >= o.issued else cur)
                 if cur.issued >= o.issued:
                     return False
                 self._remove(cur)
-        article = (o.author, o.payload["sku"]) if o.kind == "offer" and o.payload.get("sku") else None
-        if article is not None and (cur := self._article.get(article)) is not None:
-            old = min((cur, o), key=lambda x: (x.issued, x.key))
-            if len(self._was) >= 5000:
-                for k in list(self._was)[:2500]:
-                    del self._was[k]
-            self._was[old.key] = article
-            if old is o:
-                return False       # its seller has said something newer about it
-            self._remove(cur)
         mine = self.known(o.author)
         cls = o.cls
         topics = [t for t in o.topics if mine or o.issued > self.floors.get((t, cls), 0.0)]
@@ -266,8 +297,8 @@ class ObjectStore:
         if o.kind == "offer":
             self.offers[o.key] = entry
             self.offers_by_producer[o.author].append(o.key)
-            if article is not None:
-                self._article[article] = o
+            if what is not None:
+                self._article[what] = o
         elif o.kind == "endorsement":
             self.endorsements[o.key] = entry
             self.endorsements_by_offer[p["offerId"]].append(o.key)
@@ -290,6 +321,7 @@ class ObjectStore:
         elif o.kind == "capability":
             self.capability_cards[o.author] = entry
         self._objects[(o.kind, o.key)] = o
+        self._turned.pop(o.gid, None)
         for t in topics:
             self._topics[t][o.gid] = o
             self._held[(t, cls)] += 1
@@ -307,7 +339,9 @@ class ObjectStore:
     def _keep_within_limits(self, newest: Parsed) -> None:
         mine, most = self._by_author[(newest.kind, newest.author)], self.per_author[newest.kind]
         if len(mine) > most and newest.author != self.owner and (len(mine) > 10 * most or not self.known(newest.author)):
-            self._remove(min((self._objects[(newest.kind, k)] for k in mine), key=lambda o: o.issued))
+            oldest = min((self._objects[(newest.kind, k)] for k in mine), key=lambda o: o.issued)
+            self._turn_down(oldest)
+            self._remove(oldest)
         cls = newest.cls
         for t in newest.topics:
             while self._held[(t, cls)] > self.per_topic[cls] and self._ages[(t, cls)]:
@@ -316,6 +350,7 @@ class ObjectStore:
                 if o is None or self.known(o.author):   # gone already, or someone this agent deals with: stays
                     if o is not None:
                         self._held[(t, cls)] -= 1       # does not count towards the limit any more
+                        self._uncounted[(t, cls)].add(gid)
                     continue
                 self.floors[(t, cls)] = max(self.floors.get((t, cls), 0.0), issued)
                 self._drop_from_topic(o, t)
@@ -326,6 +361,7 @@ class ObjectStore:
             drop = max(1, len(of_kind) // 20)     # some room at once, so this is not done for every object
             strangers = [o for o in of_kind if not self.known(o.author)]
             for o in (strangers or of_kind)[:drop]:
+                self._turn_down(o)
                 self._remove(o)
 
     def _remove(self, o: Parsed) -> None:
@@ -343,8 +379,8 @@ class ObjectStore:
         if o.kind == "offer":
             self.offers.pop(o.key, None)
             unlist(self.offers_by_producer, o.author)
-            if self._article.get((o.author, p.get("sku"))) is o:
-                del self._article[(o.author, p["sku"])]
+            if (what := article(p)) is not None and self._article.get(what) is o:
+                del self._article[what]
         elif o.kind == "endorsement":
             self.endorsements.pop(o.key, None)
             unlist(self.endorsements_by_offer, p["offerId"])
@@ -383,7 +419,10 @@ class ObjectStore:
         held = self._topics.get(t)
         if held is None or held.pop(o.gid, None) is None:
             return
-        self._held[(t, o.cls)] = max(0, self._held[(t, o.cls)] - 1)
+        if o.gid in self._uncounted.get((t, o.cls), ()):
+            self._uncounted[(t, o.cls)].discard(o.gid)
+        else:
+            self._held[(t, o.cls)] = max(0, self._held[(t, o.cls)] - 1)
         if self._held[(t, o.cls)] < 0.8 * self.per_topic[o.cls]:
             self.floors.pop((t, o.cls), None)   # room again: take older ones too
         if not held:
@@ -405,6 +444,10 @@ class ObjectStore:
         for at in [k for k in self._ages if not self._held.get(k)]:
             del self._ages[at]
             self._held.pop(at, None)
+        for at in [k for k, gids in self._uncounted.items() if not gids]:
+            del self._uncounted[at]
+        for gid in [g for g, (until, _, _) in self._turned.items() if until < now]:
+            del self._turned[gid]
         for at, heap in self._ages.items():
             if len(heap) > 2 * self._held[at] + 200:   # mostly entries of objects that are gone
                 live = self._topics.get(at[0], {})
@@ -429,14 +472,20 @@ class ObjectStore:
                     yield o
 
     def holdings(self, topics: Iterable[str] | None, kinds: Iterable[str], limit: int = 20_000) -> bytes:
-        """Names (8 bytes each) of the objects held on these topics, for the other side to leave out."""
-        return b"".join([o.gid for o in self._of(topics, kinds)][-limit:])
+        """Names (8 bytes each) of the objects held on these topics, for the other side to leave out; and of those that were
+        turned down here lately, which it need not send either."""
+        now, kinds, about = clock.now(), set(kinds), None if topics is None else set(topics)
+        names = [g for g, (until, kind, on) in self._turned.items()
+                 if until >= now and kind in kinds and (about is None or not about.isdisjoint(on))]
+        return b"".join((names + [o.gid for o in self._of(topics, kinds)])[-limit:])
 
     def missing_from(self, holdings: bytes, topics: Iterable[str] | None, kinds: Iterable[str], *,
                      limit: int = 150, max_chars: int = 400_000,
                      floors: dict[tuple[str, str], float] | None = None) -> list[str]:
-        """What the other side asked for and does not hold, newest first, within a size limit. ``floors``: from
-        which date on it still takes objects of a class on a topic (see ``floors``)."""
+        """What the other side asked for and does not hold, newest first, within a size limit. If there is more than fits, half
+        of the room is for the newest and the other half for the smallest: a few big objects, or a steady stream of new
+        ones, then cannot keep the rest from getting through. ``floors``: from which date on it still takes objects of a
+        class on a topic (see ``floors``)."""
         theirs = {holdings[i:i + 8] for i in range(0, len(holdings) - 7, 8)}
         now = clock.now()
         new = [o for o in self._of(topics, kinds) if o.gid not in theirs and o.expires >= now and self._shareable(o)
@@ -449,6 +498,12 @@ class ObjectStore:
             new = [o for o in new if not (o.kind == "offer" and o.key in offers)
                    and not (o.kind == "settlement" and o.payload["escrowId"] in deals)]
         new.sort(key=lambda o: -o.issued)
+        if len(new) > limit or sum(len(o.token) for o in new) > max_chars:
+            n, room = 1, max_chars // 2 - len(new[0].token)
+            while n < min(limit // 2, len(new)) and room >= len(new[n].token):
+                room -= len(new[n].token)
+                n += 1
+            new[n:] = sorted(new[n:], key=lambda o: len(o.token))
         out, chars = [], 0
         for o in new[:limit]:
             chars += len(o.token)
@@ -459,13 +514,13 @@ class ObjectStore:
 
     def current(self, offer: dict) -> tuple[str, dict] | None:
         """The offer its seller has put in the place of this one since (at another price, most of the time), if any."""
-        cur = self._article.get((offer["producer"], offer.get("sku")))
+        cur = self._article.get(article(offer) or "")
         return (cur.token, cur.payload) if cur is not None and (cur.issued, cur.key) > (offer["createdAt"], offer["offerId"]) else None
 
     def on_sale(self, offer_id: str) -> tuple[str, dict] | None:
         """The offer of this name; if it has been replaced, what is in its place."""
         got = self.offers.get(offer_id)
-        if got is None and (cur := self._article.get(self._was.get(offer_id, ("", "")))) is not None:
+        if got is None and (cur := self._article.get(self._was.get(offer_id, ""))) is not None:
             got = (cur.token, cur.payload)
         return got
 
