@@ -54,6 +54,19 @@ def test_with_nobody_selling_actively_and_nobody_looking_nothing_is_traded():
     assert both_off["totals"]["offers_published"] > 0
 
 
+def test_what_is_not_passed_on_has_to_be_asked_for_or_brought():
+    def strangers(world) -> int:       # offers in the hands of agents that did not make them
+        return sum(1 for a in world.agents for _, p in a.store.offers.values() if p["producer"] != a.did)
+
+    _, told = simulate(3, seller_push=False, buyer_pull=False)
+    _, silent = simulate(3, seller_push=False, buyer_pull=False, publish=False)
+    assert strangers(told) > 100 and strangers(silent) == 0             # nobody asks, nobody brings anything
+    asked, world = simulate(3, rounds=7, seller_push=False, publish=False)
+    brought, _ = simulate(3, rounds=7, buyer_pull=False, publish=False)
+    assert asked["first_principle"]["deals"] > 0 and strangers(world) > 0   # those who ask are told ...
+    assert brought["first_principle"]["deals"] > 0                          # ... and a seller can still go to them itself
+
+
 # --------------------------------------------------------------------------- other sizes of the same economy
 
 

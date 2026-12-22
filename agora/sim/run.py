@@ -12,6 +12,7 @@ The same seed gives the same report, down to the last digit, on any machine with
 Comparisons (each turns one part of the first principle off):
 
     --no-seller-push     nobody approaches anybody: sellers publish and answer, never propose
+    --no-publishing      offers are not passed on from agent to agent: a seller shows them to who asks, and to whom it approaches
     --no-buyer-pull      nobody goes looking: buyers only react to what reaches them
     --no-browse          buyers go looking for what was asked for, and for nothing else
     --no-evidence        buyers ignore test reports
@@ -63,7 +64,8 @@ def markdown(rep: dict) -> str:
     cfg = rep["config"]
     L = ["# Agora agent-network simulation report", "",
          f"{rep['agents']} agents, {cfg['rounds']} rounds, transport `{cfg['transport']}`, seed {cfg['seed']}. "
-         f"Switches: seller_push={cfg['seller_push']}, buyer_pull={cfg['buyer_pull']}, browse={cfg['browse']}, evidence={cfg['evidence']}, "
+         f"Switches: seller_push={cfg['seller_push']}, publish={cfg['publish']}, buyer_pull={cfg['buyer_pull']}, browse={cfg['browse']}, "
+         f"evidence={cfg['evidence']}, "
          f"compare_quotes={cfg['compare_quotes']}.", "",
          "## The first principle: who set each deal in motion", ""]
     L += _table(["first touch", "deals", "value"],
@@ -227,7 +229,7 @@ def summarize(reports: list[dict]) -> dict:
 
     heads = [headline(r) for r in reports]
     out: dict = {"seeds": [r["config"]["seed"] for r in reports],
-                 "switches": {k: reports[0]["config"][k] for k in ("seller_push", "buyer_pull", "browse", "evidence", "compare_quotes",
+                 "switches": {k: reports[0]["config"][k] for k in ("seller_push", "publish", "buyer_pull", "browse", "evidence", "compare_quotes",
                                                                    "suppliers", "data_vendors", "reviewers", "creators",
                                                                    "platform", "platform_bargain", "platform_commission_bps", "wash", "budgets",
                                                                    "x_fraction", "strict_fraction", "gossip")}}
@@ -254,6 +256,7 @@ def main() -> int:
                     help="with --llm: write what the models saw, decided and got for it, one JSON line per decision")
     ap.add_argument("--no-producer-learning", action="store_true", help="comparison: producers ignore feedback")
     ap.add_argument("--no-seller-push", action="store_true", help="comparison: nobody approaches anybody")
+    ap.add_argument("--no-publishing", action="store_true", help="comparison: what is on offer is shown to who asks, and not passed on")
     ap.add_argument("--no-buyer-pull", action="store_true", help="comparison: nobody goes looking")
     ap.add_argument("--gossip", type=int, default=6, metavar="N", help="how often in 8 hours every agent compares notes with two others")
     ap.add_argument("--no-browse", action="store_true", help="comparison: buyers look only for what was asked for")
@@ -282,7 +285,7 @@ def main() -> int:
         kw = dict(transport=args.transport, seed=args.seed + i, platform=args.platform, wash=args.wash,
                   platform_bargain=args.platform_bargain, platform_commission_bps=round(100 * args.platform_commission),
                   scammers=not args.no_scammers, llm=args.llm, trajectories=args.trajectories,
-                  producer_learning=not args.no_producer_learning, seller_push=not args.no_seller_push,
+                  producer_learning=not args.no_producer_learning, seller_push=not args.no_seller_push, publish=not args.no_publishing,
                   buyer_pull=not args.no_buyer_pull, evidence=not args.no_evidence,
                   compare_quotes=not args.no_compare, browse=not args.no_browse, x_fraction=args.x_share,
                   strict_fraction=args.strict_share, gossip=args.gossip)

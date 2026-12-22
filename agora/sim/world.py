@@ -17,9 +17,10 @@ ceilings) and react to what the agent shows them. Each producer has hidden quali
 objects, A2A messages and their own principal's reactions.
 
 Half of the persons' agents register X's ranking stack as skills, half decide with base skills only, so
-the contribution of the X skills can be measured inside the same network. Four switches turn parts of the
-first principle off for comparison: ``seller_push`` (nobody approaches anybody), ``buyer_pull`` (nobody
-goes looking), ``evidence`` (buyers ignore test reports), ``compare_quotes`` (one seller per need).
+the contribution of the X skills can be measured inside the same network. Five switches turn parts of the
+first principle off for comparison: ``seller_push`` (nobody approaches anybody), ``publish`` (what is on
+offer is not passed on, only shown to those who ask), ``buyer_pull`` (nobody goes looking), ``evidence``
+(buyers ignore test reports), ``compare_quotes`` (one seller per need).
 
 v0.4 takes away what made the v0.3 economy unable to say no. Makers open with empty shelves and inputs for one
 small batch, so nothing is sold before the supply chain has worked. A run is a week; persons have a budget for
@@ -180,6 +181,7 @@ class SimConfig:
     trajectories: str = ""        # file for what the models saw, decided and got for it (agora/mind/trajectory.py)
     producer_learning: bool = True  # False: producers target from interest cards only, ignoring feedback
     seller_push: bool = True      # False: nobody approaches anybody; sellers publish and answer only
+    publish: bool = True          # False: offers and supply cards are not passed on: a seller shows them to who asks, and whom it approaches
     buyer_pull: bool = True       # False: nobody goes looking; buyers only react to what reaches them
     browse: bool = True           # False: they look only for what was asked for, and not for what might please
     evidence: bool = True         # False: buyers ignore test reports
@@ -811,6 +813,7 @@ class World:
         self.platform = platform_sim.centralize(self) if cfg.platform else None
 
         for a in self.agents:
+            self._carries(a)
             if cfg.transport == "memory":
                 self.net.register(a.base_url, a.app)
             else:
@@ -841,6 +844,13 @@ class World:
             if self.meta[m.did]["name"] == SCAM_SELLER[0]:
                 await self._stage_customers(m)
         await self._gather([a.gossip_round(fanout=2) for a in self.agents])
+
+    def _carries(self, a: AgoraAgent) -> None:
+        """What agents pass on to each other. Without ``publish`` that leaves out what sellers have to offer: it has to be asked for,
+        or brought by the seller."""
+        if not self.cfg.publish:
+            kinds = a.own_kinds
+            a.own_kinds = lambda: kinds() - {"offer", "capability"}   # type: ignore[method-assign]
 
     # ------------------------------------------------------------------ the counterfeit seller
     def _scam_shop(self, referral_bps: int) -> MerchantAgent:
@@ -899,6 +909,7 @@ class World:
             for lst in m.listings.values():
                 lst.inventory = 0
             new = self._scam_shop(m.referral_bps)
+            self._carries(new)
             if self.cfg.transport == "memory":
                 self.net.register(new.base_url, new.app)
             else:
