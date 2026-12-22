@@ -3,6 +3,7 @@
     python -m agora.node.crashtest                 # every point of failure there is, about 5 minutes
     python -m agora.node.crashtest --agents maker  # only those of one agent
     python -m agora.node.crashtest --returns       # the same, and the first parcel the person gets goes back
+    python -m agora.node.crashtest --away          # a payer goes off right after it has paid, and then something else fails
     python -m agora.node.crashtest --random 200    # 200 runs with two to five faults each, drawn at random
 
 Six agents (bank, carrier, escrow, a wholesaler, a maker that buys its input, a person) trade for a few
@@ -124,6 +125,7 @@ class Host:
         self.dead = True
         self.back_at = 0
         self.writes = self.handled = self.starts = 0
+        self.paid: list[int] = []        # which entries of its log say that the bank has paid for an order of its
 
     def peer(self, role: str) -> Peer:
         return Peer(self.did, self.url, f"{self.url}/a2a", [role], self.name)
@@ -144,6 +146,8 @@ class Host:
             if op == "published":   # how many units a batch had when it was made
                 m.batches.setdefault((self.name, data["listing"]["sku"]), data["listing"]["inventory"])
             self.writes += 1
+            if op == "order" and data["set"].get("receipt"):
+                self.paid.append(self.writes)
             if f := self.hit("before", self.writes):
                 self.die(f)
             write(op, data)
@@ -361,6 +365,16 @@ def several(m: Market, seed: int) -> tuple[Fault, ...]:
     return tuple(rng.sample(points(m, down=(1, 2, 5)), rng.randint(2, 5)))
 
 
+async def away(m: Market, **kw) -> list[tuple[Fault, ...]]:
+    """A payer goes off when it has just paid, before it has told anybody. After a day the escrow finds the money and sends it
+    back. The payer comes back later, or in the very hour in which that happens. Every fault that the bank or the escrow can
+    have in that time, or after it."""
+    out = []
+    for first in [Fault(h.name, "after", k, down) for h in m.hosts.values() for k in h.paid for down in (3, 5)]:
+        out += [(first, f) for f in points((await run_one(first, **kw))[0], ("bank", "escrow"))]
+    return out
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="agora-crashtest", description=__doc__.split("\n\n")[0])
     ap.add_argument("--agents", nargs="*", default=list(NAMES), choices=NAMES)
@@ -368,6 +382,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--down", nargs="*", type=int, default=[1, 5], help="ticks (of 8 hours) a killed process stays away")
     ap.add_argument("--shard", default="0/1", help="i/n: do every n-th point, starting at i (to split the work)")
     ap.add_argument("--returns", action="store_true", help="the first parcel the person gets is sent back")
+    ap.add_argument("--away", action="store_true", help="instead: a payer goes off for a day or two right after it paid, and one fault at the bank or the escrow")
     ap.add_argument("--random", type=int, default=0, metavar="N", help="instead: N runs with two to five faults each")
     args = ap.parse_args(argv)
     logging.disable(logging.WARNING)
@@ -379,13 +394,15 @@ def main(argv: list[str] | None = None) -> int:
     todo = [(f,) for f in points(m, tuple(args.agents), tuple(args.how), tuple(args.down))]
     if args.random:
         todo = [several(m, k) for k in range(args.random)]
+    elif args.away:
+        todo = asyncio.run(away(m, returns=args.returns))
     failed = 0
     for faults in todo[i::n]:
         _, bad = asyncio.run(run_one(*faults, returns=args.returns))
         if bad:
             failed += 1
             print("; ".join(map(str, faults)) + ":", *bad, sep="\n    ", flush=True)
-    print(f"{len(todo[i::n])} runs with {'several faults' if args.random else 'one fault'} each: "
+    print(f"{len(todo[i::n])} runs with {'several faults' if args.random else 'two faults' if args.away else 'one fault'} each: "
           f"{failed} left the books wrong")
     return 1 if failed else 0
 

@@ -619,7 +619,7 @@ def bank_catches_up(bank, e: dict) -> None:
 def snapshot_escrow(esc) -> dict:
     # the receipts already acted on are part of the escrow's books: forgetting them would let an old
     # receipt be "returned" a second time out of other customers' money
-    return {"contracts": esc.contracts, "receipts": dict(esc._receipts), "bounced": dict(esc._bounced), "books": esc.books,
+    return {"contracts": esc.contracts, "receipts": dict(esc._receipts), "bounced": dict(esc._bounced), "returning": dict(esc._returning), "books": esc.books,
             "seq": esc._seq, "read_until": esc._read_until}
 
 
@@ -630,6 +630,7 @@ def restore_escrow(esc, s: dict) -> None:
     old = s.get("receipts", {})
     esc._receipts.update(old if isinstance(old, dict) else dict.fromkeys(old, clock.now()))   # (v0.3 kept no dates)
     esc._bounced.update(s.get("bounced", {}))
+    esc._returning.update(s.get("returning", {}))
     esc._read_until = float(s.get("read_until", 0.0))
     esc.books.update(s.get("books", {}))
     esc._seq = int(s.get("seq", 0))
@@ -654,8 +655,11 @@ def escrow_catches_up(esc, e: dict) -> None:
     from ..protocol.schema import checkout_hash  # noqa: PLC0415
 
     if e["op"] == "receipt":
-        if e.get("back"):
+        if e.get("returning"):
+            esc._returning[e["id"]] = e["returning"]
+        elif e.get("back"):
             esc._bounced[e["id"]] = [e["t"], *e["back"]]
+            esc._returning.pop(e["id"], None)
         else:
             esc._receipts[e["id"]] = e["t"]
     elif e["op"] == "contract":

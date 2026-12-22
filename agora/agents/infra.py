@@ -305,6 +305,7 @@ class EscrowAgent(AgoraAgent):
         self._in_hand: set[str] = set()         # ... and those being acted on at this moment: in no snapshot
         self.receipt_age_s = 30 * 86400.0       # older ones are not taken, so what was done with them can be forgotten
         self._bounced: dict[str, list] = {}     # receipts of payments that were sent back -> [when, how much, why]
+        self._returning: dict[str, dict] = {}   # ... and of those that are to go back: decided, and not yet confirmed by the bank
         self.unclaimed_s = 86400.0              # money that came in and that nobody has said a word about goes back after this
         self._read_until = self._read_at = 0.0  # the bank's statement: up to when, and when it was read last
         self.handlers.update({"agora.escrow.open": self.on_open, "agora.escrow.fund": self.on_fund,
@@ -409,6 +410,8 @@ class EscrowAgent(AgoraAgent):
         if r["payee"] != self.did:
             raise ProtocolError("this payment was not made to this escrow")
         tid = r["transactionId"]
+        if tid in self._returning and tid not in self._in_hand:
+            await self._send_back(tid)
         if (back := self._bounced.get(tid)) is not None:       # the answer to that has not arrived, or it was away for long
             return reply({"type": "agora.escrow.fund_refused", "escrowId": data.get("escrowId"), "reason": back[2], "returned": back[1]})
         if tid in self._receipts or tid in self._in_hand:
@@ -423,11 +426,12 @@ class EscrowAgent(AgoraAgent):
         finally:
             self._in_hand.discard(tid)
 
-    async def _take_payment(self, r: dict, meant_for) -> dict:
+    async def _take_payment(self, r: dict, meant_for, why: str | None = None) -> dict:
         tid = r["transactionId"]
         c = self.contracts.get(r["reference"])
-        why = None
-        if c is None or r["reference"] != meant_for:
+        if why is not None:
+            pass
+        elif c is None or r["reference"] != meant_for:
             why = "the payment names no order of this escrow"
         elif c["status"] != "open":
             why = f"the order is {c['status']}, not open"
@@ -437,17 +441,30 @@ class EscrowAgent(AgoraAgent):
             why = "the payment is not from the principal who authorized the order"
         elif r["at"] > c["co"]["exp"] + 300:   # the bank dates it: when it is shown here does not matter
             why = "the quote had expired when it was paid"
-        if why is not None:   # (named after the receipt: shown again after a failure, it is returned once all the same)
-            await self._pay([(r["payer"], r["amount"], "bounce")], f"bounce:{tid}:{r['reference']}"[:180], r["currency"])
-            self.note("receipt", {"id": tid, "back": [r["amount"], why]})
-            self._bounced[tid] = [clock.now(), r["amount"], why]
-            self.metrics.inc("payments_returned")
+        if why is not None:
+            # As with a settlement: what is going to happen is written down before the bank is asked, and from then on nothing
+            # else can happen with this payment. Its order may well be open still, and the money gone while nobody has
+            # noted it (the bank's answer was lost): the same receipt would then fund the order with other people's money
+            plan = {"to": r["payer"], "amount": r["amount"], "currency": r["currency"], "reference": r["reference"], "why": why}
+            self.note("receipt", {"id": tid, "returning": plan})
+            self._returning[tid] = plan
+            await self._send_back(tid)
             return reply({"type": "agora.escrow.fund_refused", "escrowId": meant_for, "reason": why, "returned": r["amount"]})
         self._change(r["reference"], receipt=tid, status="funded", payer=r["payer"], funded_at=clock.now())
         self._receipts[tid] = clock.now()
         self._unpaid.pop(r["reference"], None)
         return reply({"type": "agora.escrow.funded", "escrowId": r["reference"],
                       "reclaimableAt": c["funded_at"] + self.reclaim_after_s})
+
+    async def _send_back(self, tid: str) -> None:
+        """Send a payment back that it was decided to send back. (Named after its receipt: once, however often this is tried.)"""
+        p = self._returning[tid]
+        await self._pay([(p["to"], p["amount"], "bounce")], f"bounce:{tid}:{p['reference']}"[:180], p["currency"])
+        if tid in self._returning:       # (else: somebody else finished it while we waited)
+            self.note("receipt", {"id": tid, "back": [p["amount"], p["why"]]})
+            self._bounced[tid] = [clock.now(), p["amount"], p["why"]]
+            del self._returning[tid]
+            self.metrics.inc("payments_returned")
 
     def _state_of(self, eid: str) -> dict:
         """How an order stands. For a closed one the signed settlement comes along: it is a public record."""
@@ -544,6 +561,11 @@ class EscrowAgent(AgoraAgent):
                 self.metrics.inc("settlements_finished_later")
             except Exception:  # noqa: BLE001  next time
                 continue
+        for tid in list(self._returning):
+            try:
+                await self._send_back(tid)
+            except Exception:  # noqa: BLE001  next time
+                break
         try:
             await self.read_statement()
         except Exception:  # noqa: BLE001  the bank cannot be reached: next time
@@ -558,7 +580,7 @@ class EscrowAgent(AgoraAgent):
         if self.bank is None or now - self._read_at < every_s:
             return 0
         since, until = max(self._read_until, now - self.receipt_age_s + 86400.0), now - self.unclaimed_s
-        skip, returned, all_done = 0, 0, True
+        skip, returned = 0, 0
         while True:
             ask = sign_instruction(self.key, {"type": "agora.statement", "target": self.bank.did, "since": since, "skip": skip})
             d = self.status_data(await self.send(self.bank.rpc_url, {"type": "agora.statement", "instruction": ask}), "agora.statement")
@@ -566,25 +588,24 @@ class EscrowAgent(AgoraAgent):
                 raise ProtocolError("the bank gives no statement")
             for token in d["receipts"]:
                 tid = str(jws_decode_unverified(token)[1].get("transactionId"))
-                if tid in self._receipts or tid in self._bounced or tid in self._in_hand:
+                if tid in self._receipts or tid in self._bounced or tid in self._returning or tid in self._in_hand:
                     continue
                 r = verify_payment_receipt(token, bank=self.bank.did)
                 if r["payee"] != self.did or r["at"] > until:      # whoever paid in the last day is about to show it
                     continue
                 self._in_hand.add(tid)
                 try:
-                    await self._take_payment(r, None)
+                    await self._take_payment(r, None, "nobody said within a day what this payment is for")
                     returned += 1
-                except Exception:  # noqa: BLE001  looked at again next time
-                    all_done = False
+                except Exception:  # noqa: BLE001  it is on the list of what is to go back, or could not be put there
+                    if tid not in self._returning:
+                        raise
                 finally:
                     self._in_hand.discard(tid)
             if not d.get("more"):
                 break
             skip += len(d["receipts"])
-        self._read_at = now
-        if all_done:
-            self._read_until = max(self._read_until, until)
+        self._read_at, self._read_until = now, max(self._read_until, until)
         self.metrics.inc("unclaimed_returned", returned)
         return returned
 

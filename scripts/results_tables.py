@@ -152,6 +152,13 @@ class Page:
         return self.table(["", *(name.format(self.arm(a).split("：" if self.zh else ":")[0]) for a in arms)],
                           [[self.label(k), *(self.diff(a, "full", k) for a in arms)] for k in keys])
 
+    def closeness(self) -> list[str]:
+        """How far the network is from the platform that takes nothing, and what that depends on."""
+        arms = [a for a in ("full", "same-tools", "slow-gossip") if a in self.heads]
+        keys = ["welfare.value_created", "welfare.to_persons", "welfare.to_sellers", "need_fulfilment"]
+        return self.table([self.t("和平台 C 的差", "less platform C"), *map(self.label, keys)],
+                          [[self.arm(a), *(self.diff("platform-free", a, k) for k in keys)] for a in arms])
+
     def principle(self) -> list[str]:
         arms = [a for a in ("full", "no-seller-push", "no-browse", "no-buyer-pull", "no-push-no-pull") if a in self.heads]
         keys = ["deals", "need_fulfilment", "welfare.to_persons", "welfare.to_sellers", "welfare.value_created", "proposals_sent",
@@ -190,7 +197,8 @@ class Page:
 
     def aids(self) -> list[str]:
         arms = [a for a in ("no-evidence", "no-compare", "wash", "same-tools", "slow-gossip") if a in self.heads]
-        keys = ["need_fulfilment", "welfare.to_persons", "welfare.to_sellers", "needs_paid_over_list", "mean_true_quality_bought", "safety.paid_to_bad_actors"]
+        keys = ["need_fulfilment", "welfare.value_created", "welfare.to_persons", "welfare.to_sellers", "needs_paid_over_list", "mean_true_quality_bought",
+                "safety.paid_to_bad_actors"]
         return self.table(["", self.arm("full"), *(self.t("差：", "change: ") + self.arm(a) for a in arms)],
                           [[self.label(k), self.col("full", k), *(self.diff("full", a, k) for a in arms)] for k in keys])
 
@@ -253,11 +261,12 @@ class Page:
     SECTIONS = [
         ("platform", "网络和平台：谁得到了多少", "Network and platform: who gets what"),
         ("platform-diff", "网络减去平台（按种子配对）", "Network less platform (paired by seed)"),
+        ("closeness", "离平台 C 有多远，取决于什么（按种子配对）", "How far from platform C, and what it depends on (paired by seed)"),
         ("principle", "第一原则：各关掉一部分", "The first principle: one part at a time"),
         ("principle-diff", "关掉一部分之后的变化（按种子配对）", "What changes without one part (paired by seed)"),
         ("touch", "每笔成交最先由谁发起", "What set each deal in motion"),
         ("quadrants", "四个象限：谁卖给谁", "Goods and information, produced and consumed"),
-        ("aids", "取证、比价、刷单、X 技能", "Evidence, comparing, staged customers, X's skills"),
+        ("aids", "取证、比价、刷单、工具、信息走多快", "Evidence, comparing, staged customers, tools, and how fast news travels"),
         ("x-skills", "X 的推荐技能（同一网络里，一半人带、一半人不带）", "X's ranking skills (within one network, half of the persons each)"),
         ("facts", "其他", "Also"),
     ]
