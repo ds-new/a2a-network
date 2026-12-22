@@ -1,10 +1,13 @@
 """Run the agent-network simulation.
 
-    python -m agora.sim.run                              # 56 agents, a week (21 rounds), real HTTP (one server per agent)
+    python -m agora.sim.run                              # 56 agents, a week (21 rounds)
     python -m agora.sim.run --agents 100                 # every role scaled in proportion to 100 agents in all
-    python -m agora.sim.run --transport memory           # same protocol bytes, no sockets (faster)
-    python -m agora.sim.run --seeds 5 --transport memory # repeat with 5 seeds, report mean and sd
+    python -m agora.sim.run --seeds 5                    # repeat with 5 seeds, report mean and sd
+    python -m agora.sim.run --transport http             # one HTTP server per agent, over real sockets
     AGORA_LLM_BASE_URL=... python -m agora.sim.run --llm 0.5   # half of the persons and makers decide with a model
+
+The same seed gives the same report, down to the last digit, on any machine with the same numpy. Not so with
+``--transport http``: there the operating system decides whose message arrives first.
 
 Comparisons (each turns one part of the first principle off):
 
@@ -234,7 +237,8 @@ def main() -> int:
     ap.add_argument("--consumers", type=int, default=24)
     ap.add_argument("--agents", type=int, default=0,
                     help="size of the whole population: every role scaled in proportion (56 is the default economy)")
-    ap.add_argument("--transport", choices=["http", "memory"], default="http")
+    ap.add_argument("--transport", choices=["http", "memory"], default="memory",
+                    help="memory: the bytes of the protocol without the sockets, and reproducible; http: one server per agent")
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--seeds", type=int, default=1, help="repeat with seeds seed, seed+1, ...")
     ap.add_argument("--no-scammers", action="store_true")

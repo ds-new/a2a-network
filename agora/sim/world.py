@@ -165,7 +165,7 @@ class SimConfig:
     creators: int = 3             # persons who also sell what they write
     rounds: int = 21
     round_hours: float = 8.0
-    transport: str = "http"       # "http" (one uvicorn server per agent) or "memory"
+    transport: str = "memory"     # "memory" (the same bytes, no sockets) or "http" (one uvicorn server per agent)
     seed: int = 7
     scammers: bool = True
     x_fraction: float = 0.5       # share of persons' agents that register X's ranking stack as skills

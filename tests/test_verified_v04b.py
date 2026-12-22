@@ -11,7 +11,11 @@
 
 import asyncio
 import json
+import os
 import random
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 from starlette.applications import Starlette
@@ -28,7 +32,6 @@ from agora.agents.base import AgoraAgent
 from agora.agents.merchant import MAX_ROUNDS, Listing
 from agora.crypto import KeyPair, jws_decode_unverified
 from agora.node import crashtest
-from agora.node import store as st
 from agora.protocol.records import sign_instruction
 from agora.protocol.schema import (
     EXT_MARKET,
@@ -43,7 +46,6 @@ from agora.protocol.schema import (
     verify_interest_card,
 )
 from agora.protocol.store import ObjectStore
-from agora.sim import platform as pf
 from agora.sim.world import Principal, SimConfig, World
 
 DAY = 86400.0
@@ -280,6 +282,21 @@ def test_no_word_gives_a_counterfeiter_away():
     asyncio.run(scenario())
 
 
+def test_the_same_seed_gives_the_same_report_in_another_process():
+    """Python gives the members of a set another order in every process. Where that order got out, it decided who heard of
+    what first, and two runs of one seed differed in a thousand figures."""
+    code = ("import asyncio, hashlib, json; from agora.sim.world import SimConfig, World\n"
+            "async def go():\n"
+            "    w = World(SimConfig(consumers=10, physical_producers=5, info_producers=3, suppliers=2, data_vendors=1, reviewers=1, creators=1,\n"
+            "                        rounds=6, seed=3)); await w.setup()\n"
+            "    for r in range(6): await w.run_round(r)\n"
+            "    rep = w.report(); await w.close(); return rep\n"
+            "print(hashlib.sha256(json.dumps(asyncio.run(go()), sort_keys=True, default=str).encode()).hexdigest())")
+    runs = [subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True, cwd=Path(__file__).parents[1],
+                           env={**os.environ, "PYTHONHASHSEED": seed}).stdout for seed in ("1", "2")]
+    assert len(runs[0]) == 65 and runs[0] == runs[1]
+
+
 # --------------------------------------------------------------------------- the baseline
 
 
@@ -308,7 +325,3 @@ def test_the_platforms_feed_is_chosen_from_what_the_person_can_have():
 def cand_of(offer: dict):
     from agora.ranking.pipeline import Candidate
     return Candidate(offer["offerId"], "", offer, "feed")
-
-
-def test_the_modules_are_what_this_file_is_about():
-    assert pf.PlatformBrain and st.LOCK
