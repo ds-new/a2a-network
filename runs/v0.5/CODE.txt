@@ -2,13 +2,19 @@ The runs in this folder were made in the night from 2026-12-23 to 24, from two f
 
   first copy    commit a48003e557fc8308dd8224c80e5b86c92555e21f
                 agora/ fingerprint f1b17183784165b0cd9c9d663bc98674df312696f8721d29a2983577f4f585bc
-  second copy   commit 9be0054d3286c9571f6a8e7fd3fe13d378a55052: the code of this version
+  second copy   commit 9be0054d3286c9571f6a8e7fd3fe13d378a55052
                 agora/ fingerprint 998b2b6a76c37a5973e26ab5a3a754ba7decfe34973f0d3f8e448c58f673caca
   fingerprint   find agora \( -name '*.py' -o -name '*.html' \) -not -path '*__pycache__*' | LC_ALL=C sort | xargs sha256sum | sha256sum
 
 What is different: on the first copy sellers went to nobody's door with what everybody can have. The results of no-buyer-pull showed what that does to those
 who do not look for themselves (they are in first-copy/, with one of no-browse). On the second, an agent that does not look says so in its interest card, and sellers come to it
 all the same (docs/DESIGN-v0.5.md, 2.5). So this was changed after results had been seen, and the arms that it can touch were run again.
+
+After the runs two files were changed, agora/sim/words.py and agora/sim/run.py: told to use a model (--llm), they now ask it one question first, measure nothing if
+nobody answers, and say how often it did not answer. Nothing here was made in that way: the runs have no model, and the two with Claude went through agora/sim/relay.py.
+  this version  commit a7b1118e253b5b221fb20694bef6d58c18073c86
+                agora/ fingerprint c2f071bb82edd7b681be705c07105815767aecc9270bf0c732e23e5e9ee03337
+Four runs were made again on it, and each gives the same report, item by item, but for wall_seconds: full/seed28, platform/seed32, no-buyer-pull/seed27, words/reads/seed27.
 
 Every run:  python -m agora.sim.run --agents 100 --seed <27..36> --out <folder>  and, by folder:
 
@@ -43,7 +49,7 @@ five seeds had been seen by then.
   reading/answers.jsonl         every question of it and every answer; from these the same table comes out again without a model
   reading/market/seed27         a week of 56 agents in which that model reads for every buyer and every honest seller: --words --llm, seed 27
   reading/market-answers.jsonl  its questions and answers. (Those of an earlier copy of the code are among them: 158 of the 212 questions were the same)
-                                Both were gone through again from these records on the second copy, with the same outcome.
+                                Both were gone through again from these records on the second copy and on the code of this version, with the same outcome.
 
   crashes                       docs/NODE.md, section 5: 5794 runs, on the second copy
   real processes                docs/NODE.md, section 5: python -m agora.node.localnet --agents 100 --ticks 30, and again with --kill 25 --seed 5 (second copy)
