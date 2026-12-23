@@ -10,6 +10,7 @@ import base64
 import json
 import random
 import zlib
+from collections import Counter
 
 import pytest
 from test_hardening import shop_of
@@ -19,7 +20,7 @@ from test_store_and_gossip import DAY, card, offer, pair
 from agora import clock
 from agora.agents.base import AgoraAgent, read_shares
 from agora.crypto import KeyPair
-from agora.protocol import packing
+from agora.protocol import packing, store as store_module
 from agora.protocol.packing import Known, pack, sieve, unpack
 from agora.protocol.schema import make_endorsement, make_intent, verify_offer
 from agora.protocol.store import COVERS_S, KEEPS_ASKED_S, MOST_ASKED, SHARES_CHANGE_S, SMALLEST_SHARE, ObjectStore, lot_of, parse
@@ -444,3 +445,92 @@ def test_what_is_brought_to_the_door_is_taken_whoever_brings_it_but_crowds_nothi
         held = {p["title"] for _, p in alice.store.offers.values()}
         assert "the one" in held and alice.store.count("offer") == 51 and len(alice.store._asked) == 1
     run(scenario)
+
+
+# ---------------------------------------------------------------------------------- the books of a store
+
+
+def recount(s):
+    """What a store has counted must be what is there."""
+    held, apart = Counter(), Counter()
+    for t, objects in s._topics.items():
+        for gid, o in objects.items():
+            assert s._objects.get(o.name) is o
+            (apart if gid in s._uncounted.get((t, o.cls), ()) else held)[t, o.cls] += 1
+            assert gid in s._uncounted.get((t, o.cls), ()) or o.age in s._ages[t, o.cls]
+    there = list(s._objects.values())
+    assert all(any(o.gid in s._topics.get(t, ()) for t in o.topics) for o in there)
+    assert +Counter(s._held) == held and +Counter({k: len(v) for k, v in s._uncounted.items()}) == apart
+    assert +Counter(s._by_author) == Counter(o.by for o in there) and +Counter(s._count) == Counter(o.kind for o in there)
+    assert all(n <= s.per_topic[cls] for (_, cls), n in held.items()) and len(s._asked) <= store_module.MOST_ASKED
+    assert sum(map(len, s.offers_by_producer.values())) == len(s.offers) == s.count("offer")
+
+
+@pytest.mark.parametrize("seed", range(14))
+def test_whatever_happens_to_a_store_its_counts_are_right(seed, monkeypatch):
+    """Objects come by, are brought, are asked for, are replaced, run out; whom the agent deals with changes, and what share it takes."""
+    monkeypatch.setattr(store_module, "MOST_ASKED", 8)
+    r, s, known, made = random.Random(seed), ObjectStore(), set(), []
+    s.per_topic.update(offer=12, report=5, intent=10, endorsement=6)
+    s.per_kind.update(offer=r.choice([25, 60]), endorsement=8)
+    s.per_author.update(offer=4)
+    s.lot, s.known, names_ = r.randrange(16), known.__contains__, [f"n{i}" for i in range(40)]
+    for _ in range(300):
+        cat = r.choice(["coffee", "tea"])
+        if r.random() < 0.55 or not made:
+            who, what, thing = r.choice(names_), r.randrange(5), dict(price=r.randrange(5, 20), sku=r.choice([None, "a", "b"]))
+            made.append(card(who, ("coffee", "tea")) if what == 0 else make_endorsement(KeyPair.from_seed(who), offer_token=offer(r.choice(names_), cat, title="e", **thing)) if what == 1
+                        else make_intent(KeyPair.from_seed(who), consumer_url="http://x/a2a", text="x", kind="physical", category=cat, max_price=9.0, region="SG", ttl_hours=r.choice([2, 48])) if what == 2
+                        else offer(who, cat, title=f"x{r.randrange(3)}", ttl=r.choice([1, 24, 200]), **thing))
+        token, how = r.choice(made[-1:] + made[-30:]), r.random()
+        s.add(token, whoever=how < 0.4, asked=how < 0.2)
+        if r.random() < 0.1:
+            known ^= {KeyPair.from_seed(r.choice(names_)).did}
+        if r.random() < 0.15:
+            clock.get_clock().advance(r.choice([60, 3600, SHARES_CHANGE_S + 1, 3 * DAY]))
+            s.gc()
+        if r.random() < 0.05:
+            at = (cat, r.choice(["sellers", "buyers"]))
+            s.shares[at] = 1
+            s._take_share(at, r.randrange(4), clock.now())
+        recount(s)
+
+
+def test_something_that_was_here_before_is_counted_once():
+    s = ObjectStore()
+    s.per_topic["offer"], s.lot = 5, 0
+    ours = [n for n in (f"x{i}" for i in range(400)) if not lot_of(KeyPair.from_seed(n).did) & 1]
+    other = next(n for n in (f"y{i}" for i in range(400)) if lot_of(KeyPair.from_seed(n).did) & 1)
+    s.shares[COFFEE] = 1
+    wish = offer(other, ttl=24 * 30)
+    s.add(offer(ours[-1], ttl=24 * 30))
+    for _ in range(2):                                    # asked for, let go again after two days, asked for once more
+        assert s.add(wish, asked=True) is not None
+        recount(s)
+        clock.get_clock().advance(KEEPS_ASKED_S + 1)
+        s.gc()
+        recount(s)
+    s.add(wish, asked=True)
+    for n in ours[:12]:                                   # the shelf fills up
+        clock.get_clock().advance(1)
+        s.add(offer(n, ttl=24 * 30))
+        recount(s)
+    assert s.count("offer") == 6
+
+
+def test_what_is_let_go_finds_its_place_on_a_full_shelf_or_none():
+    for new, kept in ((5, 5), (3, 5), (1, 3)):
+        s = ObjectStore()
+        s.per_topic["offer"] = 5
+        for i in range(2):
+            clock.get_clock().advance(1)
+            s.add(offer(f"asked{i}", ttl=24 * 30), asked=True)
+        for i in range(new):
+            clock.get_clock().advance(1)
+            s.add(offer(f"new{i}", ttl=24 * 30))
+            recount(s)
+        assert s.count("offer") == new + 2
+        clock.get_clock().advance(KEEPS_ASKED_S)
+        s.gc()
+        recount(s)
+        assert s.count("offer") == kept

@@ -412,6 +412,7 @@ class ObjectStore:
                 apart.discard(o.gid)
                 self._held[(t, o.cls)] += 1
                 heapq.heappush(self._ages[(t, o.cls)], o.age)
+                self._keep_shelf(t, o.cls)
 
     def _stays(self, o: Parsed) -> bool:
         """Is there a reason to keep this when there is too much?"""
@@ -466,18 +467,8 @@ class ObjectStore:
                       if newest.kind == "offer" else self._oldest_of(newest.by))
             self._turn_down(oldest)
             self._remove(oldest)
-        cls = newest.cls
         for t in newest.topics:
-            while self._held[(t, cls)] > self.per_topic[cls] and self._ages[(t, cls)]:
-                issued, gid = heapq.heappop(self._ages[(t, cls)])
-                o = self._topics.get(t, {}).get(gid)
-                if o is None or self._stays(o):   # gone already, or of someone this agent deals with, or asked for: stays
-                    if o is not None:
-                        self._held[(t, cls)] -= 1       # does not count towards the limit any more
-                        self._uncounted[(t, cls)].add(gid)
-                    continue
-                self.floors[(t, cls)] = max(self.floors.get((t, cls), 0.0), issued)
-                self._drop_from_topic(o, t)
+            self._keep_shelf(t, newest.cls)
         if self._count[newest.kind] > self.per_kind[newest.kind]:
             # full: out goes the oldest object of an author this agent has no reason to keep. A flood from
             # invented identities pushes out the flood, not the sellers this agent deals with.
@@ -487,6 +478,20 @@ class ObjectStore:
             for o in (strangers or of_kind)[:drop]:
                 self._turn_down(o)
                 self._remove(o)
+
+    def _keep_shelf(self, t: str, cls: str) -> None:
+        """No more of a class on a topic than there is room for: the oldest go."""
+        while self._held[(t, cls)] > self.per_topic[cls] and self._ages[(t, cls)]:
+            issued, gid = heapq.heappop(self._ages[(t, cls)])
+            o = self._topics.get(t, {}).get(gid)
+            if o is None or gid in self._uncounted.get((t, cls), ()):       # gone already, or an entry from before it was
+                continue
+            if self._stays(o):                      # of someone this agent deals with, or asked for: does not count towards the limit any more
+                self._held[(t, cls)] -= 1
+                self._uncounted[(t, cls)].add(gid)
+                continue
+            self.floors[(t, cls)] = max(self.floors.get((t, cls), 0.0), issued)
+            self._drop_from_topic(o, t)
 
     def _oldest_of(self, by: tuple[str, str]) -> Parsed:
         """The oldest object of an author that has more here than its share. A list for every author would be one for thousands
