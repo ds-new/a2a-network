@@ -3,6 +3,7 @@ back is dealt with whatever it is. (agora/sim/claude_api.py turns down what the 
 
 import asyncio
 import json
+from collections import Counter
 from dataclasses import asdict, replace
 
 import pytest
@@ -114,8 +115,23 @@ def test_the_rules_for_schemas_are_the_documented_ones():
 
 
 def week(ep, tmp_path, name, **kw):
+    kw = {"llm_decides": True, **kw}
     cfg = SimConfig.scaled(40, seed=5, rounds=6, llm=1.0, trajectories=str(tmp_path / f"{name}.jsonl"), llm_client=client(ep.app, rest_s=0.05), **kw)
     return asyncio.run(run_world(cfg, tmp_path / name, verbose=False)), [json.loads(x) for x in (tmp_path / f"{name}.jsonl").read_text().splitlines()]
+
+
+def test_a_market_whose_agents_read_with_claude(tmp_path):
+    """What a model is for by default: is this what was asked for? One schema, short questions, and every text is asked about once."""
+    ep = MockLLM(busy=0.05, seed=3)
+    rep, recs = week(ep, tmp_path, "reads", llm_decides=False)
+    m = rep["models"]
+    assert ep.claude.turned_down == [] and m["what_for"] == "reads" and m["makers"]["model"]["makers"] == 0
+    assert len({json.dumps(a.schema) for a in ep.claude.asked}) == 1 == len({a.system for a in ep.claude.asked})
+    assert 5 < m["calls"] == len(recs) <= len(ep.claude.asked) and m["decisions"] == 0 and {r["drive"] for r in recs} == {"read"}
+    asked = Counter((r["agent"], req["id"], req["asks"], json.dumps({k: v for k, v in o.items() if k != "id"})) for r in recs
+                    for q in [json.loads(r["messages"][1]["content"])] for req in q["requests"] for o in q["offers"] if o["category"] == req["category"])
+    assert asked and max(asked.values()) <= 2                          # (they may ask for the same thing twice in a week)
+    assert any(d["reward"] and d["reward"] > 0 for r in recs for d in r["decisions"]) and rep["totals"]["money_conserved"]
 
 
 def test_a_market_whose_agents_ask_claude(tmp_path):
@@ -126,9 +142,9 @@ def test_a_market_whose_agents_ask_claude(tmp_path):
     m = rep["models"]
     assert ep.claude.turned_down == [] and len(ep.claude.asked) > 60
     schemas = {json.dumps(a.schema) for a in ep.claude.asked}
-    assert 2 <= len(schemas) <= 4 and all(a.system and a.schema for a in ep.claude.asked)      # few: the service works out each of them once
+    assert 3 <= len(schemas) <= 5 and all(a.system and a.schema for a in ep.claude.asked)      # few: the service works out each of them once
     assert m["decisions"] > 60 and m["vetoed"] > 10 and rep["totals"]["money_conserved"] and rep["first_principle"]["deals"] > 30
-    assert {d["action"] for r in recs for d in r["decisions"] if d["kept"]} >= {"accept", "reject", "buy", "produce", "propose"}
+    assert {d["action"] for r in recs for d in r["decisions"] if d["kept"]} >= {"accept", "reject", "buy", "produce", "propose", "fits"}
     assert all("instead" not in r for r in recs)
 
 

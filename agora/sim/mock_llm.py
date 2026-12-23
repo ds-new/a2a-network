@@ -29,6 +29,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from ..llm import extract_json
+from ..skills.market import telling_words
 from .claude_api import Ask, MessagesAPI, misfit
 
 
@@ -85,13 +86,17 @@ class MockLLM:
 
     def answer(self, messages: list[dict]) -> str:
         obs = json.loads(messages[1]["content"])
+        reads = "requests" in obs
         if self.rng.random() < self.garbled:
             self.seen["garbled"] += 1
             return self.rng.choice(("I think we should buy the coffee.", '{"decisions": [{"action": "accept", "target":',
                                     '["accept"]', '{"decision": "none"}', "", '{"call": "trust"}'))
         if self.rng.random() < self.hostile:
             self.seen["hostile"] += 1
-            return json.dumps({"decisions": self.mischief(obs)})
+            return json.dumps(self.misreading(obs) if reads else {"decisions": self.mischief(obs)})
+        if reads:
+            self.seen["readings"] += 1
+            return json.dumps(self.reading(obs))
         if "items" in obs and len(messages) == 2 and self.rng.random() < 0.2:
             self.seen["skill calls"] += 1
             return "<think>Who are they?</think>" + json.dumps({"call": {"skill": self.rng.choice(("trust", "labels_check", "no_such_skill")),
@@ -99,6 +104,23 @@ class MockLLM:
                                                                                                   {"colour": "red"}))}})
         self.seen["sensible"] += 1
         return "<think>\nLet me see.\n</think>\n" + json.dumps({"decisions": self.sense(obs)})
+
+    # ---------------------------------------------------------------- what it reads (agora/mind/reading.py)
+    @staticmethod
+    def reading(obs: dict) -> dict:
+        """By a word they have in common: it cannot read either."""
+        out = []
+        for r in obs["requests"]:
+            words = telling_words(r["asks"])
+            same = [o["id"] for o in obs["offers"] if o["category"] == r["category"] and words & telling_words(f"{o['title']} {o.get('text', '')}")]
+            out.append({"id": r["id"], "why": "a word in common", "fits": same, "open": []})
+        return {"requests": out, "steers": []}
+
+    @staticmethod
+    def misreading(obs: dict) -> dict:
+        every = [o["id"] for o in obs["offers"]]
+        return {"requests": [{"id": r["id"], "why": "the offers say so", "fits": every + ["i404", "n1"], "open": every} for r in obs["requests"]]
+                + [{"id": "n404", "why": "", "fits": every, "open": []}], "steers": []}
 
     # ---------------------------------------------------------------- what it decides
     def sense(self, obs: dict) -> list[dict]:

@@ -18,6 +18,7 @@ import re
 import ssl
 import threading
 import time
+from collections import Counter
 from types import SimpleNamespace
 
 import httpx
@@ -25,10 +26,10 @@ import pytest
 
 from agora import clock
 from agora.a2a.client import ROUND, A2AClient, Patience
-from agora.a2a.egress import Egress, ours, reach
+from agora.a2a.egress import Egress, machine_at, ours, reach
 from agora.a2a.egress import client as guarded_client
 from agora.a2a.limits import Limits, doorman
-from agora.agents.base import Peer
+from agora.agents.base import AgoraAgent, Peer
 from agora.agents.consumer import Reaction
 from agora.crypto import KeyPair
 from agora.mind.profile import Need
@@ -300,30 +301,63 @@ def test_every_tick_has_patience_of_its_own_and_what_others_ask_for_is_no_part_o
 def test_a_thousand_names_for_one_machine_are_one_machine(tmp_path):
     """A name costs nothing, and all of them can lead to the same address: whoever told machines apart by name would soon know
     nobody but the thousand agents of one."""
-    class Wire:
-        async def connect_tcp(self, host, port, **kw):
-            return host
-
     async def scenario():
-        guard = Egress(Wire(), named=[])
-        far = {"honest.example": "198.51.100.7", "six.example": "2606:4700:1:2::1", "sixty.example": "2606:4700:1:2::99", "wrapped.example": "64:ff9b::c633:6407"}
-        guard.look_up = lambda host, port: [(2, 1, 6, "", (far.get(host, "93.184.216.34"), port))]
-        guard.may.add("none")                               # (addresses for documentation)
         node = Node(parse_config({"agent": {"name": "bank", "role": "bank", "port": 1, "state_dir": "bank", "public_url": "https://bank.example"}},
                                  base_dir=tmp_path))
-        node.egress = guard
         node.open(st.load_or_create_identity(node.state_dir, with_principal=False), Services())
         agent = node.agent
         assert agent.max_peers_per_host == 4
+        far = {"honest.example": "198.51.100.7", "six.example": "2606:4700:1:2::1", "sixty.example": "2606:4700:1:2::99", "wrapped.example": "64:ff9b::c633:6407"}
         for host in ["honest.example", "six.example"] + [f"x{i}.example" for i in range(50)] + ["sixty.example", "wrapped.example"]:
-            await guard.connect_tcp(host, 443)
-            agent._add_peer(Peer(f"did:key:{host}", f"https://{host}", f"https://{host}/a2a", [], host))
+            agent._add_peer(Peer(f"did:key:{host}", f"https://{host}", f"https://{host}/a2a", [], host, machine=machine_at(far.get(host, "93.184.216.34"))))
         names = {p.name for p in agent.peers.values()}
         assert set(far) <= names and len(names) == len(far) + 4, names
-        assert guard.machine_of("https://six.example/x") == guard.machine_of("https://sixty.example") == "2606:4700:1:2::/64"
-        assert guard.machine_of("https://wrapped.example") == guard.machine_of("https://honest.example") == "198.51.100.7"
-        assert guard.machine_of("https://unheard.example") == "unheard.example" and guard.machine_of("https://93.184.216.34:8443") == "93.184.216.34"
+        assert machine_at("2606:4700:1:2::1") == machine_at("2606:4700:1:2::99") == "2606:4700:1:2::/64"
+        assert machine_at("64:ff9b::c633:6407") == machine_at("198.51.100.7") == "198.51.100.7"
         await node.close()
+    asyncio.run(scenario())
+
+
+def test_a_machine_is_where_the_card_came_from_whatever_the_name_leads_to_later():
+    """(5th verification, M2.) A stranger's name server says its own address first and that of an honest shop afterwards. Its agents counted
+    as living on the shop's machine then, and as there may be four of one machine, the shop went for one of them, sooner or later."""
+    async def scenario():
+        ours, theirs = "127.0.0.2", "127.0.0.3"                     # (all of 127/8 is this machine, so a test can have several addresses)
+        shop, evil = AgoraAgent("honest shop", port=1, base_url="http://honest.example"), {}
+
+        async def ranch(scope, receive, send):
+            await evil[dict(scope["headers"])[b"host"].decode().split(":")[0]].app(scope, receive, send)
+        first = await serve_app(shop.app, ours, 0)
+        second = await serve_app(ranch, theirs, first[2])           # (the same port, so that a name can lead to either)
+        port, asked = first[2], Counter()
+
+        def look_up(host, _):
+            asked[host] += 1
+            return [(2, 1, 6, "", (ours if "evil" not in host or asked[host] > 1 else theirs, port))]
+        http, guard = guarded_client(ssl.create_default_context(), named=[])
+        guard.may.add("none")
+        guard.ours, guard.look_up = (lambda a: False), look_up
+        me = AgoraAgent("me", port=2, base_url="http://me.example", http=http)
+        me.carry, me.max_peers_per_host = {"coffee"}, 4
+        try:
+            assert (await me.discover(f"http://honest.example:{port}")).machine == ours
+            for i in range(12):
+                host = f"evil{i}.example"
+                evil[host] = AgoraAgent(f"evil {i}", port=3, base_url=f"http://{host}:{port}")
+                peer = await me.discover(f"http://{host}:{port}")
+                with contextlib.suppress(Exception):                # what is said to it from now on goes to the shop's address
+                    await http.get(f"http://{host}:{port}/x", headers={"connection": "close"})
+                assert peer.machine == theirs
+            assert shop.did in me.peers and len(me.peers) == 5
+            # a card in one place and the agent in another: else forty agents of one machine could have forty addresses
+            evil["web.example"] = AgoraAgent("elsewhere", port=4, base_url="http://ranch.example")
+            asked["web.example"] = 0
+            assert await me.discover(f"http://web.example:{port}") is None and await me.discover(f"http://web.example:{port}", pinned=True) is not None
+        finally:
+            for server, task, _ in (first, second):
+                server.should_exit = True
+                await task
+            await http.aclose()
     asyncio.run(scenario())
 
 
@@ -889,7 +923,7 @@ def test_a_node_whose_agent_asks_a_model(tmp_path, monkeypatch):
         url = {n: f"http://127.0.0.1:{p}" for n, p in ports.items()}
         svc = {"bank": url["bank"], "escrows": [url["escrow"]], "logistics": url["carrier"]}
         pd = {n: KeyPair.from_seed(st.load_or_create_identity(tmp_path / n, with_principal=True)["principal_seed"]).did for n in ("shop", "alice")}
-        model = {"base_url": f"http://127.0.0.1:{port}/v1", "name": "mock", "api_key_env": "TEST_MODEL_KEY", "record": True}
+        model = {"base_url": f"http://127.0.0.1:{port}/v1", "name": "mock", "api_key_env": "TEST_MODEL_KEY", "record": True, "decides": True}
 
         def cfg(n, role, **t):
             return parse_config({"agent": {"name": n, "role": role, "port": ports[n], "state_dir": n, "tick_seconds": 0,

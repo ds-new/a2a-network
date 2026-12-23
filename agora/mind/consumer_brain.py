@@ -64,6 +64,14 @@ class ConsumerRuleBrain:
     def _open(agent, obs: dict) -> list:
         return [n for n in agent.profile.open_needs(obs["now"]) if not agent.awaits_look(n.need_id)]
 
+    def _in_turn(self, agent, obs: dict) -> list:
+        """What has just been asked for comes first, and of the others each has its turn to be second: a round has only so much patience, and
+        what nobody has must not use it up again and again before it is the turn of something that is to be had."""
+        needs = self._open(agent, obs)
+        old = [n for n in needs if n.attempts]
+        k = int(obs["now"] // 3600) % len(old) if old else 0
+        return [n for n in needs if not n.attempts] + old[k:] + old[:k]
+
     def _would_do(self, agent, it, need) -> bool:
         """Does it meet the need? Free reading that the principal has seen already does not: it is no news to them."""
         return need_fit(agent, it, need) >= self.need_fit_min and self._is_new(agent, it)
@@ -74,7 +82,7 @@ class ConsumerRuleBrain:
 
     async def _read(self, agent, items: list, obs: dict) -> None:
         """If the agent has a model that reads: what do the words say of the offers that could be what is asked for?"""
-        if agent.reader is not None:
+        if agent.text_reader is not None:
             await agent.skills.call(agent, "read_offers", items=items, needs=self._open(agent, obs))
 
     async def gather(self, agent, obs: dict) -> list[Decision]:
@@ -86,7 +94,7 @@ class ConsumerRuleBrain:
         obs["gathered"] = True
         prof, skills, decisions = agent.profile, agent.skills, []
         items, looked = self._dedupe(obs["items"]), []
-        for need in self._open(agent, obs) if self.pull else []:
+        for need in self._in_turn(agent, obs) if self.pull else []:
             # information before the purchase: once per need for goods, ask those who test this category
             if (prof.use_evidence and need.kind == PHYSICAL and need.purpose == "use" and not need.asked_reviewers
                     and skills.has("ask_reviewers")):
@@ -115,7 +123,7 @@ class ConsumerRuleBrain:
             looked.append((need, fresh))
         await self._read(agent, items, obs)
         for need, fresh in looked:
-            if (not any(self._would_do(agent, g, need) for g in (fresh if agent.reader is None else items)) and need.attempts >= 1
+            if (not any(self._would_do(agent, g, need) for g in (fresh if agent.text_reader is None else items)) and need.attempts >= 1
                     and need.intent_token is None):
                 decisions.append(Decision("intent", need.need_id, reason="search, producers and friends had nothing "
                                           "suitable; broadcasting a signed intent so producers can come to us"))
@@ -201,7 +209,7 @@ class ConsumerRuleBrain:
             taken.add(best.offer_id)   # the others were only asked for a price: they may still be shown
 
         # close to a need, and not by its words what was asked for: bought by nobody but the principal
-        for need in needs if prof.exact_words or agent.reader is not None else []:
+        for need in needs if prof.exact_words or agent.text_reader is not None else []:
             near = [it for it in ok if it.offer_id not in taken and it.offer_id not in agent.memory.decided
                     and fits[it.offer_id][0] is need and 0.25 < fits[it.offer_id][1] < self.need_fit_min
                     and it.offer["price"]["amount"] <= need.max_price]

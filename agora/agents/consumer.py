@@ -156,7 +156,7 @@ class ConsumerAgent(AgoraAgent):
         self.max_order_amount = max_order_amount or max_item_price   # most one order may cost (price x quantity)
         self.haggle = True                        # False: takes the first price or leaves it
         self.feedback_sources = FEEDBACK_SOURCES
-        self.reader = None                        # a model that reads what is asked for and what is on offer (see take_reader)
+        self.text_reader = None                        # a model that reads what is asked for and what is on offer (see take_reader)
         self.on_purchase = None                   # hook(candidate, outcome, need): the sell drive writes a report on it, say
         self.on_input = None                      # hook(category, units, unit price): something for the sell drive's production is here
         self._asked_at: dict[str, float] = {}     # open orders -> when they were last asked about
@@ -983,7 +983,7 @@ class ConsumerAgent(AgoraAgent):
 
     def _came_of(self, action: str, target: str, what: str, value: float | None) -> None:
         """Tell the brain what came of a decision (one that keeps a record for training: LLMBrain with a log)."""
-        for who in (self.brain, self.reader):
+        for who in (self.brain, self.text_reader):
             if value is not None and hasattr(who, "outcome"):
                 who.outcome(self, action, target, what, value)
 
@@ -1167,7 +1167,7 @@ class ConsumerAgent(AgoraAgent):
 
     def take_reader(self, reader) -> None:
         """From now on, whether something is what a need asks for is read (agora/mind/reading.py) and not guessed from the category."""
-        self.reader = reader
+        self.text_reader = reader
         self.skills.add(reader.skill())
 
     def train(self, epochs: int = 2, window: int = 200) -> float | None:

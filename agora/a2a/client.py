@@ -147,14 +147,12 @@ class A2AClient:
     async def _read(self, method: str, url: str, came_from: list[str] | None = None, **kw) -> bytes:
         """With ``max_response`` set, a response that is larger is not read to its end."""
         http = self._kept[1] if self._kept is not None and at(url) in self._kept[0] else self.http
-        if self.max_response is None:
-            resp = await http.request(method, url, **kw)
-            resp.raise_for_status()
-            return resp.content
         async with http.stream(method, url, **kw) as resp:
             if came_from is not None and (line := resp.extensions.get("network_stream")) is not None and (there := line.get_extra_info("server_addr")):
                 came_from.append(str(there[0]))
             resp.raise_for_status()
+            if self.max_response is None:
+                return await resp.aread()
             chunks, size = [], 0
             async for chunk in resp.aiter_bytes():
                 size += len(chunk)

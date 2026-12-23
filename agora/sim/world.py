@@ -1097,9 +1097,13 @@ class World:
         prod = await self._gather([step() for step in self.sell_steps])     # every sell drive
         for _ in range(self.cfg.gossip):
             await self._gather([a.gossip_round(fanout=2) for a in self.agents])
+            for a in self.agents:        # (what the news has set them doing)
+                await a.idle()
         for a in (self.bank, self.logistics, *self.escrows):   # the others do this in their own step
             await a.upkeep()
         reports = await self._gather([b.step() for b in self.buy_faces])    # every buy drive
+        for a in self.agents:
+            await a.idle()
         self._log_deals(r, reports)
         new_labels = [lab for lb in self.labelers for lab in await lb.analyze()]
         if self.platform is not None:
@@ -1398,7 +1402,7 @@ class World:
                 "share_with_several_quotes": mean([1.0 if d["quotes"] > 1 else 0.0 for d in needs])}
 
     def _models(self) -> dict:
-        """Agents that decide with a model next to agents that decide by rules, in the same market in the same week.
+        """Agents that have a model (that reads, or that decides) next to agents that have none, in the same market in the same week.
         Who has a model was drawn at random; still, two groups of thirty people differ by chance, so one run says little."""
         def persons(which: list) -> dict:
             n, total = max(1, len(which)), sum((self.by_person[c.did] for c in which), Counter())
@@ -1414,15 +1418,17 @@ class World:
             shelf = [self._shelf(m) for m in which]
             return {"makers": len(which), "acceptance": round(acc / (acc + rej), 4) if acc + rej else None,
                     "units_sold": sum(s["units_sold"] for s in shelf), "units_unsold": sum(s["units_unsold"] for s in shelf)}
-        thinking = [f for f in [*self.consumers, *(n.seller for n in self.both if n.seller)] if isinstance(f.brain, LLMBrain)]
-        with_model = lambda x: isinstance(x.brain, LLMBrain)   # noqa: E731
+        with_model = lambda x: isinstance(x.brain, LLMBrain) or getattr(x, "text_reader", None) is not None   # noqa: E731
+        thinking = [f for f in [*self.consumers, *(n.seller for n in self.both if n.seller)] if with_model(f)]
         makes = [n.seller for n in self.both if self.meta[n.did]["role"] == "maker"]
-        clients = {id(f.brain.client): f.brain.client for f in thinking}
-        return {"share_asked_for": self.cfg.llm,
+        clients = {id(c): c for f in thinking for c in (getattr(f.brain, "client", None), f.text_reader.client if getattr(f, "text_reader", None) else None) if c is not None}
+        return {"share_asked_for": self.cfg.llm, "what_for": "reads and decides" if self.cfg.llm_decides else "reads",
                 "persons": {"model": persons([c for c in self.consumers if with_model(c)]),
                             "rules": persons([c for c in self.consumers if not with_model(c)])},
                 "makers": {"model": makers([m for m in makes if with_model(m)]), "rules": makers([m for m in makes if not with_model(m)])},
-                **{k: int(sum(f.metrics.counters.get(f"llm_{k}", 0) for f in thinking)) for k in ("calls", "decisions", "vetoed", "fallbacks")},
+                **{k: int(sum(f.metrics.counters.get(name, 0) for f in thinking)) for k, name in (
+                    ("calls", "llm_calls"), ("texts_read", "texts_read"), ("readings_failed", "reader_failed"), ("decisions", "llm_decisions"),
+                    ("vetoed", "llm_vetoed"), ("fallbacks", "llm_fallbacks"))},
                 "endpoint": [c.summary() for c in clients.values()],
                 "records": self.llm_log.written + len(self.llm_log.records) if self.llm_log else 0}
 

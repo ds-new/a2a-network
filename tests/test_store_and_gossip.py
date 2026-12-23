@@ -16,9 +16,10 @@ from test_hardening import cand, shop_of
 from test_prosumer import run, supplier
 
 from agora import clock
-from agora.agents.base import AgoraAgent, read_floors, read_want
+from agora.agents.base import AgoraAgent, read_floors, read_shares, read_want
 from agora.agents.infra import EscrowAgent, LabelerAgent
 from agora.crypto import KeyPair
+from agora.protocol.packing import Known
 from agora.protocol.records import make_label, make_record, verify_record
 from agora.protocol.schema import (INFORMATION, PHYSICAL, ProtocolError, endorsement_chain, make_capability_card, make_feedback,
                                    make_intent, make_interest_card, make_offer, make_signed, verify_capability_card, verify_feedback,
@@ -258,7 +259,9 @@ def test_what_another_agent_says_it_wants_is_read_with_care():
     assert read_want({"topics": "*"})[0] is None
     assert read_want({"topics": ["a", 3, "x" * 999], "kinds": ["offer", "secrets"]}) == (frozenset({"a"}), frozenset({"offer"}))
     assert read_floors({"since": [["a", "offer", 5], ["a", "offer"], "x", ["b", 3, 4]]}) == {("a", "offer"): 5.0}
-    assert AgoraAgent._names("%%%") == b"" and AgoraAgent._names(None) == b""
+    assert read_shares({"shares": [["a", 2, 3], ["b", 0, 0], ["c", 99, 1], ["d", True, 0], "x", ["e", 1]]}) == {"a": (2, 3)} and read_shares({"shares": 7}) == read_shares(None) == {}
+    for junk in ({"have": "%%%"}, {}, {"have": None}, {"sieve": 5}, {"sieve": {"salt": "x", "bits": "AAAA"}}, {"sieve": {"salt": 1, "bits": ""}}, {"sieve": {"salt": -1, "bits": "AAAA"}}):
+        assert not Known(junk).among([b"12345678"]).any()
 
 
 # --------------------------------------------------------------------------- the exchange
@@ -313,7 +316,7 @@ def test_cards_that_are_not_public_do_not_travel():
         await b.compare_notes(b.peers[a.did])
         assert [p["agent"] for p in b.store.cards(clock.now())] == [KeyPair.from_seed("open").did]
         got = b.status_data(await b.send(a.rpc_url, {"type": "agora.find", "topics": ["coffee"]}), "agora.found")
-        assert got["objects"] == []                                     # find: offers and capability cards, nothing about people
+        assert "objects" not in got and "packed" not in got             # find: offers and capability cards, nothing about people
     run(scenario)
 
 

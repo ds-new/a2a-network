@@ -105,7 +105,7 @@ const WORDS = {
     shared: "You share {what}.", speaks: "Speaks {what}.", yesMeet: "Yes, share my details", noMeet: "No", askThem: "Ask them", notNow: "No",
     noteToThem: "A line for them (optional)", friendsNow: "You are in touch now.", askedThem: "Asked. You will see it here if they say yes.",
     turned: "Turned away", turnedNone: "Nothing yet.", turnedWhy: "Reasons, last {n}",
-    getting: "Getting for you", gettingNone: "No open requests.", cancel: "Stop looking", tries: "looked {n} times", onTheWay: "paid, on its way",
+    getting: "Getting for you", gettingNone: "No open requests.", cancel: "Stop looking", tries: "looked {n} times", readSome: "Your agent read {n} offers for this; {k} are what you asked for.", onTheWay: "paid, on its way",
     got: "got it", ranOut: "stopped", bought: "Bought", boughtNone: "No purchases yet.", what: "What", paid: "Paid",
     wrong: "Not as promised", complainDone: "It is on the seller's record now.", library: "Yours to read", people: "People",
     peopleOff: "Your agent does not look for people. To let it, fill in [buy.social] in its configuration.",
@@ -140,7 +140,7 @@ const WORDS = {
     shared: "你们都喜欢 {what}。", speaks: "语言：{what}。", yesMeet: "同意，并告诉对方我的联系方式", noMeet: "不了", askThem: "去问问对方", notNow: "不了",
     noteToThem: "给对方的一句话（可不填）", friendsNow: "你们已经互相认识了。", askedThem: "已经去问了。对方同意后会出现在这里。",
     turned: "被挡在门外的", turnedNone: "还没有。", turnedWhy: "最近 {n} 条的原因",
-    getting: "正在替你找", gettingNone: "没有进行中的需求。", cancel: "不找了", tries: "找过 {n} 次", onTheWay: "已付款，在路上",
+    getting: "正在替你找", gettingNone: "没有进行中的需求。", cancel: "不找了", tries: "找过 {n} 次", readSome: "智能体为此读了 {n} 份报价，其中 {k} 份是你要的。", onTheWay: "已付款，在路上",
     got: "已买到", ranOut: "已停止", bought: "买到的", boughtNone: "还没有购买记录。", what: "内容", paid: "实付",
     wrong: "与承诺不符", complainDone: "已经记入卖家的记录。", library: "买来阅读的", people: "交友",
     peopleOff: "智能体现在不替你找人。需要的话，在配置里填写 [buy.social]。",
@@ -279,7 +279,8 @@ function getting(needs) {
   const word = { open: null, pending: "onTheWay", satisfied: "got", expired: "ranOut" };
   return room(t("getting"), list(needs.slice().reverse().slice(0, 12).map((n) => el("li", {}, el("span", {}, n.text), " ",
     el("span", { class: "soft small" }, "≤ " + money(n.maxPrice), " ", word[n.status] ? t(word[n.status]) : t("tries", { n: n.attempts })), " ",
-    n.status === "open" ? btn(t("cancel"), "plain", (b) => act(b, "need/cancel", { id: n.id })) : null)), t("gettingNone"), "tight"));
+    n.status === "open" ? btn(t("cancel"), "plain", (b) => act(b, "need/cancel", { id: n.id })) : null,
+    n.status === "open" && n.found && n.found.read ? el("div", { class: "soft small" }, t("readSome", { n: n.found.read, k: n.found.fits }), " ", el("span", { class: "others" }, n.found.why)) : null)), t("gettingNone"), "tight"));
 }
 function bought(deals) {
   const rows = deals.slice().reverse().filter((d) => d.status !== "rejected").slice(0, 15);

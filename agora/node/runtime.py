@@ -574,7 +574,7 @@ class Node:
             await part("bootstrapping", a.bootstrap(missing, pinned=True))   # bootstrap peers that were down at start
         if time.monotonic() - self.compared_at >= cfg.gossip_seconds:
             self.compared_at = time.monotonic()
-            await part("gossip", a.gossip_round(fanout=cfg.gossip_fanout), 2 * cfg.limits.answer_seconds)     # (with anybody who says hello)
+            await part("gossip", a.gossip_round(fanout=cfg.gossip_fanout))     # (each exchange has a limit of its own)
         if b is not None:
             bought = await part("buying", a.buy_step() if isinstance(a, ProsumerAgent) else a.step())
             if bought is not None:
@@ -593,16 +593,12 @@ class Node:
         self.last_tick = report
         return report
 
-    async def _part(self, name: str, work, within_s: float | None = None) -> Any:
+    async def _part(self, name: str, work) -> Any:
         """One part of a tick. When it fails the others are done all the same: whatever a stranger sends, and whatever we
         make of it, orders that are paid for are followed up."""
         try:
-            async with asyncio.timeout(within_s):
-                return await work
-        except Exception as exc:  # noqa: BLE001
-            if within_s is not None and isinstance(exc, TimeoutError):
-                log.warning("%s: %s took too long in tick %d and was broken off", self.cfg.name, name, self.ticks + 1)
-                return None
+            return await work
+        except Exception:  # noqa: BLE001
             self.tick_errors += 1
             log.exception("%s: %s failed in tick %d", self.cfg.name, name, self.ticks + 1)
             return None
@@ -702,6 +698,10 @@ class Node:
             self.last_snapshot()
         except Exception:  # noqa: BLE001
             log.exception("final snapshot failed")
+        if self.agent is not None:
+            for task in list(self.agent._reacting):
+                task.cancel()
+            await self.agent.idle()
         self.journal.close()
         self.ahead.close()
         if self.model is not None:
@@ -755,7 +755,7 @@ class Node:
         if self.model is not None:
             out["model"] = {"name": self.cfg.model.name, "answering": not self.model.client.down, **self.model.client.summary()}
         if b is not None:
-            out["needs"] = [{**n.brief(), "status": n.status, "purpose": n.purpose, "satisfiedBy": n.satisfied_by}
+            out["needs"] = [{**n.brief(), "status": n.status, "purpose": n.purpose, "satisfiedBy": n.satisfied_by, "found": n.found}
                             for n in b.profile.needs]
             out["purchases"] = list(self.deals)[-100:]
             out["principal"] = {"mode": self.cfg.principal.mode, **buyers_view(b, self)}

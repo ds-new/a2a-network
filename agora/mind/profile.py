@@ -36,6 +36,7 @@ class Need:
     only_producer: str | None = None  # a need for one producer's goods ("that brand's beans", a sample to test)
     purpose: str = "use"            # "use" | "input" (feeds the agent's own production) | "sample" (to test and report on)
     asked_reviewers: bool = False   # evidence has been asked for once
+    found: dict = field(default_factory=dict)    # what a model that reads made of the offers it was shown last: how many, how many are it, why
 
     def is_open(self, now: float | None = None) -> bool:
         now = clock.now() if now is None else now

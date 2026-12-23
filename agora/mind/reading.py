@@ -20,6 +20,7 @@ import json
 
 from .. import clock
 from ..llm import LLMClient, LLMUnavailable, extract_json
+from ..protocol.schema import wording
 from .brain import AGAIN, Decision, ShortNames
 from .skills import Skill
 
@@ -54,6 +55,7 @@ class Reader:
         self.client, self.max_items, self.calls_per_day, self.timeout = client, max_items, calls_per_day, timeout
         self.log, self.looks_on = log, looks_on
         self.answering = True            # (the last time it was asked)
+        self._looked_at: set[tuple[str, str]] = set()      # while it only looks on: what it has been asked about
         self._calls = (0, 0)             # (day, calls made)
 
     def skill(self) -> Skill:
@@ -72,15 +74,16 @@ class Reader:
         return self.calls_per_day is None or n < self.calls_per_day
 
     def unread(self, agent, needs: list, items: list) -> tuple[list, list]:
-        """The requests and the offers there is something to find out about, the likeliest first."""
+        """The requests and the offers there is something to find out about, the likeliest first; of several that say the same, one."""
         from ..skills.market import could_be, says_more, words_found  # noqa: PLC0415  (which uses this module)
         some, best = [], {}
         for n in needs:
             if not says_more(n):         # "coffee" in the category coffee: any coffee will do
                 continue
             for it in items:
-                if could_be(agent, it, n) and agent.memory.reading(n.need_id, it.offer) is None:
-                    best[it.offer_id] = (max(words_found(n, it.offer), best.get(it.offer_id, (0.0, None))[0]), it)
+                if could_be(agent, it, n) and agent.memory.reading(n.need_id, it.offer) is None and (n.need_id, wording(it.offer)) not in self._looked_at:
+                    says = (n.category, wording(it.offer))
+                    best[says] = (max(words_found(n, it.offer), best.get(says, (0.0, None))[0]), it)
                     some += [n] if n not in some else []
         return some, [it for _, it in sorted(best.values(), key=lambda x: -x[0])][: self.max_items]
 
@@ -102,11 +105,12 @@ class Reader:
         verdicts = self._sort_out(names.restore(said), needs, items) if said is not None else {}
         fit = [Decision("fits", oid, {"need": nid}, by="llm") for (nid, oid), v in verdicts.items() if v == FITS]
         if self.log is not None:
-            self.log.add(agent=agent.did, drive="read", phase=None, messages=messages, decisions=fit, kept={id(d) for d in fit}, calls=len(messages) // 2,
+            self.log.add(agent=agent.did, drive="read", phase=None, messages=messages, decisions=fit, kept={id(d) for d in fit}, calls=sum(m["role"] == "assistant" for m in messages),
                          fallback=said is None, instead=self._by_words(agent, needs, items) if self.looks_on else None)
         self.answering = said is not None
         if said is None or self.looks_on:
             agent.metrics.inc("reader_failed", said is None)
+            self._looked_at |= {(nid, wording(it.offer)) for nid, oid in verdicts for it in items if it.offer_id == oid}
             return
         by_id = {it.offer_id: it.offer for it in items}
         for (nid, oid), v in verdicts.items():
@@ -116,11 +120,15 @@ class Reader:
             mine = [v for (nid, _), v in verdicts.items() if nid == n.need_id]
             why = next((r["why"] for r in said["requests"] if names.restore(r["id"]) == n.need_id), "")
             agent.memory.record("read", need=n.text[:80], offers=len(mine), fits=mine.count(FITS), open=mine.count(OPEN), why=why[:200])
+            n.found = {"read": len(mine), "fits": mine.count(FITS), "open": mine.count(OPEN), "why": why[:200]}
 
     @staticmethod
     def _says(offer: dict) -> dict:
-        text, tags = offer.get("description", ""), [t for t in offer.get("tags", ()) if t.lower() not in (offer["title"] + offer.get("description", "")).lower() and t != offer["category"]]
-        return {"title": offer["title"], **({"text": text[:LONGEST]} if text and text != offer["title"] else {}), **({"tags": tags[:10]} if tags else {})}
+        title, text = offer["title"], offer.get("description", "")
+        more = offer.get("teaser") or ""
+        text = "\n".join(x for x in (text if text != title else "", more if more not in (title, text) else "") if x)
+        tags = [t for t in offer.get("tags", ()) if t.lower() not in f"{title} {text}".lower() and t != offer["category"]]
+        return {"title": title, **({"text": text[:LONGEST]} if text else {}), **({"tags": tags[:10]} if tags else {})}
 
     async def _ask(self, agent, messages: list[dict]) -> dict | None:
         for last in (False, True):

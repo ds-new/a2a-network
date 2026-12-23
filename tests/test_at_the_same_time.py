@@ -148,8 +148,9 @@ def test_strangers_that_take_their_time_do_not_take_up_every_connection():
         await asyncio.sleep(0.05)
         assert len(waiting) == shop._answering == 16
         assert len(shop.store.intents) == 40                 # the others are there for the next round
+        assert all(p.done() for p in pushes)                 # (who brought them does not wait for what we do about them)
         gate.set()
-        await asyncio.gather(*pushes)
+        await shop.idle()
         assert shop._answering == 0
     run(scenario)
 

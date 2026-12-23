@@ -7,6 +7,7 @@ Sell drive:  demand_scan
 
 from __future__ import annotations
 
+import asyncio
 import re
 from collections import Counter, defaultdict
 from functools import lru_cache
@@ -84,7 +85,7 @@ def need_fit(agent, item: Candidate, need) -> float:
     if o.get("minQuantity", 1) > need.quantity:   # a wholesale lot does not meet a need for one
         return 0.0
     said = agent.memory.reading(need.need_id, o)
-    if said == NO or (said is None and agent.reader is not None and agent.reader.counts and says_more(need)):
+    if said == NO or (said is None and agent.text_reader is not None and agent.text_reader.counts and says_more(need)):
         return 0.0                      # read, and it is something else; or it has not been read yet
     sim = float(agent.text_vec(item.offer_id, o) @ text_vector(need.text)) if said is None else 1.0
     fit = 0.6 + 0.4 * min(1.0, 2 * sim)
@@ -231,6 +232,18 @@ async def find_sellers(agent, need, enough: int = 3) -> int:
                             {topic(need.category), topic(need.category, True)})
 
 
+async def _all_answers(agent, calls: dict[str, tuple[str, dict]]) -> list[tuple[str, dict]]:
+    """Ask several agents at the same time: {who: (where, what)} -> [(who, answer)], in the order given, without those who gave none. It
+    takes as long as the slowest needs: agents that think before they answer are no reason for a round to last ten times as long."""
+    async def one(did: str, url: str, what: dict):
+        try:
+            return did, await agent.send(url, what)
+        except Exception:  # noqa: BLE001
+            agent.metrics.inc("query_fail")
+            return did, None
+    return [(did, res) for did, res in await asyncio.gather(*(one(d, *c) for d, c in calls.items())) if res is not None]
+
+
 def _entries(agent, res) -> list[dict]:
     """What is in the answer to a question. Whoever answers may be anyone: what is no list, and what is no entry, is left out."""
     got = (agent.status_data(res, "agora.query.reply") or {}).get("items")
@@ -264,12 +277,8 @@ async def ask_peers(agent, need, limit: int = 3) -> list[Candidate]:
     """Ask friends' agents whether they know something that satisfies this need."""
     friends = sorted(agent.friends.items(), key=lambda kv: -agent.memory.friend_precision(kv[0]))[:limit]
     out: list[Candidate] = []
-    for did, url in friends:
-        try:
-            res = await agent.send(url, signed_query(agent, did, need))
-            out += _items_from_reply(_entries(agent, res), "friend", did, True)
-        except Exception:  # noqa: BLE001
-            agent.metrics.inc("query_fail")
+    for did, res in await _all_answers(agent, {did: (url, signed_query(agent, did, need)) for did, url in friends}):
+        out += _items_from_reply(_entries(agent, res), "friend", did, True)
     await agent.ingest([c.endorsement_token or c.token for c in out])  # keep what we were told, verified
     return out
 
@@ -300,16 +309,12 @@ async def query_producers(agent, need, limit: int = 4) -> list[Candidate]:
 
     targets = sorted(latest.items(), key=rank)[:limit]
     out: list[Candidate] = []
-    for did, (_, url) in targets:
-        try:
-            res = await agent.send(url, signed_query(agent, did, need, region=agent.profile.region))
-            got = _items_from_reply(_entries(agent, res), "producer-query", did, False)
-            for c in got:
-                if c.producer == did:       # it says itself that it has it (again)
-                    agent.memory.no_deal.pop(c.offer_id, None)
-            out += got
-        except Exception:  # noqa: BLE001
-            agent.metrics.inc("query_fail")
+    for did, res in await _all_answers(agent, {did: (url, signed_query(agent, did, need, region=agent.profile.region)) for did, (_, url) in targets}):
+        got = _items_from_reply(_entries(agent, res), "producer-query", did, False)
+        for c in got:
+            if c.producer == did:       # it says itself that it has it (again)
+                agent.memory.no_deal.pop(c.offer_id, None)
+        out += got
     await agent.ingest([c.token for c in out])
     return out
 
@@ -424,13 +429,8 @@ async def ask_reviewers(agent, need, limit: int = 2) -> list[Candidate]:
     targets = sorted(advisers.items(), key=lambda kv: -agent.memory.lab_weight(kv[0], kv[0] in trusted))[:limit]
     out: list[Candidate] = []
     reports: list[str] = []
-    for did, url in targets:
-        try:
-            res = await agent.send(url, signed_query(agent, did, need, region=agent.profile.region, want="evidence"))
-            entries = _entries(agent, res)
-        except Exception:  # noqa: BLE001
-            agent.metrics.inc("query_fail")
-            continue
+    for did, res in await _all_answers(agent, {did: (url, signed_query(agent, did, need, region=agent.profile.region, want="evidence")) for did, url in targets}):
+        entries = _entries(agent, res)
         reports += [e["offer"] for e in entries[:8] if isinstance(e.get("offer"), str)]
         out += [c for c in _items_from_reply([e for e in entries if e.get("endorsement")], "review", did, False)
                 if c.endorsers == [did]]  # the reviewer's own endorsement, not a chain it relays

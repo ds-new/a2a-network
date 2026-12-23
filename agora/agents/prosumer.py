@@ -109,6 +109,7 @@ class ProsumerAgent(AgoraAgent):
         face.task_owner = self.task_owner        # one table of who opened which task (the endpoint checks steps against it)
         face._checked_steps = self._checked_steps
         face.ingest = self.ingest                # one intake: each new object reaches both drives' hooks once
+        face._reacting = self._reacting
         for msg_type, handler in face.handlers.items():
             if msg_type not in ("agora.gossip", "agora.gossip.push", "agora.hello", "agora.find"):   # (about what both drives carry)
                 self.handlers[msg_type] = handler
@@ -151,6 +152,9 @@ class ProsumerAgent(AgoraAgent):
     def housekeeping(self) -> None:
         for f in self.faces():
             f.housekeeping()
+
+    def reacts_to(self, kind: str, payload: dict) -> bool:
+        return any(face.reacts_to(kind, payload) for face in (self.seller, self.buyer) if face is not None)
 
     async def on_new_object(self, kind: str, payload: dict) -> None:
         for face in self.faces():

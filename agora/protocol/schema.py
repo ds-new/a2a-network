@@ -344,7 +344,7 @@ def article(offer: dict) -> str | None:
 
 def wording(offer: dict) -> str:
     """What an offer says about the thing, whatever it costs today and whoever sells it: a hash of its text."""
-    return _wording(offer["title"], offer.get("description", ""), tuple(offer.get("tags", ())))
+    return _wording(offer["title"], offer.get("description", ""), offer.get("teaser", ""), tuple(offer.get("tags", ())))
 
 
 @lru_cache(maxsize=20_000)

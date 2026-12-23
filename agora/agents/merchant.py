@@ -501,8 +501,11 @@ class MerchantAgent(AgoraAgent):
         return reply({"type": "agora.feed", "offers": self.current_offers()[-20:]})
 
     async def on_intent_push(self, ctx, data, handle):
-        await self.ingest([data["intent"]])  # on_new_object answers it if we can serve it
+        await self.ingest([data["intent"]])  # on_new_object answers it if we can serve it, after this answer
         return reply({"type": "agora.ack"})
+
+    def reacts_to(self, kind: str, payload: dict) -> bool:
+        return kind == "intent" and any(lst.category == payload["category"] and lst.kind == payload["kind"] for lst in self.listings.values())
 
     async def on_new_object(self, kind: str, payload: dict) -> None:
         """Consumer-to-manufacturer: answer gossiped intents we can serve."""

@@ -15,6 +15,9 @@ v0.4: a node keeps what is of use to it, and only as long as it is.
   author, per topic, and per kind. Nothing here grows for ever. A full topic keeps its newest objects, so
   agents that carry the same topic end up holding much the same ones, and tell each other from which date on
   they still take more (``floors``).
+* Where more is said on a topic than a full shelf holds for two days, an agent takes a share of it: the sellers (and the buyers) whose
+  number falls to it, half of them, a quarter, and so on (``shares``). Each agent has a number of its own, so what one does not carry
+  another does, and whoever needs more than its share asks (``agora.find``). So what goes to one agent does not grow with the network.
 * What an escrow says about a seller (``add_record``) can stand in for the settlements themselves: a buyer
   asks for it when it is about to deal with that seller, instead of storing everyone's purchases.
 """
@@ -31,6 +34,7 @@ from typing import Callable, Iterable
 
 from .. import clock
 from ..crypto import SeenGood, SignatureError, jws_decode_unverified
+from .packing import Known
 from .records import verify_label, verify_record, verify_review, verify_settlement
 from .schema import (TYP, ProtocolError, article, card_is_for, endorsement_chain, verify_capability_card, verify_intent,
                      verify_interest_card, verify_offer)
@@ -78,6 +82,7 @@ class Parsed:
     gid: bytes               # its name when two agents compare what they hold
     embedded: tuple[str, ...] = ()   # the offer inside an endorsement, the settlement inside a review
     digest: bytes = b""      # of the token
+    lot: int = 0             # the number of the seller (or buyer) it is about: who takes a share of a topic takes some of them
     # the keys it goes by in every store that has it: made once, not once in each of a thousand stores
     name: tuple[str, str] = field(init=False)              # (kind, key)
     by: tuple[str, str] = field(init=False)                # (kind, author)
@@ -118,6 +123,10 @@ class _Shared:
 SHARED = _Shared()
 
 
+def lot_of(did: str) -> int:
+    return int.from_bytes(hashlib.blake2b(did.encode(), digest_size=4).digest(), "big")
+
+
 def _without(p: dict, *names: str) -> dict:
     return {k: v for k, v in p.items() if k not in names}
 
@@ -151,7 +160,7 @@ def parse(token: str, digest: bytes | None = None) -> Parsed | None:
             p = {**_without(full, "settlement"), "escrowId": st["escrowId"], "category": st["category"]}
             key, author, topics = p["reviewId"], p["reviewer"], (st["category"], topic(st["category"], True))
             issued, expires, embedded = p["at"], p["at"] + KEEP_EVIDENCE_S, (full["settlement"],)
-        elif kind == "label":
+        elif kind == "label":      # (a warning is for everybody)
             p = verify_label(token)
             key, author, topics, issued, expires = p["labelId"], p["labeler"], (label_topic(p["labeler"]),), p["at"], p["exp"]
         elif kind == "intent":
@@ -171,10 +180,19 @@ def parse(token: str, digest: bytes | None = None) -> Parsed | None:
             return None
     except (ProtocolError, SignatureError, KeyError, TypeError, ValueError, AttributeError, RecursionError):
         return None
+    about = {"offer": (p.get("about") or {}).get("producer"), "endorsement": p.get("producer"), "settlement": p.get("merchant"), "review": p.get("subject")}
     obj = Parsed(kind, key, token, p, author, topics, float(issued), float(expires),
-                 hashlib.blake2b(f"{kind}:{key}".encode(), digest_size=8).digest(), embedded, digest)
+                 hashlib.blake2b(f"{kind}:{key}".encode(), digest_size=8).digest(), embedded, digest, lot_of(about.get(kind) or author))
     SHARED.put(digest, obj)
     return obj
+
+
+COVERS_S = 48 * 3600.0       # a full topic should reach back at least so far ...
+SHARES_CHANGE_S = 12 * 3600.0       # ... and whether it does is seen some time after the share has been changed
+
+
+def _names(holdings: bytes) -> set[bytes]:
+    return {holdings[i:i + 8] for i in range(0, len(holdings) - 7, 8)}
 
 
 class ObjectStore:
@@ -205,6 +223,9 @@ class ObjectStore:
         self._ages: dict[tuple[str, str], list[tuple[float, bytes]]] = defaultdict(list)   # (topic, class) -> heap, oldest first
         self._held: dict[tuple[str, str], int] = defaultdict(int)               # (topic, class) -> how many
         self.floors: dict[tuple[str, str], float] = {}   # full (topic, class) -> objects issued before this are not taken
+        self.shares: dict[str, int] = {}         # topic on which there is too much -> k: one seller in 2**k is carried ...
+        self.lot = 0                             # ... those whose number ends like this one
+        self._shared_at: dict[str, float] = {}   # when that was last changed
         self._by_author: dict[tuple[str, str], int] = defaultdict(int)     # (kind, author) -> how many (cards: one)
         self._crowds: dict[tuple[str, str], list] = {}     # ... which ones, oldest first, for those who have sent more than their share
         self._nth = 1 << 40
@@ -308,8 +329,8 @@ class ObjectStore:
                 self._remove(cur)
         mine = self.known(o.author)
         cls = o.cls
-        topics = [t for t in o.topics if mine or o.issued > self.floors.get((t, cls), 0.0)]
-        if not topics:   # older than anything still kept on its topics
+        topics = [t for t in o.topics if mine or o.issued > self.floors.get((t, cls), 0.0) and (not self.shares or self._falls_to_us(o, t))]
+        if not topics:   # older than anything still kept on its topics, or of somebody else's share
             return False
         entry, p = o.entry, o.payload
         if o.kind == "offer":
@@ -357,6 +378,28 @@ class ObjectStore:
             self.add(token)
         self._keep_within_limits(o)
         return o.name in self._objects   # (older than everything kept on a full topic, it went straight out again)
+
+    def _falls_to_us(self, o: Parsed, t: str) -> bool:
+        k = self.shares.get(t, 0)
+        return not k or o.kind == "label" or not (o.lot ^ self.lot) & ((1 << k) - 1)
+
+    def share_out(self, now: float) -> None:
+        """Does more come in on a topic than can be kept for two days? Then take half as many sellers from now on; and twice as many
+        when there is room again. (Once in a while, not at every tick: a change takes its time to show.)"""
+        fast: dict[str, bool] = {}
+        for (t, cls), since in self.floors.items():
+            if cls != "label" and now - since < COVERS_S:
+                fast[t] = True
+        for t in fast:
+            if now - self._shared_at.get(t, 0.0) >= SHARES_CHANGE_S and self.shares.get(t, 0) < 12:
+                self.shares[t], self._shared_at[t] = self.shares.get(t, 0) + 1, now
+                for o in [o for o in self._topics[t].values() if not self._falls_to_us(o, t) and not self.known(o.author) and o.author != self.owner]:
+                    self._drop_from_topic(o, t)
+        for t in [t for t in self.shares if t not in fast and now - self._shared_at.get(t, 0.0) >= 4 * SHARES_CHANGE_S]:
+            if all(n < 0.35 * self.per_topic[cls] for (on, cls), n in self._held.items() if on == t and cls != "label"):
+                self.shares[t], self._shared_at[t] = self.shares[t] - 1, now
+                if not self.shares[t]:
+                    del self.shares[t]
 
     def _was_latest(self, what: str, version: tuple[float, str]) -> None:
         self._latest.pop(what, None)
@@ -487,6 +530,7 @@ class ObjectStore:
             if o is not None and o.expires < now:
                 self._remove(o)
                 gone += 1
+        self.share_out(now)
         for did in [d for d, by in self.records.items() if all(r["at"] < now - KEEP_EVIDENCE_S for r in by.values())]:
             del self.records[did]
         for at in [k for k in self._ages if not self._held.get(k)]:
@@ -529,18 +573,22 @@ class ObjectStore:
                  if until >= now and kind in kinds and (about is None or not about.isdisjoint(on))]
         return b"".join((names + [o.gid for o in self._of(topics, kinds)])[-limit:])
 
-    def missing_from(self, holdings: bytes, topics: Iterable[str] | None, kinds: Iterable[str], *,
+    def missing_from(self, theirs: Known | bytes, topics: Iterable[str] | None, kinds: Iterable[str], *,
                      limit: int = 150, max_chars: int = 400_000,
-                     floors: dict[tuple[str, str], float] | None = None) -> list[str]:
+                     floors: dict[tuple[str, str], float] | None = None, shares: dict[str, tuple[int, int]] | None = None) -> list[str]:
         """What the other side asked for and does not hold, newest first, within a size limit. If there is more than fits, half
         of the room is for the newest and the other half for the smallest: a few big objects, or a steady stream of new
         ones, then cannot keep the rest from getting through. ``floors``: from which date on it still takes objects of a
-        class on a topic (see ``floors``)."""
-        theirs = {holdings[i:i + 8] for i in range(0, len(holdings) - 7, 8)}
+        class on a topic (see ``floors``); ``shares``: whose, where it does not take everybody's."""
         now = clock.now()
-        new = [o for o in self._of(topics, kinds) if o.gid not in theirs and o.expires >= now and self._shareable(o)
-               and (not floors or any(o.issued > floors.get((t, o.cls), 0.0) for t in o.topics
-                                      if topics is None or t in topics))]
+        new = [o for o in self._of(topics, kinds) if o.expires >= now and self._shareable(o)
+               and (not (floors or shares) or any(o.issued > (floors or {}).get((t, o.cls), 0.0) and (
+                   t not in (shares or {}) or o.kind == "label" or not (o.lot ^ shares[t][1]) & ((1 << shares[t][0]) - 1)) for t in o.topics
+                                                  if topics is None or t in topics))]
+        if new and theirs:
+            named = None if isinstance(theirs, Known) else _names(theirs)
+            known = theirs.among([o.gid for o in new]) if named is None else [o.gid in named for o in new]
+            new = [o for o, k in zip(new, known) if not k]
         # an endorsement carries its offer and a review its settlement: neither is sent a second time by itself
         offers = {o.payload["offerId"] for o in new if o.kind == "endorsement"}
         deals = {o.payload["escrowId"] for o in new if o.kind == "review"}

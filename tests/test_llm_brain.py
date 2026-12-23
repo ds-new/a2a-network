@@ -245,7 +245,7 @@ def test_a_market_survives_a_busy_garbled_and_hostile_model_and_keeps_a_record(t
     ep = Endpoint(latency=0.001, busy=0.1, garbled=0.1, hostile=0.25, down=(20, 45), seed=3)
 
     async def week(path):
-        cfg = SimConfig.scaled(40, transport="memory", seed=5, rounds=6, llm=0.6, trajectories=str(path),
+        cfg = SimConfig.scaled(40, transport="memory", seed=5, rounds=6, llm=0.6, llm_decides=True, trajectories=str(path),
                                llm_client=client_for(ep, rest_s=0.05))
         return await run_world(cfg, tmp_path / "out", verbose=False)
     rep = asyncio.run(week(tmp_path / "t.jsonl"))
@@ -254,11 +254,11 @@ def test_a_market_survives_a_busy_garbled_and_hostile_model_and_keeps_a_record(t
     assert m["persons"]["model"]["persons"] > 5 and m["persons"]["rules"]["persons"] > 2
     assert m["calls"] > 25 and m["fallbacks"] > 0 and m["vetoed"] > 10 and m["endpoint"][0]["outages"] >= 1
     recs = [json.loads(line) for line in (tmp_path / "t.jsonl").read_text().splitlines()]
-    assert len(recs) == m["records"] > 20 and {r["drive"] for r in recs} == {"buy", "sell"}
+    assert len(recs) == m["records"] > 20 and {r["drive"] for r in recs} == {"buy", "sell", "read"}
     rows = [(d["action"], what, v) for r in recs for d in r["decisions"] for what, v in d["rewards"]]
     for action, what in (("accept", "reaction"), ("buy", "completed"), ("buy", "vetoed"), ("block", "vetoed"), ("propose", "vetoed")):
         assert any(a == action and w == what for a, w, _ in rows), (action, what)
-    assert {a for a, w, _ in rows if w == "reaction"} == {"accept"} and {a for a, w, _ in rows if w in ("completed", "refunded")} <= {"buy"}
+    assert {a for a, w, _ in rows if w == "reaction"} <= {"accept", "fits"} and {a for a, w, _ in rows if w in ("completed", "refunded")} <= {"buy", "fits"}
     for r in recs:
         assert [x["role"] for x in r["messages"][:2]] == ["system", "user"] and r["calls"] == sum(x["role"] == "assistant" for x in r["messages"])
         assert r["reward"] is None or isinstance(r["reward"], float)
