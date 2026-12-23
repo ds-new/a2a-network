@@ -37,6 +37,12 @@ form.ask { display: flex; flex-wrap: wrap; gap: .5rem; align-items: end; margin:
 form.ask label { display: grid; gap: .25rem; font-size: .875rem; color: var(--soft); }
 form.ask label:first-of-type { flex: 1 1 18rem; }
 form.ask h2 { flex-basis: 100%; }
+form.offer { display: grid; gap: .6rem; margin: .75rem 0 .5rem; }
+form.offer label { display: grid; gap: .25rem; font-size: .875rem; color: var(--soft); }
+form.offer label[hidden] { display: none; }
+form.offer .pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(7rem, 1fr)); gap: .6rem; align-items: end; }
+form.offer input[type=number] { width: 100%; }
+form.offer button { justify-self: start; }
 input, select, textarea { font: inherit; color: var(--ink); background: var(--field); border: 1px solid var(--soft);
                           border-radius: 3px; padding: .45rem .55rem; min-width: 0; width: 100%; }
 input[type=number] { width: 7rem; }
@@ -113,6 +119,9 @@ const WORDS = {
     block: "Block", invite: "Invite a friend", inviteText: "Give this to one person you know. It works once, for a week.",
     join: "Take up an invite", joinText: "Paste what your friend gave you", joinGo: "Connect", joined: "You are connected.", joinFailed: "That did not work. The invite may be used or out of date.",
     selling: "Selling", stock: "In stock: {n}", sold: "{orders} orders, {units} units, {rev} taken in", makeMore: "Make another batch of {cat}", made: "It is on offer now.",
+    wanted: "Asked for, and nothing you have is it", wantedFor: "{cat}, up to {n} {cur}{each}, until {when}", each: " each, {q} pieces", haveIt: "I have this", putUp: "Put something on offer", putUpFor: "For the one who asks: {text}",
+    itTitle: "What it is", itText: "More about it", itCat: "Category", itPrice: "Price", itPieces: "How many", itLeast: "The least you would take (optional)", itContent: "What the buyer gets to read", itGo: "Put it on offer", toldThem: "It is on offer, and they have been told.", dropIt: "Not for them",
+    private: "Prices given to one agent alone: {n}",
     tastes: "What your agent goes by", likes: "Likes", dislikes: "Never show", add: "Add", remove: "Remove", category: "Category", stops: "Your agent may spend {budget} in any 30 days, {item} on one item, {order} on one order, and order {q} of one thing at a time.",
     blocked: "Blocked sellers", unblock: "Let them in again", service: "This node serves others", done: "Done.", lost: "The node does not answer. Is it running?",
     key: "Open this page with the link that the node prints: python -m agora.node --config your.toml --page", completed: "done", delivered: "arrived", refunded: "sent back", cancelled: "called off by the seller",
@@ -148,6 +157,9 @@ const WORDS = {
     block: "拉黑", invite: "邀请朋友", inviteText: "把它交给一位你认识的人。只能用一次，一周内有效。",
     join: "接受邀请", joinText: "把朋友给你的内容粘贴到这里", joinGo: "建立联系", joined: "已经建立联系。", joinFailed: "没有成功。邀请可能已被使用或已过期。",
     selling: "在卖的", stock: "库存：{n}", sold: "{orders} 单，{units} 件，收入 {rev}", makeMore: "再做一批 {cat}", made: "已经上架。",
+    wanted: "有人在找，你这里还没有的", wantedFor: "{cat}，最多 {n} {cur}{each}，{when} 前", each: "（每件），{q} 件", haveIt: "我有", putUp: "上架一样东西", putUpFor: "给提出这条需求的人：{text}",
+    itTitle: "是什么", itText: "补充说明", itCat: "类别", itPrice: "价格", itPieces: "有几件", itLeast: "最低多少肯卖（可不填）", itContent: "买家付款后读到的内容", itGo: "上架", toldThem: "已经上架，也告诉了提出需求的人。", dropIt: "不是给这个人的",
+    private: "只给某一个人的价，给过 {n} 次",
     tastes: "智能体判断的依据", likes: "喜欢", dislikes: "永远不要", add: "添加", remove: "去掉", category: "类别", stops: "智能体任意 30 天内最多花 {budget}，单件不超过 {item}，单笔不超过 {order}，同一样东西一次最多买 {q} 件。",
     blocked: "已拉黑的卖家", unblock: "重新放行", service: "这个节点为其他智能体提供服务", done: "好了。", lost: "节点没有回应。它在运行吗？",
     key: "请用节点给出的链接打开本页：python -m agora.node --config your.toml --page", completed: "完成", delivered: "已送达", refunded: "已退货", cancelled: "卖家取消",
@@ -307,11 +319,43 @@ function invites() {
 function library(items) {
   return items.length ? room(t("library"), el("ul", { class: "tight" }, items.map((x) => el("li", {}, el("details", {}, el("summary", { class: "others" }, x.title), el("pre", { class: "others" }, x.content)))))) : null;
 }
+let offering = null;           // the request that what is being put on offer is for
+function wanted(rows) {
+  return rows.length ? [el("h3", {}, t("wanted")), el("ul", { class: "tight" }, rows.map((r) => el("li", {}, el("span", { class: "others" }, r.text), " ",
+    el("span", { class: "soft small" }, t("wantedFor", { cat: r.category, n: money(r.maxPrice), cur: r.currency, each: r.quantity > 1 ? t("each", { q: r.quantity }) : "", when: day(r.until) })), " ",
+    btn(t("haveIt"), "plain", () => { offering = r; draw(current); document.querySelector("form.offer input").focus(); }))))] : null;
+}
+function offerForm(s) {
+  const f = {}, cats = Object.keys(s.sells);
+  const field = (k, label, node) => { f[k] = node; return f[k + "_"] = el("label", {}, label, node); };
+  const kind = () => { const goods = s.sells[f.category.value] === "physical"; f.pieces_.hidden = f.least_.hidden = !goods; f.content_.hidden = goods; f.content.required = !goods; };
+  const form = el("form", { class: "offer", onsubmit: (e) => { e.preventDefault();
+      const goods = s.sells[f.category.value] === "physical", to = offering;
+      act(e.submitter, "offer", { category: f.category.value, title: f.title.value, ...(f.description.value.trim() ? { description: f.description.value } : {}), price: Number(f.price.value),
+        ...(goods ? { pieces: Number(f.pieces.value), ...(f.least.value ? { least: Number(f.least.value) } : {}) } : { content: f.content.value }), ...(to ? { for: to.request } : {}) },
+        (d) => { offering = null; for (const x of form.querySelectorAll("input,textarea")) x.value = x === f.pieces ? "1" : ""; return t(d.told ? "toldThem" : "made"); }); } },
+    offering ? el("p", {}, t("putUpFor", { text: "" }), " ", el("span", { class: "others" }, offering.text), " ", btn(t("dropIt"), "plain", () => { offering = null; draw(current); })) : null,
+    field("title", t("itTitle"), el("input", { type: "text", required: true, maxlength: "200" })),
+    field("description", t("itText"), el("textarea", { rows: "2", maxlength: "2000" })),
+    el("div", { class: "pair" },
+      field("category", t("itCat"), el("select", { onchange: kind }, cats.map((c) => el("option", { value: c, selected: offering?.category === c }, c)))),
+      field("price", t("itPrice"), el("input", { type: "number", required: true, min: "0", step: "0.01", value: offering ? money(offering.maxPrice) : null })),
+      field("pieces", t("itPieces"), el("input", { type: "number", min: "1", step: "1", value: String(offering?.quantity ?? 1) })),
+      field("least", t("itLeast"), el("input", { type: "number", min: "0.01", step: "0.01" }))),
+    field("content", t("itContent"), el("textarea", { rows: "4", maxlength: "60000" })),
+    el("button", { class: "yes" }, t("itGo")));
+  kind();
+  form.kind = kind;
+  return form;
+}
 function selling(s) {
   const cats = [...new Set(Object.keys(s.prices || {}))];
   return room(t("selling"), el("p", {}, t("sold", { orders: s.sales.orders, units: s.sales.units, rev: money(s.sales.revenueGross) })),
     el("ul", { class: "tight" }, s.offers.slice(0, 12).map((o) => el("li", {}, el("span", { class: "others" }, o.title), " ", el("span", { class: "soft small num" }, money(o.price), " ", o.inventory != null ? t("stock", { n: o.inventory }) : "")))),
-    el("div", { class: "answers" }, cats.map((c) => btn(t("makeMore", { cat: c }), "", (b) => act(b, "offer", { category: c }, t("made"))))));
+    s.privatePrices ? el("p", { class: "soft small" }, t("private", { n: s.privatePrices })) : null,
+    el("div", { class: "answers" }, cats.map((c) => btn(t("makeMore", { cat: c }), "", (b) => act(b, "offer", { category: c }, t("made"))))),
+    wanted(s.wanted),
+    el("details", { class: "put-up", open: !!offering }, el("summary", {}, t("putUp")), offerForm(s)));
 }
 function tastes(p) {
   const field = el("input", { type: "text", maxlength: "60", placeholder: t("category"), "aria-label": t("category") });
@@ -326,10 +370,11 @@ function draw(s) {
   current = s;
   document.documentElement.lang = lang;
   document.title = t("of", { name: s.name });
-  document.getElementById("head").replaceChildren(el("h1", {}, t("of", { name: s.name })),
-    s.balance != null ? el("span", { class: "num" }, t("balance", { n: money(s.balance) })) : null, el("span", { class: "soft" }, t("peers", { n: s.peers })),
-    btn(t("lang"), "plain", () => { lang = lang === "zh" ? "en" : "zh"; draw(s); }));
+  document.getElementById("head").replaceChildren(...[el("h1", {}, t("of", { name: s.name })),
+    s.balance != null && el("span", { class: "num" }, t("balance", { n: money(s.balance) })), el("span", { class: "soft" }, t("peers", { n: s.peers })),
+    btn(t("lang"), "plain", () => { lang = lang === "zh" ? "en" : "zh"; draw(s); })].filter(Boolean));
   const p = s.principal, old = document.querySelector("form.ask"), typed = old ? [...old.querySelectorAll("input,select")].map((x) => x.value) : null;
+  const up = document.querySelector("details.put-up"), upTyped = up && up.dataset.for === (offering?.request ?? "") ? [...up.querySelectorAll("input,select,textarea")].map((x) => x.value) : null, upOpen = up?.open;
   const parts = [];
   if (p) {
     const form = askForm(p);
@@ -341,6 +386,11 @@ function draw(s) {
     p ? [people(p.people, p.friends), tastes(p)] : null,
     !p && !s.offers ? room(t("service"), el("table", {}, Object.entries({ role: s.role, ...(s.bank || {}), ...(s.escrow || {}) }).map(([k, v]) => el("tr", {}, el("td", {}, k), el("td", { class: "num" }, v))))) : null));
   document.getElementById("main").replaceChildren(...parts);
+  const now = document.querySelector("details.put-up");
+  if (now) {
+    now.dataset.for = offering?.request ?? ""; now.open ||= !!upOpen;
+    if (upTyped) { [...now.querySelectorAll("input,select,textarea")].forEach((x, i) => { x.value = upTyped[i]; }); now.querySelector("form").kind(); }
+  }
 }
 async function refresh() {
   if (!token || busy) return;

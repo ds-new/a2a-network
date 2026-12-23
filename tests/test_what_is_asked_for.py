@@ -1,0 +1,238 @@
+"""v0.5: what others ask for, from the seller's side.
+
+A seller answers a request with the thing that was asked for, or not at all: by what a model made of the words if it has one, else by the words
+themselves. What it has nothing for is shown to its principal, who may have it after all; and then whoever asked is told at once."""
+
+import asyncio
+import json
+
+import httpx
+import pytest
+from test_hardening import shop_of
+from test_news_at_the_door import beans, essay
+from test_node import doc, fake_services
+from test_prosumer import run
+from test_reading import Model, verdicts
+
+from agora import clock
+from agora.agents.merchant import Listing
+from agora.llm import LLMUnavailable
+from agora.mind.reading import Reader
+from agora.node import store as st
+from agora.node.config import parse_config
+from agora.node.runtime import Node, build_agent
+from agora.protocol.schema import INFORMATION, PHYSICAL, make_intent
+from agora.crypto import KeyPair
+
+DAY = 86400.0
+
+
+@pytest.fixture(autouse=True)
+def virtual_time():
+    clock.set_clock(clock.VirtualClock())
+    yield
+    clock.set_clock(clock.Clock())
+
+
+async def asked(w, text, *, most=40.0, things=("oolong", "jasmine pearls"), **kw):
+    """A shop with several things of one category, and a request that has just reached it."""
+    shop, alice = shop_of(w), w.person("alice", ["coffee"], funds=300.0, browse=False)
+    await w.up()
+    for i, t in enumerate(things):
+        await shop.publish(beans(20.0 + i, 8.0, sku=f"s{i}", title=t))
+    shop.make_listing = None
+    need = alice.profile.add_need(text=text, kind=PHYSICAL, category="coffee", max_price=most, **kw)
+    return shop, alice, need
+
+
+def titles(alice):
+    return [c.offer["title"] for c in alice.queue]
+
+
+# ------------------------------------------------------------------------------------------------ by words
+
+
+def test_a_request_is_answered_with_what_has_most_of_its_words():
+    async def scenario(w):
+        shop, alice, need = await asked(w, "jasmine pearls, please")
+        await shop.on_new_object("intent", (await intent(alice, need, shop))[1])
+        assert titles(alice) == ["jasmine pearls"] and alice.queue[0].source == "intent"
+        await shop.step()
+        assert titles(alice) == ["jasmine pearls"]                                   # answered once
+    run(scenario)
+
+
+async def intent(alice, need, shop):
+    token = make_intent(alice.key, consumer_url=alice.rpc_url, text=need.text, kind=need.kind, category=need.category, max_price=need.max_price, quantity=need.quantity, region="SG")
+    need.intent_token = token
+    await alice.ingest([token])
+    got = shop.store.add(token)
+    return token, got[1] if got else None
+
+
+def test_who_can_choose_what_to_have_does_not_answer_with_something_else():
+    async def scenario(w):
+        shop, alice, need = await asked(w, "darjeeling")
+        shop.makes_to_wish = True                    # (a node: it has things to make by their name)
+        _, it = await intent(alice, need, shop)
+        await shop.on_new_object("intent", it)
+        await shop.step()
+        assert alice.queue == [] and [r["text"] for r in shop.unanswered()] == ["darjeeling"] and it["intentId"] not in shop.answered_intents
+        await shop.publish(beans(25.0, 8.0, sku="s9", title="Darjeeling, first flush"))
+        await shop.step()
+        assert titles(alice) == ["Darjeeling, first flush"] and shop.unanswered() == []
+    run(scenario)
+
+
+def test_what_would_be_too_dear_is_answered_with_a_price_for_the_one_who_asks():
+    async def scenario(w):
+        shop, alice, need = await asked(w, "oolong", most=16.0, things=("oolong",))
+        _, it = await intent(alice, need, shop)
+        await shop.on_new_object("intent", it)
+        (c,) = alice.queue
+        assert c.offer["for"] == alice.did and c.offer["price"]["amount"] == round((8.0 * 1.15 + 16.0) / 2, 2) and shop.count("private_prices") == 1
+        shop2, bob, need = await asked(w, "oolong", most=9.0, things=("oolong",))       # under what it has to bring in
+        _, it = await intent(bob, need, shop2)
+        assert shop2.answer_to(it) is None
+    run(scenario)
+
+
+# ------------------------------------------------------------------------------------------------ by a model that reads
+
+
+def test_a_seller_that_reads_answers_with_what_was_asked_for_and_asks_the_model_once():
+    async def scenario(w):
+        shop, alice, need = await asked(w, "a tea that smells of flowers", things=("oolong", "jasmine pearls", "house blend"))
+        m = Model(verdicts(**{"jasmine pearls": "fits", "house blend": "open"}))
+        shop.text_reader = Reader(m)
+        _, it = await intent(alice, need, shop)
+        await shop.on_new_object("intent", it)
+        assert alice.queue == [] and m.asked == []                                    # what has come in is read together, with the next round
+        for _ in range(3):
+            await shop.step()
+        assert titles(alice) == ["jasmine pearls"] and len(m.asked) == 1 and [r["asks"] for r in m.asked[0]["requests"]] == ["a tea that smells of flowers"]
+        assert "maxPrice" not in json.dumps(m.asked[0]) and alice.did not in json.dumps(m.asked[0])          # (who asks, and up to what price, is nothing to read)
+    run(scenario)
+
+
+def test_a_seller_that_reads_and_has_nothing_leaves_them_in_peace():
+    async def scenario(w):
+        shop, alice, need = await asked(w, "a tea that smells of flowers", things=("oolong", "house blend"))
+        shop.text_reader = Reader(Model(verdicts()))
+        _, it = await intent(alice, need, shop)
+        await shop.step()
+        assert alice.queue == [] and shop.count("proposals") == 0 and [r["intentId"] for r in shop.unanswered()] == [it["intentId"]]
+        # what the principal adds is read with the next round, and answers it
+        shop.text_reader = Reader(Model(verdicts(rosebuds="fits")))
+        await shop.publish(beans(25.0, 8.0, sku="s9", title="rosebuds"))
+        await shop.step()
+        assert titles(alice) == ["rosebuds"]
+    run(scenario)
+
+
+def test_without_an_answer_of_the_model_words_decide_and_a_request_for_the_category_needs_no_model():
+    async def scenario(w):
+        shop, alice, need = await asked(w, "jasmine pearls")
+        m = Model(lambda obs, n: LLMUnavailable("down"))
+        shop.text_reader = Reader(m)
+        await intent(alice, need, shop)
+        await shop.step()
+        assert titles(alice) == ["jasmine pearls"] and shop.count("reader_failed") == 1
+        shop2, bob, any_ = await asked(w, "coffee")
+        shop2.text_reader = Reader(m2 := Model(verdicts()))
+        _, it = await intent(bob, any_, shop2)
+        await shop2.step()
+        assert len(bob.queue) == 1 and m2.asked == []
+    run(scenario)
+
+
+# ------------------------------------------------------------------------------------------------ the principal has it
+
+
+def test_what_the_principal_puts_on_offer_for_somebody_reaches_them_at_once():
+    async def scenario(w):
+        shop, alice, need = await asked(w, "a left-handed grinder", things=("oolong",))
+        _, it = await intent(alice, need, shop)
+        await shop.put_on_offer(beans(35.0, 20.0, sku="g", title="grinder for the other hand"), it["intentId"])
+        assert titles(alice) == ["grinder for the other hand"] and alice.queue[0].source == "intent"
+        await shop.put_on_offer(essay(3.0, category="coffee"), "nobody asked this")                         # for nobody in particular
+        assert len(alice.queue) == 1 and len(shop.active_offer_tokens()) == 3
+    run(scenario)
+
+
+def node(tmp_path, kind="prosumer", **sell):
+    d = doc(kind)
+    d["sell"] = {**d["sell"], **sell}
+    cfg = parse_config(d, base_dir=tmp_path)
+    n = Node(cfg, http=httpx.AsyncClient())
+    n.token = "t" * 40
+    n.agent = build_agent(cfg, identity=st.load_or_create_identity(n.state_dir, with_principal=True), services=fake_services())
+    n._first_start()
+    return n
+
+
+def test_from_the_page_something_new_can_be_put_on_offer_also_for_somebody_who_asks(tmp_path):
+    async def scenario():
+        n = node(tmp_path)
+        seller = getattr(n.agent, "seller", n.agent)
+        them = KeyPair.from_seed("them")
+        ask = make_intent(them, consumer_url="http://127.0.0.1:9/a2a", text="a <b>left-handed</b> grinder", kind=PHYSICAL, category="coffee", max_price=40.0, region="SG", quantity=1)
+        seller.store.add(ask)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=n.local_app()), base_url="http://127.0.0.1", headers={"Authorization": f"Bearer {n.token}"}) as c:
+            s = (await c.get("/local/state")).json()
+            (wanted,) = s["wanted"]
+            assert wanted["text"] == "a <b>left-handed</b> grinder" and wanted["maxPrice"] == 40.0 and s["sells"]["coffee"] == PHYSICAL
+            r = await c.post("/local/offer", json={"category": "coffee", "title": "Left-handed grinder", "description": "steel burrs", "price": 35, "pieces": 3, "least": 30, "for": wanted["request"]})
+            assert r.status_code == 201 and r.json()["offer"]["inventory"] == 3 and r.json()["offer"]["price"] == 35.0
+            s = (await c.get("/local/state")).json()
+            assert s["wanted"] == [] and "Left-handed grinder" in [o["title"] for o in s["offers"]]
+            assert seller.count("proposals") == 1
+            lst = next(x for x in seller.listings.values() if x.title == "Left-handed grinder")
+            assert seller.floor_price(lst) == 30.0 and lst.ship_regions
+            for wrong, what in (({"title": ""}, "title"), ({"title": "x" * 300}, "title"), ({"price": 0}, "price"), ({"price": "many"}, "price"), ({"pieces": 0}, "pieces"), ({"pieces": 1.5}, "pieces"),
+                                ({"least": 99}, "least"), ({"description": "x" * 3000}, "description"), ({"category": "cars"}, "category")):
+                r = await c.post("/local/offer", json={"category": "coffee", "title": "Mug", "price": 9, "pieces": 1, **wrong})
+                assert r.status_code == 400 and what in r.json()["error"], (wrong, r.json())
+        await n.http.aclose()
+        again = json.loads(json.dumps(st.snapshot_seller(seller), default=st._jsonable))
+        assert any(x["title"] == "Left-handed grinder" for x in again["listings"].values() if isinstance(x, dict)) or "Left-handed grinder" in json.dumps(again)
+    asyncio.run(scenario())
+
+
+def test_an_article_to_read_from_the_page(tmp_path):
+    async def scenario():
+        d = {"agent": {"name": "writer", "role": "producer", "port": 1, "state_dir": "w"}, "services": doc("prosumer")["services"],
+             "sell": {"capability": [{"category": "travel", "kind": "information", "base_price": 3.0, "unit_cost": 0.0}], "product": [{"category": "travel", "title": "Lisbon", "content": "..."}]}}
+        cfg = parse_config(d, base_dir=tmp_path)
+        n = Node(cfg, http=httpx.AsyncClient())
+        n.token = "t" * 40
+        n.agent = build_agent(cfg, identity=st.load_or_create_identity(n.state_dir, with_principal=True), services=fake_services())
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=n.local_app()), base_url="http://127.0.0.1", headers={"Authorization": f"Bearer {n.token}"}) as c:
+            r = await c.post("/local/offer", json={"category": "travel", "title": "Porto in two days", "price": 4, "content": "First, the bridge."})
+            assert r.status_code == 201, r.json()
+            r = await c.post("/local/offer", json={"category": "travel", "title": "Faro", "price": 0, "content": "The beach."})
+            assert r.status_code == 201
+            assert (await c.post("/local/offer", json={"category": "travel", "title": "Braga", "price": 4})).status_code == 400       # nothing to read
+        paid, free = [p for _, p in n.agent.active_offer_tokens()][-2:]
+        assert "content" not in paid and paid["contentHash"] and paid["teaser"] == "Porto in two days" and free["content"] == "The beach."
+        await n.http.aclose()
+    asyncio.run(scenario())
+
+
+def test_what_is_wanted_leaves_out_what_is_none_of_our_business():
+    async def scenario(w):
+        shop, alice, need = await asked(w, "darjeeling")
+        shop.makes_to_wish = True
+        for text, kind, cat in (("a car", PHYSICAL, "cars"), ("an essay on tea", INFORMATION, "coffee")):
+            shop.store.add(make_intent(alice.key, consumer_url=alice.rpc_url, text=text, kind=kind, category=cat, max_price=9.0, region="SG"))
+        own = make_intent(shop.key, consumer_url=shop.rpc_url, text="samovar", kind=PHYSICAL, category="coffee", max_price=9.0, region="SG")
+        shop.store.add(own)
+        _, it = await intent(alice, need, shop)
+        assert [r["text"] for r in shop.open_requests()] == ["darjeeling"] == [r["text"] for r in shop.unanswered()]
+        shop.blocked_by.add(alice.did)
+        assert shop.open_requests() == []
+        shop.blocked_by.clear()
+        clock.get_clock().advance(it["expiresAt"] - clock.now() + 1)
+        assert shop.open_requests() == []
+        assert Listing(sku="x", kind=PHYSICAL, title="t", description="t", category="coffee", tags=[], list_price=1.0).inventory == 0
+    run(scenario)

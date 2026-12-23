@@ -611,6 +611,20 @@ class MerchantAgent(AgoraAgent):
         """Requests that nothing we have on offer is an answer to: what our principal could sell if they had it."""
         return [r for r in self.open_requests() if r["intentId"] not in self.answered_intents and self.answer_to(r) is None]
 
+    async def put_on_offer(self, listing: Listing, for_request: str | None = None) -> tuple[dict, bool]:
+        """Our principal has something to sell. If it is for somebody who asked, they are told at once: a person has read what they ask for.
+        (the offer, whether it has reached them)"""
+        token, told = await self.publish(listing), False
+        offer = self.offer_of_sku[listing.sku][1]
+        if listing.kind == PHYSICAL:
+            self.selling_since.setdefault(listing.category, clock.now())
+        request = (self.store.intents.get(for_request or "") or (None, None))[1]
+        if request is not None:
+            self.answers[request["intentId"], wording(offer)] = "fits"
+            self.answered_intents.add(request["intentId"])
+            told = await self.propose(request["consumer"], request["consumerUrl"], token, offer, intent_id=request["intentId"], pitch=f"for what you ask: {request['text']}")
+        return offer, told
+
     def floor_price(self, listing: Listing) -> float:
         if listing.kind == INFORMATION:
             return listing.list_price  # information is sold at its posted price

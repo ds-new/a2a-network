@@ -60,7 +60,7 @@ from ..protocol.store import GOSSIP_KINDS
 from ..skills.market import ENOUGH_WORDS, share_of_words
 from . import store as st
 from .config import Capability, ConfigError, NodeConfig, SellConfig
-from .page import Page, buyers_view
+from .page import Page, buyers_view, sellers_view
 from .principal import AutoPrincipal, HumanPrincipal
 
 log = logging.getLogger("agora.node")
@@ -277,8 +277,12 @@ def build_agent(cfg: NodeConfig, *, identity: dict, services: Services, http=Non
         seller.make_listing = listing_factory(cfg.sell, seller)
     if buyer is not None:
         buyer.confirm_within_s = cfg.principal.confirm_within_hours * 3600.0
-        if model is not None:
-            buyer.take_reader(model.reader(cfg))
+    if model is not None:
+        reader = model.reader(cfg)               # one for both drives: they share what may be asked in a day
+        if seller is not None:
+            seller.text_reader = reader
+        if buyer is not None:
+            buyer.take_reader(reader)
     return agent
 
 
@@ -766,6 +770,7 @@ class Node:
                             "units": int(s.metrics.counters.get("units_sold", 0)),
                             "revenueGross": round(s.metrics.counters.get("revenue_gross", 0.0), 2)}
             out["prices"] = {c: s.price_for(c) for c in s.capabilities}
+            out |= sellers_view(s)
         log_ = getattr(a, "decision_log", None) if isinstance(a, ProsumerAgent) else (
             a.decision_log if isinstance(a, (ConsumerAgent, MerchantAgent)) else None)
         if log_ is not None:

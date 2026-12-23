@@ -12,7 +12,8 @@ request but the one for the (empty) page itself needs the bearer token from the 
     POST /local/invite, /local/join {invite}: friends who know each other already
     POST /local/taste           {category, like: 0..1} or {category, avoid: true}; {category} alone takes back what was said
     POST /local/unblock         {did}
-    POST /local/offer           {category, paid?}: make a batch now
+    POST /local/offer           {category, paid?}: make a batch now; {category, title, price, ...}: something that is not in the settings,
+                                {for: request}: for somebody who asked for it, who is told at once
 
 What comes from other agents (titles, pitches, notes) is data. The page shows it as text and never as markup, and
 the policy it is served with lets it run no script but its own and talk to nobody but this node.
@@ -23,6 +24,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import os
 import re
 from pathlib import Path
 
@@ -33,6 +35,7 @@ from starlette.routing import Route
 
 from .. import clock
 from ..agents.consumer import ConsumerAgent, Reaction
+from ..agents.merchant import Listing, MerchantAgent
 from ..crypto import SignatureError, jws_decode_unverified
 from ..protocol.schema import INFORMATION, PHYSICAL, ProtocolError
 from .config import ConfigError, _need, _Table
@@ -224,10 +227,40 @@ class Page:
         cat = body.get("category")
         if cat not in s.capabilities:
             raise ConfigError("body.category", f"not a capability of this node: {cat!r}")
+        if "title" in body:
+            offer, told = await self._new_thing(s, _Table(body, "body"), s.capabilities[cat]["kind"])
+            return {"offer": _offer_brief(s, offer), "told": told, "_created": True}
         tok = await s.produce(cat, paid=bool(body.get("paid", s.capabilities[cat]["kind"] == INFORMATION)))
         if tok is None:
             raise NoSuchThing(f"nothing was made: inputs are out of stock ({dict(s.stock)}), or it is on offer already")
         return {"offer": _offer_brief(s, jws_decode_unverified(tok)[1]), "_created": True}   # our own signature, just made
+
+
+    async def _new_thing(self, s: MerchantAgent, t: _Table, kind: str) -> tuple[dict, bool]:
+        """Something that is not in the settings: the principal says what it is, what it costs, and how many there are."""
+        cat, title, text = t.str("category"), t.str("title"), t.str("description", "")
+        for name, x, most in (("title", title, 200), ("description", text, 2000)):
+            if len(x) > most:
+                raise ConfigError(f"body.{name}", f"at most {most} characters")
+        price = t.num("price", lo=0.0 if kind == INFORMATION else 0.01, hi=1_000_000.0)
+        common = dict(sku=f"{cat}-{os.urandom(4).hex()}", kind=kind, title=title, description=text or title, category=cat, tags=[cat], list_price=round(price, 2))
+        if kind == PHYSICAL:
+            least = t.num("least", round(price / 1.1, 2), lo=0.01, hi=price)
+            listing = Listing(cost=least / (1 + s.min_margin), inventory=t.num("pieces", 1, lo=1, hi=1_000_000, integer=True),
+                              ship_regions=list(self.node.cfg.sell.regions), **common)
+        else:
+            content = t.str("content")
+            if len(content) > 60_000:
+                raise ConfigError("body.content", "at most 60000 characters")
+            listing = Listing(content=content, teaser=(text or title)[:140] if price else None, **common)
+        return await s.put_on_offer(listing, t.str("for", None))
+
+
+def sellers_view(s: MerchantAgent) -> dict:
+    """What a person wants to know about what their agent sells for them; and what is asked for that they do not have."""
+    return {"wanted": [{"request": r["intentId"], "text": r["text"], "category": r["category"], "kind": r["kind"], "maxPrice": r["maxPrice"], "currency": r.get("currency", "USD"),
+                        "quantity": int(r.get("quantity") or 1), "region": r.get("region"), "until": r["expiresAt"]} for r in s.unanswered()[:20]],
+            "sells": {c: cap["kind"] for c, cap in s.capabilities.items()}, "privatePrices": s.count("private_prices")}
 
 
 def buyers_view(b: ConsumerAgent, node) -> dict:
