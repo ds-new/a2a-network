@@ -9,6 +9,7 @@ import pytest
 from test_e2e import run
 
 from agora import clock
+from agora.crypto import KeyPair
 from agora.llm import LLMUnavailable
 from agora.mind.consumer_brain import ConsumerRuleBrain
 from agora.mind.reading import FITS, NO, OPEN, Reader
@@ -164,26 +165,54 @@ def test_without_an_answer_the_rule_about_words_is_what_counts():
         alice.take_reader(Reader(m))
         assert need_fit(alice, same, need) == 0.0                                            # it will be read in a moment
         await alice.text_reader.read(alice, [same, other])
-        assert alice.count("reader_failed") == 1 and need_fit(alice, same, need) >= NEED_FIT_MIN > need_fit(alice, other, need)
+        assert alice.count("reader_failed") == 1 and need_fit(alice, same, need) >= NEED_FIT_MIN > need_fit(alice, other, need)       # (it is called just that)
         await alice.text_reader.read(alice, [same, other])
         await alice.text_reader.read(alice, [same, other])                                    # it is asked again each time; now it answers
         assert len(m.asked) == 3 and need_fit(alice, same, need) == 0.0 and need_fit(alice, other, need) >= NEED_FIT_MIN
     run(scenario)
 
 
-def test_a_day_has_so_many_questions():
+def test_a_day_has_so_many_questions_and_they_last_all_day():
     async def scenario(w):
         alice = w["alice"]
         need, = needs(alice, "pan induction steel")
-        m = Model(verdicts())
-        alice.take_reader(Reader(m, calls_per_day=2))
-        for i in range(4):
-            await alice.text_reader.read(alice, [offered(w["shop"], f"pan induction steel {i}", sku=str(i))])
-        assert len(m.asked) == 2 and alice.count("reader_out_of_budget") == 2
-        assert need_fit(alice, offered(w["shop"], "pan induction steel 3", sku="3"), need) >= NEED_FIT_MIN      # (by its words)
-        clock.get_clock().advance(86400)
-        await alice.text_reader.read(alice, [offered(w["shop"], "pan induction steel 3", sku="3")])
-        assert len(m.asked) == 3 and need_fit(alice, offered(w["shop"], "pan induction steel 3", sku="3"), need) == 0.0
+        need.deadline = float("inf")
+        m = Model(verdicts(right="fits"))
+        alice.take_reader(Reader(m, calls_per_day=8))
+        clock.get_clock().advance(86400 - clock.now() % 86400)                               # midnight
+        asked = []
+        for hour in range(24):
+            for i in range(30):                                                             # somebody sends a new text every two minutes
+                await alice.text_reader.read(alice, [offered(w["shop"], f"pan induction steel {hour}.{i}", sku=f"{hour}.{i}")])
+                clock.get_clock().advance(120)
+            asked.append(len(m.asked))
+        assert asked[0] == 3 and asked[11] == 5 and asked[-1] == 8 and alice.count("reader_waits") == 24 * 30 - 8        # two at once, then one every four hours
+        assert alice.text_reader.counts and need_fit(alice, offered(w["shop"], "pan induction steel 23.29", sku="23.29"), need) == 0.0      # it has not been read yet; it will be
+        await alice.text_reader.read(alice, [offered(w["shop"], f"pan induction steel 23.{i}", sku=f"23.{i}") for i in range(20)] + [offered(w["shop"], "right", sku="r")])
+        assert len(m.asked) == 9 and len(m.asked[-1]["offers"]) == 21                        # ... with everything else that has come in
+        alice.profile.exact_words = True
+        alice.take_reader(Reader(m, calls_per_day=0))
+        await alice.text_reader.read(alice, [offered(w["shop"], "steel wok", sku="w")])
+        assert len(m.asked) == 9 and not alice.text_reader.counts and 0 < need_fit(alice, offered(w["shop"], "steel wok", sku="w"), need) < NEED_FIT_MIN       # never asked: words, then
+    run(scenario)
+
+
+def test_a_seller_that_has_sold_before_is_read_first():
+    """Twenty-four texts at a time; and it costs a stranger nothing to write a hundred that have all the words."""
+    async def scenario(w):
+        alice, shop = w["alice"], w["shop"]
+        need, = needs(alice, "pan induction steel")
+        shop.text_reader = None
+        spam = KeyPair.from_seed("spam")
+        junk = []
+        for i in range(60):
+            token, o = make_offer(spam, producer_url="http://x/a2a", kind="physical", title=f"pan induction steel {i}", description="x", category="kitchen", price=20.0, inventory=5, ship_regions=["SG"], sku=f"s{i}")
+            junk.append(Candidate(o["offerId"], token, o, "producer-query"))
+        alice.store.merchant_stats = lambda did: {"buyers": 3 if did == shop.did else 0, "sales": 3, "refunds": 0, "complaints": 0}
+        m = Model(verdicts(casserole="fits", **{"pan, induction": "fits"}))
+        alice.take_reader(Reader(m))
+        await alice.text_reader.read(alice, [*junk, offered(shop, "pan, induction", sku="p")])
+        assert len(m.asked[0]["offers"]) == 24 and m.asked[0]["offers"][0]["title"] == "pan, induction"
     run(scenario)
 
 
@@ -211,7 +240,7 @@ def test_what_has_been_read_is_forgotten_with_the_need():
         x = offered(w["shop"], "pan")
         for n in (a, b):
             alice.memory.keep_reading(n.need_id, x.offer, FITS)
-        assert alice.memory.reading(a.need_id, x.offer) == FITS and alice.memory.reading(a.need_id, {**x.offer, "title": "wok"}) is None
+        assert alice.memory.reading(a.need_id, x.offer) == FITS and alice.memory.reading(a.need_id, {**x.offer, "title": "wok", "offerId": "another"}) is None
         assert wording(x.offer) == wording({**x.offer, "price": {"amount": 1.0, "currency": "USD"}})
     run(scenario)
 

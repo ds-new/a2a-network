@@ -26,6 +26,8 @@ _bucket_cache: dict[str, int] = {}
 def _bucket(word: str) -> int:
     b = _bucket_cache.get(word)
     if b is None:
+        if len(_bucket_cache) > 100_000:        # (words are anybody's)
+            _bucket_cache.clear()
         b = int.from_bytes(hashlib.blake2b(word.encode(), digest_size=4).digest(), "little") % TEXT_DIM
         _bucket_cache[word] = b
     return b
@@ -52,7 +54,8 @@ def _text_vector(text: str) -> np.ndarray:
 
 
 def offer_text(offer: dict) -> str:
-    return " ".join([offer.get("title", ""), offer.get("description", ""), offer.get("category", ""),
+    """What an offer says about the thing, as far as anybody reads (a description can be ten times as long)."""
+    return " ".join([offer.get("title", ""), offer.get("description", "")[:2000], offer.get("category", ""),
                      " ".join(offer.get("tags", []))])
 
 

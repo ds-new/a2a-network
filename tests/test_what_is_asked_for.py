@@ -16,13 +16,13 @@ from test_reading import Model, verdicts
 
 from agora import clock
 from agora.agents.merchant import Listing
+from agora.crypto import KeyPair
 from agora.llm import LLMUnavailable
 from agora.mind.reading import Reader
 from agora.node import store as st
 from agora.node.config import parse_config
 from agora.node.runtime import Node, build_agent
-from agora.protocol.schema import INFORMATION, PHYSICAL, make_intent
-from agora.crypto import KeyPair
+from agora.protocol.schema import INFORMATION, PHYSICAL, make_intent, wording
 
 DAY = 86400.0
 
@@ -147,23 +147,29 @@ def test_without_an_answer_of_the_model_words_decide_and_a_request_for_the_categ
 
 
 def test_strangers_who_invent_requests_use_up_half_of_the_days_questions_at_most():
+    """... and do not keep a customer waiting for longer than until the next one."""
     async def scenario(w):
         shop, alice, need = await asked(w, "jasmine pearls", things=("oolong", "jasmine pearls"))
         m = Model(verdicts(**{"jasmine pearls": "fits"}))
-        shop.text_reader, shop.makes_to_wish = (reader := Reader(m, calls_per_day=6)), True
-        for i in range(120):                                     # each with a name of his own
-            key = KeyPair.from_seed(f"stranger-{i}")
-            shop.store.add(make_intent(key, consumer_url="http://127.0.0.1:9/a2a", text=f"something else, number {i}", kind=PHYSICAL, category="coffee", max_price=40.0, region="SG"))
-        for _ in range(5):
+        shop.text_reader, shop.makes_to_wish = (reader := Reader(m, calls_per_day=16)), True
+        clock.get_clock().advance(DAY - clock.now() % DAY)
+        await shop.publish(beans(25.0, 8.0, sku="again", title="jasmine pearls"))
+        n, at, others = 0, None, []
+        for half in range(48):
+            for _ in range(20):                                     # forty an hour, each with a name of his own
+                n += 1
+                shop.store.add(make_intent(KeyPair.from_seed(f"stranger-{n}"), consumer_url="http://127.0.0.1:9/a2a", text=f"something else, number {n}", kind=PHYSICAL, category="coffee", max_price=40.0, region="SG"))
+            if half == 20:
+                shop.customers.add(alice.did)
+                _, it = await intent(alice, need, shop)
+                at = len(m.asked)
             await shop.read_requests()
-        shop.answered_intents |= {r["intentId"] for r in shop.open_requests()}                      # (it "fits" by this model's reckoning: they have had their answer)
-        assert len(m.asked) == 3 and not reader.reads_for_others and reader.counts and reader._may_call()
-        _, it = await intent(alice, need, shop)
-        assert shop.answers == {k: v for k, v in shop.answers.items() if k[0] != it["intentId"]}
-        await shop.step()                                        # not read any more today: words have to do
-        assert titles(alice) == ["jasmine pearls"] and len(m.asked) == 3
-        clock.get_clock().advance(DAY)
-        assert reader.reads_for_others
+            others.append(len(m.asked))
+            assert reader.counts and reader._calls[1] == len(m.asked)
+            clock.get_clock().advance(1800)
+        assert others[0] == 1 and others[2] == 2 and others[-1] == 8                                          # half of what there is by then, at any time of the day
+        assert any(r["asks"] == "jasmine pearls" for r in m.asked[at]["requests"]) and len(m.asked[at]["requests"]) == 12
+        assert (it["intentId"], wording(shop.active_offer_tokens()[-1][1])) in shop.answers
     run(scenario)
 
 

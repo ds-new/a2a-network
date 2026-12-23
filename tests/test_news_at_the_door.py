@@ -7,7 +7,7 @@ anybody else. (With what everybody can have it came before v0.5, and 60% of that
 import json
 
 import pytest
-from test_hardening import shop_of
+from test_hardening import rfq_as, shop_of, signed
 from test_prosumer import run
 
 from agora import clock
@@ -76,13 +76,35 @@ def test_a_price_for_one_does_not_tell_them_what_is_the_least_the_seller_would_t
     async def scenario(w):
         shop, alice = await at_the_door(w)
         offer, floor = shop.active_offer_tokens()[0][1], 17.25
-        guess = [2 * shop.private_price(offer, 40.0, f"did:key:{i}") - 40.0 for i in range(200)]
-        assert min(guess) >= floor - 0.02 and max(guess) <= 1.1 * floor + 0.02 and len({round(g, 1) for g in guess}) > 10
-        assert len({shop.private_price(offer, 40.0, alice.did) for _ in range(20)}) == 1                 # asking again does not help
-        a, b = (2 * shop.private_price(offer, m, alice.did) - m for m in (40.0, 30.0))
-        assert abs(a - b) < 0.05                                                                       # nor does asking with another limit
-        again = shop_of(w, "rival")
-        assert again._secret != shop._secret and shop._secret.hex() not in json.dumps(shop.capabilities)
+        said = [2 * shop.private_price(offer, m) - m for m in (40.0, 40.0, 35.0, 30.0, 25.0)]            # asked again, and with another limit
+        assert max(said) - min(said) < 0.05 and floor < said[0] <= 1.06 * floor + 0.02
+        await shop.publish(beans(42.0, 15.0, sku="another"))                                            # ... and about another article that costs as much
+        other = next(p for _, p in shop.active_offer_tokens() if p["offerId"] != offer["offerId"])
+        assert abs(2 * shop.private_price(other, 40.0) - 40.0 - said[0]) < 0.05
+        many = [shop_of(w, f"rival{i}").lowest_price(beans(45.0, 15.0)) for i in range(40)]             # each seller has a margin of its own
+        assert min(many) >= floor and max(many) <= 1.06 * floor + 0.01 and len(set(many)) > 25
+        assert shop._secret.hex() not in json.dumps(shop.capabilities)
+    run(scenario)
+
+
+def test_the_last_price_of_a_bargain_and_of_a_sale_tell_no_more_than_that():
+    """The same margin on every way there is: two different ones would be two equations."""
+    async def scenario(w):
+        shop, alice = await at_the_door(w)
+        (lst,), (tok, _) = shop.listings.values(), shop.active_offer_tokens()[0]
+        least, floor = shop.lowest_price(lst), shop.floor_price(lst)
+        assert floor < least <= 1.06 * floor + 0.01
+        for _ in range(3):
+            task, _quote = await rfq_as(alice, alice.key, shop, tok, escrows=[e.did for e in shop.escrows.values()])
+            for _ in range(4):
+                res = await alice.send(shop.rpc_url, {"type": "agora.counter", "price": 1.0, "signed": signed(alice.key, shop.did, "agora.counter", task["id"], price=1.0)}, task_id=task["id"])
+            quote = alice.status_data(res, "agora.quote")
+            assert quote["final"] and quote["unitPrice"] == least                 # as low as it goes, every time
+        for _ in range(40):                                                       # and as low as it goes for everybody, when it does not sell
+            shop.last_markdown.clear()
+            await shop.markdown(lst.category)
+        assert lst.list_price == least == shop.active_offer_tokens()[0][1]["price"]["amount"]
+        assert shop.private_price(shop.active_offer_tokens()[0][1], 40.0) == least
     run(scenario)
 
 

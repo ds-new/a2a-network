@@ -29,7 +29,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from ..llm import extract_json
-from ..skills.market import telling_words
+from ..skills.wording import points_asked, points_had
 from .claude_api import Ask, MessagesAPI, misfit
 
 
@@ -111,8 +111,8 @@ class MockLLM:
         """By a word they have in common: it cannot read either."""
         out = []
         for r in obs["requests"]:
-            words = telling_words(r["asks"])
-            same = [o["id"] for o in obs["offers"] if o["category"] == r["category"] and words & telling_words(f"{o['title']} {o.get('text', '')}")]
+            words = points_asked(r["asks"])
+            same = [o["id"] for o in obs["offers"] if o["category"] == r["category"] and words & points_had(f"{o['title']} {o.get('text', '')}")]
             out.append({"id": r["id"], "why": "a word in common", "fits": same, "open": []})
         return {"requests": out, "steers": []}
 

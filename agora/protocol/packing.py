@@ -19,11 +19,11 @@ import zlib
 
 import numpy as np
 
-HASHES, BITS_EACH = 7, 10            # one in 120 is taken for known
+HASHES, BITS_EACH = 7, 10            # one in 120 is taken for known ...
+LEAST_BYTES = 128                    # ... and of a few dozen names hardly ever one
 MOST_BYTES = 200_000                 # of a sieve, a pack: what is larger is not read
 MOST_UNPACKED = 6_000_000            # ... and of what comes out of a pack, in all
 MOST_IN_ONE = 256 * 1024             # characters in one object
-_TOKEN = re.compile(r"eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{86}")
 _QUOTED = re.compile("\x01([0-9]{1,6})\x02")
 
 
@@ -39,7 +39,7 @@ def _holes(names: np.ndarray, salt: int, bits: int) -> np.ndarray:
 def sieve(names: bytes, salt: int) -> dict:
     """``names``: eight bytes each, one after the other."""
     x = np.frombuffer(names, dtype="<u8")
-    size = max(8, (len(x) * BITS_EACH + 7) // 8)
+    size = max(LEAST_BYTES, (len(x) * BITS_EACH + 7) // 8)
     bits = np.zeros(size * 8, dtype=np.uint8)
     if len(x):
         bits[_holes(x, salt, size * 8).ravel()] = 1
@@ -99,8 +99,13 @@ def pack(tokens: list[str]) -> str:
                 h, b, s = _part(head), _part(body), _part(sig)
                 text = b.decode("utf-8")
                 if len(s) == 64 and (_whole(h), _whole(b), _whole(s)) == (head, body, sig) and b"\n" not in h and not re.search("[\x00-\x1f]", text):
-                    text = _TOKEN.sub(lambda m: m.group() if (n := take_apart(m.group())) is None else f"\x01{n}\x02", text)
-                    texts.append(h.decode("utf-8") + "\n" + text)
+                    # (what it quotes stands in it as a text of its own, between two quotation marks. The text is a stranger's, and looked
+                    # through at every exchange: so no pattern that would have to try again from every one of its letters)
+                    parts = text.split('"')
+                    for i, x in enumerate(parts):
+                        if x.startswith("eyJ") and x.count(".") == 2 and (n := take_apart(x)) is not None:
+                            parts[i] = f"\x01{n}\x02"
+                    texts.append(h.decode("utf-8") + "\n" + '"'.join(parts))
                     signatures.append(s)
                     index[token] = len(texts) - 1
             except ValueError:

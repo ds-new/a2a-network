@@ -12,7 +12,6 @@ A2A carries these tokens in ``data`` parts:
 from __future__ import annotations
 
 import math
-from functools import lru_cache
 from typing import Any
 
 from .. import clock, ids
@@ -319,6 +318,7 @@ def verify_offer(token: str) -> dict:
 # what may change about an article while it stays the same article: its price, how much there is, for how long, on what terms
 TERMS = frozenset({"offerId", "price", "inventory", "createdAt", "expiresAt", "referral", "producerUrl", "for", "insteadOf"})
 _articles: dict[str, str | None] = {}
+_wordings: dict[str, str] = {}
 
 
 def referrers(endorsers: list[str], offer: dict) -> list[str]:
@@ -351,12 +351,13 @@ def article(offer: dict) -> str | None:
 
 def wording(offer: dict) -> str:
     """What an offer says about the thing, whatever it costs today and whoever sells it: a hash of its text."""
-    return _wording(offer["title"], offer.get("description", ""), offer.get("teaser", ""), tuple(offer.get("tags", ())))
-
-
-@lru_cache(maxsize=20_000)
-def _wording(*text) -> str:
-    return content_id(list(text))
+    oid = offer["offerId"]
+    if oid not in _wordings:
+        if len(_wordings) >= 20_000:
+            for old in list(_wordings)[:5_000]:
+                del _wordings[old]
+        _wordings[oid] = content_id([offer["title"], offer.get("description", ""), offer.get("teaser", ""), *offer.get("tags", ())])
+    return _wordings[oid]
 
 
 # --------------------------------------------------------------------------- #

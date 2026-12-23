@@ -260,7 +260,7 @@ def test_what_another_agent_says_it_wants_is_read_with_care():
     assert read_want({"topics": "*"})[0] is None
     assert read_want({"topics": ["a", 3, "x" * 999], "kinds": ["offer", "secrets"]}) == (frozenset({"a"}), frozenset({"offer"}))
     assert read_floors({"since": [["a", "offer", 5], ["a", "offer"], "x", ["b", 3, 4]]}) == {("a", "offer"): 5.0}
-    assert read_shares({"shares": [["a", 2, 3], ["b", 0, 0], ["c", 99, 1], ["d", True, 0], "x", ["e", 1]]}) == {"a": (2, 3)} and read_shares({"shares": 7}) == read_shares(None) == {}
+    assert read_shares({"shares": [["a", "sellers", 2, 3], ["b", "sellers", 0, 0], ["c", "buyers", 99, 1], ["d", "buyers", True, 0], "x", ["e", 1]]}) == {("a", "sellers"): (2, 3)} and read_shares({"shares": 7}) == read_shares(None) == {}
     for junk in ({"have": "%%%"}, {}, {"have": None}, {"sieve": 5}, {"sieve": {"salt": "x", "bits": "AAAA"}}, {"sieve": {"salt": 1, "bits": ""}}, {"sieve": {"salt": -1, "bits": "AAAA"}}):
         assert not Known(junk).among([b"12345678"]).any()
 

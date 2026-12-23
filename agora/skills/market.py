@@ -8,9 +8,7 @@ Sell drive:  demand_scan
 from __future__ import annotations
 
 import asyncio
-import re
 from collections import Counter, defaultdict
-from functools import lru_cache
 
 from .. import clock
 from ..mind.reading import FITS, NO, OPEN
@@ -19,64 +17,26 @@ from ..protocol.records import sign_instruction, verify_settlement
 from ..protocol.schema import INFORMATION, PHYSICAL, card_price_cap, endorsement_chain, verify_offer
 from ..protocol.store import topic
 from ..ranking.pipeline import Candidate
-from ..ranking.retrieval import offer_text, text_vector
+from ..ranking.retrieval import text_vector
+from .wording import asks_more, same_name, says_it_all, share_of_words
 
 # ------------------------------------------------------------------ consumer
 
-# words a request is full of and that say nothing about what is wanted
-_PLAIN = frozenset("a about again also an and another any anything are around as at be below best big buy can cheap could couple dollar dollars euro euros few find for from "
-                   "get good have help high i im in is it just kg least less like looking low make max maximum maybe me ml more most my need needs new nice of off on one or "
-                   "order other our please quality really same set sgd should small so some something still than thank thanks that the them this to under up usd very want wants "
-                   "we which will with would you your".split())
-_PLAIN_CJK = frozenset("个一些的了我你要想买需给和与在有是请找帮点份件块元以内下最好新款只也可能用来去不贵吗呢这那及或再又谢先就很多少")
-_LATIN, _CJK = re.compile(r"[a-z][a-z0-9]+"), re.compile(r"[\u4e00-\u9fff]+")
-
-
-@lru_cache(maxsize=20_000)
-def telling_words(text: str) -> frozenset[str]:
-    """The words of a text that say what a thing is: Latin words without their plural, Chinese in pairs of
-    characters, without numbers and without the words every request has."""
-    low = text.lower()
-    out = {w[:-1] if len(w) > 3 and w.endswith("s") else w for w in _LATIN.findall(low) if w not in _PLAIN}
-    for run in _CJK.findall(low):
-        out |= {run[i:i + 2] for i in range(len(run) - 1) if not set(run[i:i + 2]) & _PLAIN_CJK}
-    return frozenset(out)
-
-
-def share_of_words(text: str, category: str, offer: dict) -> float:
-    """What share of the telling words of a request (beyond its category) the offer has too. 1 if it has none:
-    "coffee" in the category coffee is any coffee; "jasmine tea" in the category tea is not oolong."""
-    wanted = telling_words(text) - telling_words(category.replace(":", " ").replace("-", " "))
-    return len(wanted & telling_words(offer_text(offer))) / len(wanted) if wanted else 1.0
-
-
-ENOUGH_WORDS = 1 / 3   # of a request's telling words, for an offer to be worth showing to who asked
-_NUMBER = re.compile(r"[0-9]+(?:[.,][0-9]+)?")
-_NOT = re.compile(r"\b(?:no|not|non|never|without|except|but|nor|neither)\b|n't\b|不(?!锈)|没|无(?!线)|(?<!特)别|除|非(?!洲)", re.I)
-
-
 def words_found(need, offer: dict) -> float:
-    return share_of_words(need.text, need.category, offer)
-
-
-def says_it_all(need, offer: dict) -> bool:
-    """Every telling word of the request is in the offer, and every number (but for the price limit and how many). Only then is it bought
-    by words alone: with a third of them, an agent that cannot read bought something else for four requests in ten (agora/sim/words.py).
-    And there is no "not" in the request, which by its words is the same as its opposite."""
-    if words_found(need, offer) < 1.0 or _NOT.search(need.text):
-        return False
-    asked = {float(x.replace(",", ".")) for x in _NUMBER.findall(need.text)} - {float(need.max_price), float(need.quantity)}
-    return not asked or asked <= {float(x.replace(",", ".")) for x in _NUMBER.findall(offer_text(offer))}
-
-
-def asks_more(text: str, category: str) -> bool:
-    """Does a request say more than which category it is about?"""
-    return bool(telling_words(text) - telling_words(category.replace(":", " ").replace("-", " ")))
+    return share_of_words(need.text, need.category, offer, need.max_price, need.quantity)
 
 
 def says_more(need) -> bool:
-    """... and is it for somebody's own use? (What an agent orders for its own production is of a category, and that is all.)"""
-    return need.purpose == "use" and asks_more(need.text, need.category)
+    """Does it say more than which category it is about, and is it for somebody's own use? (What an agent orders for its own production goes
+    by its trade name.)"""
+    return need.purpose == "use" and asks_more(need.text, need.category, need.max_price, need.quantity)
+
+
+def is_it(need, offer: dict) -> bool:
+    """By its words alone, is an offer of the right category so surely what was asked for that it can be bought? See agora/skills/wording.py."""
+    if need.purpose == "use":
+        return not says_more(need) or same_name(need.text, offer["title"], need.max_price, need.quantity)
+    return says_it_all(need.text, need.category, offer, need.max_price, need.quantity)
 
 
 def could_be(agent, item: Candidate, need) -> bool:
@@ -105,8 +65,12 @@ def need_fit(agent, item: Candidate, need) -> float:
     said = agent.memory.reading(need.need_id, o)
     if said == NO or (said is None and agent.text_reader is not None and agent.text_reader.counts and says_more(need)):
         return 0.0                      # read, and it is something else; or it has not been read yet
-    sim = float(agent.text_vec(item.offer_id, o) @ text_vector(need.text)) if said is None else 1.0
-    fit = 0.6 + 0.4 * min(1.0, 2 * sim)
+    if said == OPEN:
+        fit = 0.5
+    elif said is None and agent.profile.exact_words and not is_it(need, o):
+        fit = 0.26 + 0.24 * words_found(need, o)        # the right kind of thing, and nobody knows more than that: shown, what has more of the words first
+    else:
+        fit = 1.0 if said == FITS else 0.6 + 0.4 * min(1.0, 2 * float(agent.text_vec(item.offer_id, o) @ text_vector(need.text)))
     price = o["price"]["amount"]
     if price > need.max_price and not agent.haggle:     # the price on the label is the price
         return 0.0
@@ -114,8 +78,6 @@ def need_fit(agent, item: Candidate, need) -> float:
         fit *= 0.4
     elif price > need.max_price:        # may come down in negotiation
         fit *= 0.85
-    if said == OPEN or (said != FITS and agent.profile.exact_words and not says_it_all(need, o)):
-        fit = min(0.6 * fit, 0.5)       # the right kind of thing, and by its words not (or not surely) what was asked for
     return round(fit, 3)
 
 
@@ -237,17 +199,25 @@ def _sellers_known(agent, need) -> int:
     return len(known - {agent.did} - set(agent.blocked))
 
 
+def _here_already(agent, need) -> bool:
+    """Is there something in the agent's own store that would do?"""
+    here = (Candidate(oid, tok, p, "search") for oid, (tok, p) in agent.store.offers.items() if p["category"] == need.category and p["expiresAt"] >= clock.now())
+    return any(could_be(agent, it, need) and need_fit(agent, it, need) >= NEED_FIT_MIN for it in here)
+
+
 async def find_sellers(agent, need, enough: int = 3) -> int:
-    """Ask a few agents that carry this topic what is on offer, if hardly any seller of it is known here.
-    What they hold on it (offers and capability cards, each signed by its author) goes into the store, for
-    the other skills to use. Returns how many objects were new."""
-    if _sellers_known(agent, need) >= enough or agent.asked_around.get(need.category) == clock.now():
+    """Ask a few agents that carry this topic what is on offer, if hardly any seller of it is known here; or if there is so much on it that
+    this agent carries only a share, and nothing of that would do. What they hold on it that comes closest to the need (offers and capability
+    cards, each signed by its author) goes into the store, for the other skills to use. Returns how many objects were new."""
+    topics = {topic(need.category, True)} if need.purpose == "input" else {topic(need.category), topic(need.category, True)}
+    if agent.asked_around.get(need.category) == clock.now():
+        return 0
+    if _sellers_known(agent, need) >= enough and (not any((t, "sellers") in agent.store.shares for t in topics) or _here_already(agent, need)):
         return 0
     agent.asked_around[need.category] = clock.now()   # once per tick and category, whatever comes of it
     if len(agent.asked_around) > 200:
         del agent.asked_around[next(iter(agent.asked_around))]
-    return await agent.find({topic(need.category, True)} if need.purpose == "input" else
-                            {topic(need.category), topic(need.category, True)})
+    return await agent.find(topics, like=need.text)
 
 
 async def _all_answers(agent, calls: dict[str, tuple[str, dict]]) -> list[tuple[str, dict]]:
@@ -468,8 +438,8 @@ def consumer_base_skills() -> list[Skill]:
         Skill("search_local", "Search verified offers the agent already knows (from gossip) for a need, for the "
               "principal's interests, or with explore=true in categories the principal never mentioned.",
               {"need": "need id or null", "k": "max results", "explore": "bool"}, search_local),
-        Skill("find_sellers", "Ask agents that carry this category what is on offer in it, when hardly any seller of "
-              "it is known here; stores what they hold.", {"need": "need id"}, find_sellers, asks=True),
+        Skill("find_sellers", "Ask agents that carry this category what is on offer in it that is like what a need asks for, when hardly any "
+              "seller of it is known here, or too many to carry them all; stores what they hold.", {"need": "need id"}, find_sellers, asks=True),
         Skill("ask_peers", "Ask friends' agents over A2A what they know that satisfies a need.",
               {"need": "need id"}, ask_peers, asks=True),
         Skill("query_producers", "Ask producers that make this category over A2A for matching offers; finds them "

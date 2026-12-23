@@ -50,6 +50,11 @@ _LIST = {"type": "array", "items": {"type": "string"}}
 SCHEMA = _record(requests={"type": "array", "items": _record(id={"type": "string"}, why={"type": "string"}, fits=_LIST, open=_LIST)}, steers=_LIST)
 
 
+def _names(x) -> list[str]:
+    """The ids in a list a model has written, which can hold anything."""
+    return [i for i in x if isinstance(i, str)] if isinstance(x, list) else []
+
+
 class Reader:
     """One agent's access to a model that reads. ``looks_on``: what it makes of the texts is written to ``log`` and changes nothing."""
 
@@ -72,20 +77,20 @@ class Reader:
         return self.answering and not self.looks_on
 
     def _may_call(self, for_others: bool = False) -> bool:
-        """``for_others``: to read what strangers ask for. They can have half of the day's questions at most, or somebody who invents
-        requests could use them all up, and then nothing is read for our own principal."""
-        day = int(clock.now() // 86400)
+        """The day's questions are for the whole day: a quarter of them at once, the rest as the hours go by. So nobody who sends one new text after
+        the other can have them used up by noon; what has come in until the next one is read together. ``for_others``: to read what strangers
+        ask for. That can take half of them at most, or somebody who invents requests could have them all, and nothing is read for our own principal."""
+        if self.calls_per_day is None:
+            return True
+        day, hours = divmod(clock.now(), 86400.0)
         if self._calls[0] != day:
             self._calls, self._for_others = (day, 0), 0
-        return self.calls_per_day is None or (self._calls[1] < self.calls_per_day and (not for_others or self._for_others < (self.calls_per_day + 1) // 2))
-
-    @property
-    def reads_for_others(self) -> bool:
-        """Is there anything left today for what others ask for?"""
-        return self.counts and self._may_call(for_others=True)
+        now = self.calls_per_day * (0.25 + 0.75 * hours / 86400.0)
+        return self._calls[1] < now and (not for_others or self._for_others < now / 2)
 
     def unread(self, agent, needs: list, items: list) -> tuple[list, list]:
-        """The requests and the offers there is something to find out about, the likeliest first; of several that say the same, one."""
+        """The requests and the offers there is something to find out about, the likeliest first (what has most of the words, and rather from somebody who has
+        sold something before); of several that say the same, one."""
         from ..skills.market import could_be, says_more, words_found  # noqa: PLC0415  (which uses this module)
         some, best = [], {}
         for n in needs:
@@ -94,7 +99,8 @@ class Reader:
             for it in items:
                 if could_be(agent, it, n) and agent.memory.reading(n.need_id, it.offer) is None and (n.need_id, wording(it.offer)) not in self._looked_at:
                     says = (n.category, wording(it.offer))
-                    best[says] = (max(words_found(n, it.offer), best.get(says, (0.0, None))[0]), it)
+                    likely = words_found(n, it.offer) + 0.5 * (agent.store.merchant_stats(it.producer)["buyers"] > 0)
+                    best[says] = (max(likely, best.get(says, (0.0, None))[0]), it)
                     some += [n] if n not in some else []
         return some, [it for _, it in sorted(best.values(), key=lambda x: -x[0])][: self.max_items]
 
@@ -105,8 +111,8 @@ class Reader:
         if not items:
             return
         if not self._may_call():
-            self.answering = False
-            agent.metrics.inc("reader_out_of_budget")
+            self.answering = self.calls_per_day != 0        # (if it is never asked, the rules about words are what counts; else this is read a little later)
+            agent.metrics.inc("reader_waits")
             return
         verdicts, whys = await self.judge(agent, [{"id": n.need_id, "text": n.text, "kind": n.kind, "category": n.category, "quantity": n.quantity} for n in needs],
                                           [it.offer for it in items], instead=self._by_words(agent, needs, items) if self.looks_on else None)
@@ -125,16 +131,19 @@ class Reader:
 
     async def read_requests(self, agent, requests: list[dict], offers: list[dict]) -> None:
         """The same from the other side: which of a seller's ``offers`` are what others ask for? What it says is kept in ``agent.answers``."""
-        from ..skills.market import asks_more  # noqa: PLC0415
+        from ..skills.wording import asks_more  # noqa: PLC0415
 
         def new(r: dict, o: dict) -> bool:
             return self._may_answer(r, o) and (r["intentId"], wording(o)) not in agent.answers and (r["intentId"], wording(o)) not in self._looked_at
-        some = [r for r in requests if asks_more(r["text"], r["category"]) and any(new(r, o) for _, o in agent.could_answer(r))][:12]
+        some = [r for r in requests if asks_more(r["text"], r["category"], r["maxPrice"], int(r.get("quantity") or 1)) and any(new(r, o) for _, o in agent.could_answer(r))]
+        if len(some) > 12:              # (more than are read at a time: customers first, and of the others any. If it were the newest, whoever asks most often would always be it)
+            agent.rng.shuffle(some)
+            some = sorted(some, key=lambda r: not agent.knows(r["consumer"]))[:12]
         news = list({wording(o): o for o in offers if any(new(r, o) for r in some)}.values())[: self.max_items]
         if not news:
             return
         if not self._may_call(for_others=True):
-            agent.metrics.inc("reader_out_of_budget")       # (what is asked for from now on is not read today, and so not answered)
+            agent.metrics.inc("reader_waits")
             return
         before = self._calls[1]
         verdicts, _ = await self.judge(agent, [{"id": r["intentId"], "text": r["text"], "kind": r["kind"], "category": r["category"], "quantity": int(r.get("quantity") or 1)}
@@ -191,8 +200,8 @@ class Reader:
             try:
                 said = extract_json(content)
                 if isinstance(said.get("requests"), list) and all(isinstance(r, dict) and isinstance(r.get("fits"), list) for r in said["requests"]):
-                    return {"requests": [{"id": str(r.get("id")), "why": str(r.get("why", "")), "fits": r["fits"], "open": r["open"] if isinstance(r.get("open"), list) else []}
-                                         for r in said["requests"]], "steers": said["steers"] if isinstance(said.get("steers"), list) else []}
+                    return {"requests": [{"id": str(r.get("id"))[:100], "why": str(r.get("why", ""))[:200], "fits": _names(r["fits"]), "open": _names(r.get("open"))} for r in said["requests"]],
+                            "steers": _names(said.get("steers"))}
             except ValueError:
                 pass
             if last or not self._may_call():
@@ -203,7 +212,7 @@ class Reader:
     def _sort_out(self, said: dict, requests: list[dict], offers: list[dict]) -> dict[tuple[str, str], str]:
         """A verdict for every pair that was asked about (a request that is not in the answer has not been read). An offer that tries to
         steer who reads it is not bought on its own word: at best the principal is asked."""
-        known, steers, out = {r["id"]: r for r in said["requests"]}, {x for x in said["steers"] if isinstance(x, str)}, {}
+        known, steers, out = {r["id"]: r for r in said["requests"]}, set(said["steers"]), {}
         for ask in requests:
             for o in offers if (r := known.get(ask["id"])) is not None else ():
                 if self._may_answer(ask, o):

@@ -74,7 +74,7 @@ class UserProfile:
     trade: bool = False                  # buys inputs for its own production (raw materials, datasets)
     use_evidence: bool = True            # look for independent test reports before buying goods for a need
     compare_quotes: bool = True          # negotiate with several sellers for a need before committing to one
-    exact_words: bool = False            # buy for a need only what its words describe; show what is merely close to it
+    exact_words: bool = False            # what a need says beyond its category counts: without a model that reads it, what comes closest is shown, not bought
     region: str | None = None
     kinds: tuple[str, ...] = (PHYSICAL, INFORMATION)
     needs: list[Need] = field(default_factory=list)

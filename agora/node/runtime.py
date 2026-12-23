@@ -57,7 +57,7 @@ from ..mind.trajectory import Trajectories
 from ..protocol.records import sign_instruction
 from ..protocol.schema import INFORMATION, PHYSICAL
 from ..protocol.store import GOSSIP_KINDS
-from ..skills.market import ENOUGH_WORDS, share_of_words
+from ..skills.wording import ENOUGH_WORDS, share_of_words
 from . import store as st
 from .config import Capability, ConfigError, NodeConfig, SellConfig
 from .page import Page, buyers_view, sellers_view

@@ -42,7 +42,8 @@ from agora.node.runtime import Node, Services, serve_app
 from agora.protocol.schema import INFORMATION, PHYSICAL, make_offer, verify_offer
 from agora.ranking.pipeline import Candidate
 from agora.sim.mock_llm import MockLLM
-from agora.skills.market import telling_words, words_found
+from agora.skills.market import words_found
+from agora.skills.wording import points_asked
 from tests.test_hardening import cand, shelf, shop_of
 from tests.test_node import doc
 from tests.test_prosumer import run
@@ -587,7 +588,7 @@ def test_an_answer_that_comes_a_byte_at_a_time_is_not_waited_for(tmp_path):
 def test_a_request_is_met_by_its_words(text, category, title, enough):
     need = Need(text=text, kind=PHYSICAL, category=category, max_price=20.0)
     offer = {"title": title, "description": "", "category": category, "tags": [category]}
-    assert (words_found(need, offer) >= 1 / 3) is enough, telling_words(text)
+    assert (words_found(need, offer) >= 1 / 3) is enough, points_asked(text)
 
 
 def test_what_is_only_close_is_shown_and_not_bought():
@@ -952,7 +953,7 @@ def test_a_node_whose_agent_asks_a_model(tmp_path, monkeypatch):
             # the model goes away: the rules carry on
             server.should_exit = True
             await task
-            alice.agent.profile.add_need(text="oolong tea again", kind=PHYSICAL, category="tea", max_price=20.0)
+            alice.agent.profile.add_need(text="some oolong tea", kind=PHYSICAL, category="tea", max_price=20.0)
             alice.model.client.backoff_s = shop.model.client.backoff_s = 0.0
             for _ in range(3):
                 for n in nodes:

@@ -40,6 +40,7 @@ from ..protocol.schema import (
     is_texts,
 )
 from ..protocol.store import CORE_KINDS, GOSSIP_KINDS, ObjectStore, lot_of
+from ..ranking.retrieval import offer_text, text_vector
 
 log = logging.getLogger("agora.agent")
 Handler = Callable[[RequestContext, dict, TaskHandle], Awaitable[dict | None]]
@@ -87,11 +88,11 @@ def read_floors(want) -> dict[tuple[str, str], float]:
 _same: dict[frozenset, frozenset] = {}
 
 
-def read_shares(want) -> dict[str, tuple[int, int]]:
-    """Topics on which another agent carries only some sellers' things: topic -> (k, what their number ends with)."""
+def read_shares(want) -> dict[tuple[str, str], tuple[int, int]]:
+    """Topics on which another agent carries only some sellers' (or buyers') things: (topic, side) -> (k, what their number ends with). Hostile input."""
     said = want.get("shares") if isinstance(want, dict) else None
-    return {x[0]: (x[1], x[2]) for x in said[:200] if isinstance(x, list) and len(x) == 3 and isinstance(x[0], str)
-            and all(isinstance(v, int) and not isinstance(v, bool) for v in x[1:]) and 0 < x[1] <= 32 and x[2] >= 0} if isinstance(said, list) else {}
+    return {(x[0], x[1]): (x[2], x[3]) for x in said[:400] if isinstance(x, list) and len(x) == 4 and isinstance(x[0], str) and isinstance(x[1], str)
+            and all(isinstance(v, int) and not isinstance(v, bool) for v in x[2:]) and 0 < x[2] <= 32 and x[3] >= 0} if isinstance(said, list) else {}
 
 
 def one_of(s: frozenset) -> frozenset:
@@ -429,7 +430,7 @@ class AgoraAgent:
         topics = self.topics()
         out = {"topics": "*" if topics is None else sorted(topics), "kinds": sorted(self.own_kinds())}
         if self.store.shares:
-            out["shares"] = [[t, k, self.store.lot & ((1 << k) - 1)] for t, k in self.store.shares.items() if topics is None or t in topics]
+            out["shares"] = [[t, of, k, self.store.lot & ((1 << k) - 1)] for (t, of), k in self.store.shares.items() if topics is None or t in topics]
         full = [[t, cls, at] for (t, cls), at in self.store.floors.items() if topics is None or t in topics]
         if full:
             out["since"] = full
@@ -516,8 +517,8 @@ class AgoraAgent:
             p.topics = topics
 
     async def ingest(self, tokens: list[str]) -> int:
-        """Objects this agent asked for or made itself: kept whatever they are about."""
-        return await self._take_in(tokens, None)
+        """Objects this agent asked for or made itself: kept whatever they are about, and whoever's they are."""
+        return await self._take_in(tokens, None, asked=True)
 
     async def take_gossip(self, tokens) -> int:
         """Objects another agent sent along: only what is on our topics, and not more than a message's worth."""
@@ -525,10 +526,10 @@ class AgoraAgent:
         self.metrics.inc("gossip_objects_received", len(tokens))
         return await self._take_in(tokens, self.wanted())
 
-    async def _take_in(self, tokens: list[str], wanted) -> int:
+    async def _take_in(self, tokens: list[str], wanted, asked: bool = False) -> int:
         new = 0
         for t in tokens:
-            res = self.store.add(t, wanted)
+            res = self.store.add(t, wanted, asked)
             if res is not None:
                 new += 1
                 self.on_stored(t)
@@ -605,12 +606,18 @@ class AgoraAgent:
         return reply({"type": "agora.ack"})
 
     async def on_find(self, ctx, data, handle):
-        """Someone looks for what is on offer on a topic: the offers and capability cards we hold on it (public
-        documents, all of them), and peers that carry it."""
+        """Someone looks for what is on offer on a topic: the offers and capability cards we hold on it (public documents, all of them) and they do
+        not, first what comes closest to what they say they are looking for; and peers that carry it."""
         t = data.get("topics")
         t = [x for x in t[:4] if isinstance(x, str)] if isinstance(t, list) else []
         self.metrics.inc("find_answered")
-        found = self.store.missing_from(b"", t, ("offer", "capability"), limit=20, max_chars=120_000)
+        said, first = data.get("like"), None
+        if isinstance(said, str) and said.strip():
+            wish = text_vector(said[:300])
+
+            def first(o) -> float:
+                return round(float(text_vector(offer_text(o.payload)) @ wish), 2) if o.kind == "offer" else 0.0
+        found = self.store.missing_from(Known(data), t, ("offer", "capability"), limit=20, max_chars=120_000, first=first)
         return reply({"type": "agora.found", "peers": self.introductions(frozenset(t), 8), **self._objects(found, data)})
 
     async def on_hello(self, ctx, data, handle):
@@ -681,8 +688,10 @@ class AgoraAgent:
             self.metrics.inc("peers_dropped_invalid")
         return new
 
-    async def find(self, topics: set[str], ask: int = 3) -> int:
-        """Ask a few peers what is on offer on a topic, instead of waiting for it to come round."""
+    async def find(self, topics: set[str], ask: int = 3, like: str = "") -> int:
+        """Ask a few peers what is on offer on a topic, instead of waiting for it to come round. ``like``: what we are looking for, in words."""
+        have, salt = self.store.holdings(topics, ("offer", "capability")), self.net_rng.getrandbits(32)
+        what = {"type": "agora.find", "topics": sorted(topics), "packs": 1, **({"sieve": sieve(have, salt)} if have else {}), **({"like": like[:300]} if like.strip() else {})}
         close = [p for p in self.peers.values() if p.topics is None or p.topics & topics]
         far = [p for p in self.peers.values() if p not in close and p.topics]
         self.net_rng.shuffle(close)
@@ -690,13 +699,13 @@ class AgoraAgent:
 
         async def one(p: Peer) -> dict:
             try:
-                return self.status_data(await self.send(p.rpc_url, {"type": "agora.find", "topics": sorted(topics), "packs": 1}), "agora.found") or {}
+                return self.status_data(await self.send(p.rpc_url, what), "agora.found") or {}
             except Exception:  # noqa: BLE001
                 p.fails += 1
                 return {}
         new = 0
         for d in await asyncio.gather(*(one(p) for p in (close + far)[:ask])):      # (at the same time: it takes as long as the slowest)
-            new += await self._take_in(self._received(d)[:40], lambda kind, on: kind in ("offer", "capability") and not topics.isdisjoint(on))
+            new += await self._take_in(self._received(d)[:20], lambda kind, on: kind in ("offer", "capability") and not topics.isdisjoint(on), asked=True)
             self.hear_of(d.get("peers"))
         self.metrics.inc("finds")
         return new

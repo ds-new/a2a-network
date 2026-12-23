@@ -72,7 +72,8 @@ from ..protocol.schema import (
     wording,
 )
 from ..protocol.store import CORE_KINDS, DEMAND_SIDE, EVIDENCE_KINDS, topic
-from ..skills.market import ENOUGH_WORDS, asks_more, producer_base_skills, share_of_words
+from ..skills.market import producer_base_skills
+from ..skills.wording import ENOUGH_WORDS, asks_more, share_of_words
 from ..skills.x_stack import producer_x_skills
 from .base import AgoraAgent, Peer, Refused, reply
 
@@ -184,6 +185,7 @@ class MerchantAgent(AgoraAgent):
         self.min_margin = min_margin
         self._secret = hashlib.blake2b(self.key.sign(b"agora/margins"), digest_size=32).digest()      # (for what nobody else is to work out)
         self.private_prices = True       # goes lower for one agent alone, where that makes a sale (False: comparison)
+        self.margin_nobody_knows = 0.06  # see lowest_price
         self.info_floor = 0.5            # a copy more costs nothing: how far below the list price one may go for somebody for whom that is too much
         self.ttl_hours = ttl_hours
         self.listings: dict[str, Listing] = {}
@@ -262,21 +264,18 @@ class MerchantAgent(AgoraAgent):
         old = self.input_cost.get(category)     # a moving average, so one cheap or dear lot does not make the price of the goods jump
         self.input_cost[category] = price if old is None else round(0.5 * old + 0.5 * price, 2)
 
-    def private_price(self, offer: dict, most: float | None, to: str) -> float:
-        """At what price would this be news for ``to``, who would pay ``most`` (as their card or their request says)? What everybody can have
+    def private_price(self, offer: dict, most: float | None) -> float:
+        """At what price would this be news for somebody who would pay ``most`` (as their card or their request says)? What everybody can have
         for less than that, their agent knows already. But if it costs more, and we can do it for less: then halfway between what is the
         least for us and what is the most for them, so that both have something of it. Or if there is more of it on our shelf than there
-        should be. Never more than everybody pays.
-        (Halfway would tell them what is the least for us. So we reckon with a little more than that, how much more nobody else can know; it
-        is always the same for one agent and one article, and asking again does not help.)"""
+        should be. Never more than everybody pays."""
         price = offer["price"]["amount"]
         listing = self.listings.get(self.sku_of_offer.get(offer["offerId"], ""))
         if listing is None or price <= 0 or most is None or listing.min_quantity > 1 or not self.private_prices:
             return price
         lowest = self.lowest_price(listing)
         if price > most:
-            extra = int.from_bytes(hashlib.blake2b(f"{listing.sku}/{to}".encode(), key=self._secret, digest_size=4).digest(), "big") / 2 ** 32
-            less = round((lowest * (1 + 0.1 * extra) + most) / 2, 2)
+            less = round((lowest + most) / 2, 2)
         elif self.overstocked(listing.category):
             less = round(max(0.9 * price, lowest), 2)
         else:
@@ -443,7 +442,7 @@ class MerchantAgent(AgoraAgent):
             if (listing.category != category or listing.kind != PHYSICAL or listing.inventory <= 0
                     or offer["expiresAt"] < clock.now()):
                 continue
-            price = max(self.floor_price(listing), round(listing.list_price * factor, 2))
+            price = max(self.lowest_price(listing), round(listing.list_price * factor, 2))
             if price < listing.list_price - 0.005:
                 listing.list_price = price
                 await self.publish(listing)
@@ -467,7 +466,7 @@ class MerchantAgent(AgoraAgent):
         live = [p for _, p in self.active_offer_tokens() if p["category"] == category]
         for it in ((self.last_demand or {}).get(category) or {}).get("intents", ()):
             text = str(it.get("text", ""))
-            if not any(share_of_words(text, category, p) >= ENOUGH_WORDS for p in live):
+            if not any(share_of_words(text, category, p, it.get("maxPrice"), it.get("quantity")) >= ENOUGH_WORDS for p in live):
                 return text
         return None
 
@@ -569,7 +568,7 @@ class MerchantAgent(AgoraAgent):
         self._answering += 1
         try:
             tok, p = found
-            less, public = self.private_price(p, payload["maxPrice"], payload["consumer"]), None
+            less, public = self.private_price(p, payload["maxPrice"]), None
             if less < p["price"]["amount"]:
                 self.proposed.add((payload["consumer"], p["offerId"]))
                 public, (tok, p) = tok, self.private_offer(p, payload["consumer"], less)
@@ -593,7 +592,11 @@ class MerchantAgent(AgoraAgent):
         return out
 
     def lowest_price(self, listing: Listing) -> float:
-        return self.floor_price(listing) if listing.kind == PHYSICAL else round(self.info_floor * listing.list_price, 2)
+        """The least we take for it, from anybody: what is the least for us, and a little more. How much more nobody else can work out,
+        and it is the same for all we have of a category, however often they ask and under however many names. So asking does not tell them."""
+        least = self.floor_price(listing) if listing.kind == PHYSICAL else self.info_floor * listing.list_price
+        extra = int.from_bytes(hashlib.blake2b(listing.category.encode(), key=self._secret, digest_size=4).digest(), "big") / 2 ** 32
+        return min(listing.list_price, round(least * (1 + self.margin_nobody_knows * extra), 2))
 
     async def read_requests(self) -> None:
         """With a model that reads: find out, once for each of them, which of what we have is what is asked for."""
@@ -609,14 +612,12 @@ class MerchantAgent(AgoraAgent):
     def answer_to(self, request: dict) -> tuple[str, dict] | None:
         """The offer of ours that a request asks for, if there is one: by what a model made of the words, else the one that has most of them
         (and enough, if there is a choice of what to have: then the right thing can be got for them)."""
-        mine, reader = self.could_answer(request), self.text_reader
-        if reader is not None and reader.counts and asks_more(request["text"], request["category"]):
+        mine, reader, asks = self.could_answer(request), self.text_reader, (request["text"], request["category"])
+        limits = request["maxPrice"], int(request.get("quantity") or 1)
+        if reader is not None and reader.counts and asks_more(*asks, *limits):
             said = {p["offerId"]: self.answers.get((request["intentId"], wording(p))) for _, p in mine}
-            best = next((x for what in ("fits", "open") for x in mine if said[x[1]["offerId"]] == what), None)
-            mine = [x for x in mine if said[x[1]["offerId"]] is None]
-            if best is not None or not mine or reader.reads_for_others:         # (else no more is read today: words have to do)
-                return best
-        share = {p["offerId"]: share_of_words(request["text"], request["category"], p) for _, p in mine}
+            return next((x for what in ("fits", "open") for x in mine if said[x[1]["offerId"]] == what), None)       # (what has not been read yet will be)
+        share = {p["offerId"]: share_of_words(*asks, p, *limits) for _, p in mine}
         mine = [x for x in mine if share[x[1]["offerId"]] >= ENOUGH_WORDS] if self.makes_to_wish else mine
         return max(mine, key=lambda x: share[x[1]["offerId"]], default=None)
 
@@ -727,11 +728,9 @@ class MerchantAgent(AgoraAgent):
         if escrow is None:
             await handle.reject(reply({"type": "agora.error", "error": "no mutually trusted escrow"}))
             return None
-        # the last price is the floor plus a margin only this agent knows: a buyer (or a competitor posing
-        # as one) that bargains to the end does not learn the seller's cost
+        # (a buyer, or a competitor posing as one, that bargains to the end learns our last price, and not what the thing costs us)
         asks = min(listing.list_price, offer["price"]["amount"]) if offer.get("for") else listing.list_price
-        floor = min(asks, round(self.floor_price(listing) * (1 + self.rng.uniform(0.0, 0.04)), 2))
-        policy = SellerPolicy(list_price=asks, floor_price=floor,
+        policy = SellerPolicy(list_price=asks, floor_price=min(asks, self.lowest_price(listing)),
                               max_rounds=4, beta=0.8 if listing.inventory < 10 else 1.3)
         neg = {"offer": offer, "listing": listing, "buyer": buyer, "qty": qty, "region": region,
                "chain": chain, "escrow": escrow, "policy": policy, "round": 0, "at": clock.now(), "accepted": None}
@@ -1357,7 +1356,7 @@ class MerchantAgent(AgoraAgent):
             return []
         items, text = [], str(need.get("text") or "")
         for tok, p in self.active_offer_tokens():
-            if self.makes_to_wish and share_of_words(text, str(cat), p) < ENOUGH_WORDS:
+            if self.makes_to_wish and share_of_words(text, str(cat), p, max_price, qty) < ENOUGH_WORDS:
                 continue   # the right kind of thing, and not what they asked for: we can make that
             if p["category"] == cat and p["kind"] == kind and p["price"]["amount"] <= 1.15 * max_price \
                     and (kind != PHYSICAL or region in p["shipping"]["regions"]) and p.get("minQuantity", 1) <= qty \

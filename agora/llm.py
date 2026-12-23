@@ -53,6 +53,7 @@ DEFAULT_KEYWORDS = {
     "travel": ["kyoto", "rail", "trek", "travel", "旅行", "旅游"],
 }
 INFO_CATEGORIES = {"ai", "markets", "science", "sports", "cooking", "travel"}
+_DECODER = json.JSONDecoder()
 _PRICE = re.compile(r"(?:\$|¥|￥|usd\s*)?\s*(\d+(?:\.\d+)?)\s*(?:元|块|usd|dollars|\$)?", re.I)
 
 
@@ -67,38 +68,40 @@ def llm_config() -> dict | None:
         return None
     return {"provider": "anthropic" if claude else "openai", "base_url": (base or CLAUDE["base_url"]).rstrip("/"),
             "model": env("AGORA_LLM_MODEL") or (CLAUDE["model"] if claude else "default"),
-            "api_key": env("AGORA_LLM_API_KEY") or (env(CLAUDE["key"], "") if claude else ""),
+            "api_key": tidy_key(env("AGORA_LLM_API_KEY") or (env(CLAUDE["key"], "") if claude else "")),
             "json": env("AGORA_LLM_JSON") or (CLAUDE["json"] if claude else "off"),
             "effort": env("AGORA_LLM_EFFORT") or CLAUDE["effort"], "concurrency": int(env("AGORA_LLM_CONCURRENCY", "8"))}
 
 
+MOST_SAID = 200_000          # characters of an answer that are looked at: the last ones (what it thinks comes first)
+
+
 def extract_json(text: str) -> Any:
-    """Pull the first JSON object out of a model reply (tolerates <think> blocks and code fences)."""
-    text = re.sub(r"<think>.*?</think>", "", text, flags=re.S)
-    text = re.sub(r"```(?:json)?", "", text)
-    start = text.find("{")
-    while start != -1:
-        depth, in_str, esc = 0, False, False
-        for i in range(start, len(text)):
-            ch = text[i]
-            if in_str:
-                esc = (ch == "\\") and not esc
-                if ch == '"' and not esc:
-                    in_str = False
-                continue
-            if ch == '"':
-                in_str = True
-            elif ch == "{":
-                depth += 1
-            elif ch == "}":
-                depth -= 1
-                if depth == 0:
-                    try:
-                        return json.loads(text[start:i + 1])
-                    except json.JSONDecodeError:
-                        break
-        start = text.find("{", start + 1)
+    """The first JSON object in a model's answer (it may think aloud first, and may put it in a code block). ValueError if there is none.
+    Whatever a server sends, this takes no longer than reading it a few times, and raises nothing else."""
+    if not isinstance(text, str):
+        raise ValueError("the model's answer is not a text")
+    text = text[-MOST_SAID:]
+    if (end := text.rfind("</think>")) != -1:
+        text = text[end:]
+    start, tried = text.find("{"), 0
+    while start != -1 and tried < 100:
+        try:
+            return _DECODER.raw_decode(text, start)[0]
+        except RecursionError:
+            break
+        except ValueError:
+            start, tried = text.find("{", start + 1), tried + 1
     raise ValueError("no JSON object in model output")
+
+
+def tidy_key(key: str) -> str:
+    """A key as it is sent: a line end or a space that came along when it was copied out of a file is no part of it. What cannot be sent in a header at all is
+    said here, without repeating it, or it would be said (and kept) with every question."""
+    key = key.strip()
+    if any(not "!" <= c <= "~" for c in key):
+        raise ValueError("the API key has characters in it that no key has (a line end, a space, a letter with an accent): was something else copied along?")
+    return key
 
 
 class LLMUnavailable(RuntimeError):
@@ -188,7 +191,7 @@ class LLMClient:
                  trip_after: int = 5, rest_s: float = 60.0, backoff_s: float = 0.5):
         """``trip_after`` failed requests in a row, and nobody asks for ``rest_s`` seconds; then one request finds
         out whether it is back."""
-        self.cfg, self.http, self.timeout, self.retries = cfg, http, timeout, retries
+        self.cfg, self.http, self.timeout, self.retries = {**cfg, "api_key": tidy_key(cfg.get("api_key") or "")}, http, timeout, retries
         self.speaks = SPEAKS[cfg.get("provider") or "openai"]
         self.max_tokens = max_tokens or cfg.get("max_tokens") or (CLAUDE["max_tokens"] if self.speaks is ClaudeMessages else 1500)
         self.trip_after, self.rest_s, self.backoff_s = trip_after, rest_s, backoff_s
@@ -222,14 +225,14 @@ class LLMClient:
                 try:
                     resp = await self._post(messages, temperature, schema, timeout or self.timeout)
                 except (httpx.HTTPError, OSError) as exc:
-                    why, there = f"{type(exc).__name__}: {exc}", False
+                    why, there = self._without_key(f"{type(exc).__name__}: {exc}"), False
                 else:
                     if resp.status_code < 300:
                         got = self._read(resp)
                         if got.text is not None:
                             self.failures = 0
                             self.seconds = [*self.seconds[-999:], time.monotonic() - t0]
-                            return got.text
+                            return got.text[-MOST_SAID:]
                         why, there, wait = got.why, got.there, 0.0 if got.there else wait
                         if not got.again:
                             break
@@ -243,12 +246,10 @@ class LLMClient:
                         after = resp.headers.get("retry-after", "")
                         wait = min(15.0, float(after)) if after.replace(".", "", 1).isdigit() else wait
                     else:   # wrong key, wrong model, a prompt that is too long, no money left: asking again does not help
-                        why = f"HTTP {resp.status_code}: {resp.text[:2000]}"
+                        why = f"HTTP {resp.status_code}: {self._without_key(resp.text[:100_000])}"
                         break
                 if attempt < self.retries and wait:
                     await asyncio.sleep(wait)
-            if self.cfg.get("api_key"):       # some servers quote it, and what is said here is kept and shown to the model
-                why = why.replace(self.cfg["api_key"], "[key]")
             if there:                         # the service is there; it is this question that it has no answer to
                 self.failures = 0
                 self.stats["declined"] += 1
@@ -260,6 +261,11 @@ class LLMClient:
                 self.failures = self.trip_after - 1     # after the rest, one more failure is enough
                 self.stats["outages"] += 1
             raise LLMUnavailable(why[:250])
+
+    def _without_key(self, why: str) -> str:
+        """Some servers quote the key, and what is said about a failure is kept, and shown to the model. (Before anything is cut off: half a key is half a secret.)"""
+        key = self.cfg["api_key"]
+        return why.replace(key, "[key]").replace(json.dumps(key)[1:-1], "[key]") if key else why
 
     async def _post(self, messages: list[dict], temperature: float, schema: dict | None, timeout: float):
         path, headers, body = self.speaks.request(self.cfg, messages, self.json_mode, schema, temperature, self.max_tokens)
@@ -277,10 +283,12 @@ class LLMClient:
     def _read(self, resp) -> Answer:
         try:
             got, usage = self.speaks.read(resp.json())
-        except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError, RecursionError):
             return Answer(None, "the answer has no message in it", there=False)
+        if got.text is not None and not isinstance(got.text, str):
+            return Answer(None, "the answer is not a text", there=False)
         for k, v in usage.items():
-            self.stats[k] += int(v or 0)
+            self.stats[k] += int(v) if isinstance(v, (int, float)) and 0 <= v < 1e12 else 0
         return got
 
     def summary(self) -> dict:
@@ -295,7 +303,7 @@ _CLIENTS: "weakref.WeakKeyDictionary[Any, dict]" = weakref.WeakKeyDictionary()  
 def shared_client(cfg: dict) -> LLMClient:
     """The one client this process has for an endpoint (per event loop: that is where its queue lives)."""
     mine = _CLIENTS.setdefault(asyncio.get_running_loop(), {})
-    key = (cfg["base_url"], cfg["model"])
+    key = tuple(str(cfg.get(k)) for k in ("provider", "base_url", "model", "effort", "json", "api_key"))       # (somebody else's key is somebody else's bill)
     if key not in mine:
         mine[key] = LLMClient(cfg, timeout=CLAUDE["timeout_s"] if cfg.get("provider") == "anthropic" else 60.0)
     return mine[key]

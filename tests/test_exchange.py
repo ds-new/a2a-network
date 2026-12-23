@@ -12,6 +12,7 @@ import random
 import zlib
 
 import pytest
+from test_hardening import shop_of
 from test_prosumer import run
 from test_store_and_gossip import DAY, card, offer, pair
 
@@ -20,8 +21,8 @@ from agora.agents.base import AgoraAgent, read_shares
 from agora.crypto import KeyPair
 from agora.protocol import packing
 from agora.protocol.packing import Known, pack, sieve, unpack
-from agora.protocol.schema import make_endorsement
-from agora.protocol.store import COVERS_S, SHARES_CHANGE_S, ObjectStore, lot_of, parse
+from agora.protocol.schema import make_endorsement, make_intent, verify_offer
+from agora.protocol.store import COVERS_S, KEEPS_ASKED_S, MOST_ASKED, SHARES_CHANGE_S, SMALLEST_SHARE, ObjectStore, lot_of, parse
 
 
 @pytest.fixture(autouse=True)
@@ -191,6 +192,9 @@ def test_what_both_have_costs_next_to_nothing():
 # ---------------------------------------------------------------------------------- shares of a busy topic
 
 
+COFFEE = ("coffee", "sellers")
+
+
 def busy(s, sellers=400, rounds=1, label="t"):
     """A topic on which more is on offer than the store has room for."""
     for r in range(rounds):
@@ -210,10 +214,10 @@ def test_a_busy_topic_is_shared_and_all_together_have_it_all():
             s.add_many(new)
             s.gc()
         clock.get_clock().advance(SHARES_CHANGE_S + 1)
-    assert all(3 <= s.shares["coffee"] <= 5 for s in stores)                                         # 800 offers in two days: a sixteenth is 50
+    assert all(3 <= s.shares[COFFEE] <= SMALLEST_SHARE for s in stores)                               # 800 offers in two days: a sixteenth is 50
     held = [{a for a in s.offers_by_producer if s.offers_by_producer[a]} for s in stores]
     assert all(s.count("offer") <= 60 for s in stores)
-    assert all(lot_of(a) & ((1 << s.shares["coffee"]) - 1) == s.lot & ((1 << s.shares["coffee"]) - 1) for s, h in zip(stores, held) for a in h)
+    assert all(lot_of(a) & ((1 << s.shares[COFFEE]) - 1) == s.lot & ((1 << s.shares[COFFEE]) - 1) for s, h in zip(stores, held) for a in h)
     assert set().union(*held) == {KeyPair.from_seed(f"seller-{i}").did for i in range(200)}           # nobody's things are nowhere
 
 
@@ -226,17 +230,17 @@ def test_a_share_is_as_large_as_there_is_room_for():
         s.add_many(everything)
         s.gc()
         clock.get_clock().advance(SHARES_CHANGE_S + 1)
-    assert s.shares["coffee"] == 1 and {p["producer"] for _, p in s.offers.values()} == {d for d in (KeyPair.from_seed(f"seller-{i}").did for i in range(100)) if lot_of(d) & 1}
+    assert s.shares[COFFEE] == 1 and {p["producer"] for _, p in s.offers.values()} == {d for d in (KeyPair.from_seed(f"seller-{i}").did for i in range(100)) if lot_of(d) & 1}
 
 
 def test_who_takes_a_share_is_sent_that_share():
     async def scenario(w):
         a, b = pair(w)
         await w.up()
-        await b.ingest([offer(f"s{i}") for i in range(80)])
-        a.store.shares["coffee"], a.store.lot = 2, 1
+        b.store.add_many([offer(f"s{i}") for i in range(80)])
+        a.store.shares[COFFEE], a.store.lot = 2, 1
         said = a._gossip("agora.gossip", None)["want"]
-        assert read_shares(json.loads(json.dumps(said)))["coffee"] == (2, 1)
+        assert read_shares(json.loads(json.dumps(said))) == {COFFEE: (2, 1)}
         got = await a.compare_notes(a.peers[b.did])
         mine = [i for i in range(80) if lot_of(KeyPair.from_seed(f"s{i}").did) & 3 == 1]
         assert got == len(mine) == a.count("gossip_objects_received") and 5 < got < 40                  # nothing is sent only to be dropped
@@ -248,7 +252,7 @@ def test_whom_an_agent_deals_with_is_kept_whatever_its_share():
     s = ObjectStore()
     friend = KeyPair.from_seed("friend").did
     s.known = lambda did: did == friend
-    s.shares["coffee"], s.lot = 3, (lot_of(friend) + 1) % 8
+    s.shares[COFFEE], s.lot = 3, (lot_of(friend) + 1) % 8
     assert s.add(offer("friend")) and s.count("offer") == 1
     others = [f"o{i}" for i in range(40)]
     s.add_many([offer(o) for o in others])
@@ -262,12 +266,12 @@ def test_a_share_grows_again_when_there_is_room():
         busy(s, 150)
         clock.get_clock().advance(SHARES_CHANGE_S + 1)
         s.gc()
-    k = s.shares["coffee"]
+    k = s.shares[COFFEE]
     assert k >= 1
     for _ in range(40):                                        # it has gone quiet
         clock.get_clock().advance(DAY / 2)
         s.gc()
-    assert "coffee" not in s.shares and s.count("offer") == 0
+    assert not s.shares and s.count("offer") == 0
     assert s.add(offer("late")) is not None
 
 
@@ -280,7 +284,142 @@ def test_a_topic_that_is_not_full_is_not_shared():
     assert not s.shares and COVERS_S > SHARES_CHANGE_S
 
 
-@pytest.mark.parametrize("want", [None, {}, {"shares": 3}, {"shares": [[]]}, {"shares": [["coffee", 1]]}, {"shares": [["coffee", 0, 0]]}, {"shares": [["coffee", 99, 0]]},
-                                  {"shares": [["coffee", "1", 0]]}, {"shares": [["coffee", True, 0]]}, {"shares": [["coffee", 1, -1]]}, {"shares": [[3, 1, 0]]}])
+@pytest.mark.parametrize("want", [None, {}, {"shares": 3}, {"shares": [[]]}, {"shares": [["coffee", 1, 0]]}, {"shares": [["coffee", "sellers", 0, 0]]}, {"shares": [["coffee", "sellers", 99, 0]]},
+                                  {"shares": [["coffee", "sellers", "1", 0]]}, {"shares": [["coffee", "sellers", True, 0]]}, {"shares": [["coffee", "sellers", 1, -1]]}, {"shares": [[3, "sellers", 1, 0]]},
+                                  {"shares": [["coffee", 3, 1, 0]]}])
 def test_a_share_that_makes_no_sense_is_no_share(want):
     assert read_shares(want) == {}
+
+
+# ---------------------------------------------------------------------------------- what the sixth verification found about shares
+
+
+def made_for(s, n, bits=8):
+    """Names whose number ends like that of ``s``: anybody can make them, it takes seconds."""
+    out, i = [], 0
+    while len(out) < n:
+        if not (lot_of(KeyPair.from_seed(f"made{i}").did) ^ s.lot) & ((1 << bits) - 1):
+            out.append(f"made{i}")
+        i += 1
+    return out
+
+
+def test_names_made_for_a_share_do_not_make_an_agent_look_away_from_the_rest():
+    """If all that comes is from those who fall to us anyway, half of them is as much: then no share is taken."""
+    s = ObjectStore()
+    s.lot = 77
+    bad, honest = made_for(s, 17), [f"honest{i}" for i in range(60)]
+    known = []
+    for half in range(12):
+        s.add_many([offer(b, title=f"junk {half}/{j}") for b in bad for j in range(15)])
+        for i, h in enumerate(honest):
+            if i % 2 == half % 2:
+                clock.get_clock().advance(600)
+                s.add(offer(h, title=f"beans {half}"))
+        clock.get_clock().advance(SHARES_CHANGE_S + 1 - 30 * 600)
+        s.gc()
+        known.append(len({p["producer"] for _, p in s.offers.values()} & {KeyPair.from_seed(h).did for h in honest}))
+    assert not s.shares and min(known) >= 30             # (as many as before there were shares: those who have said something since the flood came by)
+
+
+def test_a_share_has_a_bottom_and_is_given_back_soon_after_a_flood():
+    s = ObjectStore()
+    s.per_topic["offer"] = 60
+    for r in range(16):                                   # from everywhere, and more than ten times what there is room for
+        s.add_many([offer(f"flood{i}", title=f"thing {r}", ttl=24 * 60) for i in range(400)])
+        clock.get_clock().advance(SHARES_CHANGE_S + 1)
+        s.gc()
+    assert s.shares == {COFFEE: SMALLEST_SHARE}
+    days = 0
+    while s.shares and days < 60:
+        clock.get_clock().advance(DAY)
+        s.add_many([offer(f"honest{i}", title=f"day {days}") for i in range(10)])
+        s.gc()
+        days += 1
+    assert 2 <= days <= 8                                 # (what the flood has left on the shelf is valid for two months)
+    s.add_many([offer(f"honest{i}", title="now") for i in range(10)])
+    assert {KeyPair.from_seed(f"honest{i}").did for i in range(10)} <= {p["producer"] for _, p in s.offers.values()}
+
+
+def test_too_many_sellers_are_no_reason_to_miss_what_people_ask_for():
+    s = ObjectStore()
+    s.per_topic.update(offer=50, intent=500)
+    asks = [make_intent(KeyPair.from_seed(f"buyer{i}"), consumer_url="http://x/a2a", text="beans", kind="physical", category="coffee", max_price=20.0, region="SG", ttl_hours=100) for i in range(120)]
+    s.add_many(asks[:60])
+    for r in range(4):
+        s.add_many([offer(f"seller{i}", title=f"thing {r}") for i in range(150)])
+        clock.get_clock().advance(SHARES_CHANGE_S + 1)
+        s.gc()
+    s.add_many(asks[60:])
+    assert s.shares[COFFEE] >= 1 and ("coffee", "buyers") not in s.shares and s.count("intent") == 120
+
+
+def test_what_an_agent_asks_for_it_keeps_whoevers_it_is_and_however_full_the_shelf():
+    s = ObjectStore()
+    s.per_topic["offer"], s.lot, s.shares[COFFEE] = 40, 0, 3
+    strange = [n for n in (f"x{i}" for i in range(400)) if lot_of(KeyPair.from_seed(n).did) & 7]
+    ours = [n for n in (f"x{i}" for i in range(2000)) if not lot_of(KeyPair.from_seed(n).did) & 7]
+    wish = offer(strange[0], title="the one", ttl=24 * 9)
+    assert s.add(wish) is None and s.count("offer") == 0                                             # it comes by: not in our share
+    assert s.add(wish, asked=True) is not None and s.count("offer") == 1                             # it was asked for (and had been turned away before)
+    clock.get_clock().advance(10)
+    s.add_many([offer(n) for n in ours[:200]])
+    assert s.count("offer") == 41 and s.floors                                                      # the shelf is full, and it is still there
+    mine = offer(ours[0], title="asked for, and ours anyway", ttl=24 * 9)
+    assert s.add(mine, asked=True) is not None
+    clock.get_clock().advance(KEEPS_ASKED_S + 1)
+    s.gc()
+    assert s._asked == {} and s.offers_by_producer.keys() == {KeyPair.from_seed(ours[0]).did}          # two days later there is no more reason for the one, and still one for the other
+    assert s._held["coffee", "offer"] == 1 and not s._uncounted.get(("coffee", "offer"))
+    s.add_many([offer(n, title="new") for n in ours[1:60]])
+    assert s.count("offer") == 40 and KeyPair.from_seed(ours[0]).did not in s.offers_by_producer      # ... until the shelf is full of newer things
+
+
+def test_what_was_asked_for_has_its_limit():
+    s = ObjectStore()
+    s.per_topic["offer"], s.shares[COFFEE] = 40, SMALLEST_SHARE
+    for i in range(MOST_ASKED + 150):
+        s.add(offer(f"n{i}"), asked=True)
+    assert len(s._asked) == MOST_ASKED and s.count("offer") <= MOST_ASKED + 40
+
+
+def test_who_looks_for_something_is_shown_what_comes_closest_and_what_they_do_not_have_yet():
+    async def scenario(w):
+        a, b = pair(w)
+        await w.up()
+        b.store.add_many([offer(f"s{i}", title=f"plain thing {i}") for i in range(120)] + [offer(f"moka{i}", title=f"moka pot no {i}") for i in range(6)] + [offer(f"t{i}", title=f"later thing {i}") for i in range(60)])
+        a.store.shares[COFFEE], a.store.lot = SMALLEST_SHARE, 0
+        assert await a.find({"coffee"}, like="a small moka pot") == 20
+        titles = [p["title"] for _, p in a.store.offers.values()]
+        assert sum("moka" in t for t in titles) == 6 and len(titles) == 20                           # ... of whoever they are, though it carries a sixteenth
+        assert await a.find({"coffee"}, like="a small moka pot") == 20 and a.store.count("offer") == 40  # the next twenty
+        asked = {"type": "agora.find", "topics": ["coffee"], "like": 7, "sieve": "x"}                  # nonsense is no wish
+        assert len(b.status_data(await a.send(b.rpc_url, asked), "agora.found")["objects"]) == 20
+    run(scenario)
+
+
+def test_a_buyer_that_carries_a_share_finds_what_is_not_in_it():
+    """(The verifier's case: a friend had the wanted offer, six rounds of asking brought it, and the store threw it away six times.)"""
+    async def scenario(w):
+        shop, alice, bob = shop_of(w), w.person("alice", ["coffee"], funds=300.0, browse=False), w.person("bob", ["coffee"], funds=300.0, browse=False)
+        await w.up()
+        tok = await shop.produce("coffee")
+        title = verify_offer(tok)["title"]
+        await bob.ingest([tok])
+        alice.store.shares[COFFEE], alice.store.lot = 3, lot_of(shop.did) + 1
+        fill = [n for n in (f"f{i}" for i in range(200)) if not (lot_of(KeyPair.from_seed(n).did) ^ alice.store.lot) & 7][:5]
+        alice.store.add_many([offer(n, title="tea towel") for n in fill])                             # sellers enough, and nothing that would do
+        assert alice.store.add(tok) is None and alice.store.count("offer") == 5
+        need = alice.profile.add_need(text=title, kind="physical", category="coffee", max_price=60.0)
+        alice.profile.exact_words = True
+        alice.peers = {bob.did: alice.peers[bob.did]} if bob.did in alice.peers else {}
+        if not alice.peers:
+            await alice.discover(bob.base_url)
+        for _ in range(3):
+            await alice.step()
+            clock.get_clock().advance(3600)
+        assert alice.count("finds") >= 1 and need.status == "satisfied"
+        found = alice.count("finds")
+        await alice.skills.call(alice, "find_sellers", need=alice.profile.add_need(text="", kind="physical", category="coffee", max_price=60.0))
+        assert alice.count("finds") == found                                                          # what would do is here already: nobody is asked
+    run(scenario)

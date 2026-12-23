@@ -15,9 +15,10 @@ v0.4: a node keeps what is of use to it, and only as long as it is.
   author, per topic, and per kind. Nothing here grows for ever. A full topic keeps its newest objects, so
   agents that carry the same topic end up holding much the same ones, and tell each other from which date on
   they still take more (``floors``).
-* Where more is said on a topic than a full shelf holds for two days, an agent takes a share of it: the sellers (and the buyers) whose
-  number falls to it, half of them, a quarter, and so on (``shares``). Each agent has a number of its own, so what one does not carry
-  another does, and whoever needs more than its share asks (``agora.find``). So what goes to one agent does not grow with the network.
+* Where more is offered on a topic than a full shelf holds for two days, an agent takes a share of it: the sellers whose number falls to it, half
+  of them, a quarter, a sixteenth at the least (``shares``); and the same with buyers and what they ask for, by itself. Each agent has a number of its own, so
+  what one does not carry another does. So what goes to one agent does not grow with the network. Whoever needs something that is not in its share asks
+  for it (``agora.find``), and what an agent has asked for it keeps for two days, whoever's it is and however full the shelf (``asked``).
 * What an escrow says about a seller (``add_record``) can stand in for the settlements themselves: a buyer
   asks for it when it is about to deal with that seller, instead of storing everyone's purchases.
 """
@@ -28,7 +29,7 @@ import hashlib
 import heapq
 import math
 import weakref
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from typing import Callable, Iterable
 
@@ -189,6 +190,13 @@ def parse(token: str, digest: bytes | None = None) -> Parsed | None:
 
 COVERS_S = 48 * 3600.0       # a full topic should reach back at least so far ...
 SHARES_CHANGE_S = 12 * 3600.0       # ... and whether it does is seen some time after the share has been changed
+SMALLEST_SHARE = 4           # one in 2**4. (Everybody can see which sellers fall to an agent, so somebody with many names can crowd its shelf: but not make it look away from the rest)
+KEEPS_ASKED_S, MOST_ASKED = 48 * 3600.0, 400     # how long something is kept because it was asked for, and how much of that
+
+
+def side(cls: str) -> str:
+    """Shares are taken of sellers and of buyers apart: too many offers are no reason to miss what people ask for."""
+    return "buyers" if cls in ("intent", "interest") else "sellers"
 
 
 def _names(holdings: bytes) -> set[bytes]:
@@ -223,9 +231,10 @@ class ObjectStore:
         self._ages: dict[tuple[str, str], list[tuple[float, bytes]]] = defaultdict(list)   # (topic, class) -> heap, oldest first
         self._held: dict[tuple[str, str], int] = defaultdict(int)               # (topic, class) -> how many
         self.floors: dict[tuple[str, str], float] = {}   # full (topic, class) -> objects issued before this are not taken
-        self.shares: dict[str, int] = {}         # topic on which there is too much -> k: one seller in 2**k is carried ...
+        self.shares: dict[tuple[str, str], int] = {}         # (topic, side) on which there is too much -> k: one seller (buyer) in 2**k is carried ...
         self.lot = 0                             # ... those whose number ends like this one
-        self._shared_at: dict[str, float] = {}   # when that was last changed
+        self._shared_at: dict[tuple[str, str], float] = {}   # when that was last changed
+        self._asked: dict[bytes, tuple[float, Parsed]] = {}  # what this agent has asked for -> until when it is kept for that
         self._by_author: dict[tuple[str, str], int] = defaultdict(int)     # (kind, author) -> how many (cards: one)
         self._crowds: dict[tuple[str, str], list] = {}     # ... which ones, oldest first, for those who have sent more than their share
         self._nth = 1 << 40
@@ -243,16 +252,17 @@ class ObjectStore:
         self._max_seen = 60_000
 
     # ------------------------------------------------------------------ intake
-    def add(self, token: str, wanted: Callable[[str, tuple[str, ...]], bool] | None = None) -> tuple[str, dict] | None:
+    def add(self, token: str, wanted: Callable[[str, tuple[str, ...]], bool] | None = None, asked: bool = False) -> tuple[str, dict] | None:
         """Verify and insert; returns (kind, payload) if it was new, else None. ``wanted(kind, topics)``: take
-        it only if this says so (used for what other agents send along without being asked)."""
+        it only if this says so (used for what other agents send along without being asked). ``asked``: this agent has asked for it."""
         if not isinstance(token, str) or len(token) > MAX_TOKEN:
             return None
         digest = SeenGood.digest(token)
-        if digest in self._seen or digest in self._seen_before:
+        if not asked and (digest in self._seen or digest in self._seen_before):
             return None
         obj = parse(token, digest)
         if obj is not None and self._objects.get(obj.name) is obj:
+            self._keep_asked(obj, asked)
             return None
         if obj is None:
             self.refused += 1
@@ -268,7 +278,7 @@ class ObjectStore:
             self.refused += 1
             self._remember(digest)
             return None
-        if self._insert(obj):
+        if self._insert(obj, asked):
             return obj.kind, obj.payload
         self._remember(digest)
         return None
@@ -297,7 +307,7 @@ class ObjectStore:
                 del self._was[k]
         self._was[o.key] = what
 
-    def _insert(self, o: Parsed) -> bool:
+    def _insert(self, o: Parsed, asked: bool = False) -> bool:
         now = clock.now()
         if o.issued > now + 300 or o.name in self._objects or "for" in o.payload:      # (a price for one agent is between two)
             return False
@@ -327,7 +337,7 @@ class ObjectStore:
                 if cur.issued >= o.issued:
                     return False
                 self._remove(cur)
-        mine = self.known(o.author)
+        mine = asked or self.known(o.author)
         cls = o.cls
         topics = [t for t in o.topics if mine or o.issued > self.floors.get((t, cls), 0.0) and (not self.shares or self._falls_to_us(o, t))]
         if not topics:   # older than anything still kept on its topics, or of somebody else's share
@@ -374,39 +384,71 @@ class ObjectStore:
         if math.isfinite(o.expires):
             heapq.heappush(self._expiry, o.end)
         self.version += 1
+        self._keep_asked(o, asked)
         for token in o.embedded:
-            self.add(token)
+            self.add(token, asked=asked)
         self._keep_within_limits(o)
         return o.name in self._objects   # (older than everything kept on a full topic, it went straight out again)
 
-    def _falls_to_us(self, o: Parsed, t: str) -> bool:
-        k = self.shares.get(t, 0)
+    # ------------------------------------------------------------- what this agent has asked for
+    def _keep_asked(self, o: Parsed, asked: bool) -> None:
+        if asked and o.author != self.owner:
+            self._asked.pop(o.gid, None)
+            self._asked[o.gid] = (clock.now() + KEEPS_ASKED_S, o)
+            while len(self._asked) > MOST_ASKED:
+                self._let_go(next(iter(self._asked)))
+
+    def _let_go(self, gid: bytes) -> None:
+        """It is no longer kept because it was asked for. It stays if it would have been taken anyway."""
+        _, o = self._asked.pop(gid)
+        if self._objects.get(o.name) is not o or self.known(o.author):
+            return
+        for t in o.topics:
+            apart = self._uncounted.get((t, o.cls), set())
+            if not self._falls_to_us(o, t) or o.issued <= self.floors.get((t, o.cls), 0.0):
+                self._drop_from_topic(o, t)
+            elif o.gid in apart:
+                apart.discard(o.gid)
+                self._held[(t, o.cls)] += 1
+                heapq.heappush(self._ages[(t, o.cls)], o.age)
+
+    def _stays(self, o: Parsed) -> bool:
+        """Is there a reason to keep this when there is too much?"""
+        return o.gid in self._asked or o.author == self.owner or self.known(o.author)
+
+    # ------------------------------------------------------------- shares
+    def _falls_to_us(self, o: Parsed, t: str, k: int | None = None) -> bool:
+        k = self.shares.get((t, side(o.cls)), 0) if k is None else k
         return not k or o.kind == "label" or not (o.lot ^ self.lot) & ((1 << k) - 1)
 
     def share_out(self, now: float) -> None:
-        """Does more come in on a topic than can be kept for two days? Then take half as many sellers from now on; and twice as many
-        when there is room again. (Once in a while, not at every tick: a change takes its time to show.) With a new share it begins
-        anew what is too old: things of ours that there was no room for before may come back, and only what overflows from now on
-        says that the share is still too large."""
-        fast: dict[str, bool] = {}
-        for (t, cls), since in self.floors.items():
-            if cls != "label" and now - since < COVERS_S:
-                fast[t] = True
-        for t in fast:
-            if now - self._shared_at.get(t, 0.0) >= SHARES_CHANGE_S and self.shares.get(t, 0) < 12:
-                self._take_share(t, self.shares.get(t, 0) + 1, now)
-                for o in [o for o in self._topics[t].values() if not self._falls_to_us(o, t) and not self.known(o.author) and o.author != self.owner]:
-                    self._drop_from_topic(o, t)
-        for t in [t for t in self.shares if t not in fast and now - self._shared_at.get(t, 0.0) >= 4 * SHARES_CHANGE_S]:
-            if all(n < 0.35 * self.per_topic[cls] for (on, cls), n in self._held.items() if on == t and cls != "label"):
-                self._take_share(t, self.shares[t] - 1, now)
+        """Does more come in on a topic than can be kept for two days? Then take half as many sellers (buyers) from now on, if that takes something
+        off: if all that comes is from those who fall to us anyway, it does not. And twice as many when little has come in for two days.
+        (Once in a while, not at every tick: a change takes its time to show.) With a new share it begins anew what is too old: things
+        of ours that there was no room for before may come back, and only what overflows from now on says that the share is still too large."""
+        fast = {(t, side(cls)) for (t, cls), since in self.floors.items() if cls != "label" and now - since < COVERS_S}
+        for at in fast:
+            t, k = at[0], self.shares.get(at, 0) + 1
+            if now - self._shared_at.get(at, 0.0) < SHARES_CHANGE_S or k > SMALLEST_SHARE:
+                continue
+            there = [o for o in self._topics.get(t, {}).values() if o.kind != "label" and side(o.cls) == at[1]]
+            others = [o for o in there if not self._falls_to_us(o, t, k)]
+            if there and len(others) >= len(there) / 4:
+                self._take_share(at, k, now)
+                for o in others:
+                    if not self._stays(o):
+                        self._drop_from_topic(o, t)
+        for at in [at for at in self.shares if at not in fast and now - self._shared_at.get(at, 0.0) >= SHARES_CHANGE_S]:
+            lately = Counter(o.cls for o in self._topics.get(at[0], {}).values() if o.issued > now - COVERS_S)
+            if all(n < 0.35 * self.per_topic[cls] for cls, n in lately.items() if cls != "label" and side(cls) == at[1]):
+                self._take_share(at, self.shares[at] - 1, now)
 
-    def _take_share(self, t: str, k: int, now: float) -> None:
-        self.shares[t], self._shared_at[t] = k, now
+    def _take_share(self, at: tuple[str, str], k: int, now: float) -> None:
+        self.shares[at], self._shared_at[at] = k, now
         if not k:
-            del self.shares[t]
-        for at in [(on, cls) for on, cls in self.floors if on == t and cls != "label"]:
-            del self.floors[at]
+            del self.shares[at]
+        for x in [(t, cls) for t, cls in self.floors if t == at[0] and side(cls) == at[1] and cls != "label"]:
+            del self.floors[x]
         self._seen, self._seen_before = set(), frozenset()      # (what had to go for lack of room is among it, and is welcome again)
 
     def _was_latest(self, what: str, version: tuple[float, str]) -> None:
@@ -418,7 +460,7 @@ class ObjectStore:
 
     def _keep_within_limits(self, newest: Parsed) -> None:
         n, most = self._by_author[newest.by], self.per_author[newest.kind]
-        if n > most and newest.author != self.owner and (n > 10 * most or not self.known(newest.author)):
+        if n > most and newest.author != self.owner and (n > 10 * most or not self.known(newest.author)):       # (also of what was asked for: the newest stay)
             oldest = (min((self._objects[("offer", k)] for k in self.offers_by_producer[newest.author]), key=lambda o: o.issued)
                       if newest.kind == "offer" else self._oldest_of(newest.by))
             self._turn_down(oldest)
@@ -428,7 +470,7 @@ class ObjectStore:
             while self._held[(t, cls)] > self.per_topic[cls] and self._ages[(t, cls)]:
                 issued, gid = heapq.heappop(self._ages[(t, cls)])
                 o = self._topics.get(t, {}).get(gid)
-                if o is None or self.known(o.author):   # gone already, or someone this agent deals with: stays
+                if o is None or self._stays(o):   # gone already, or of someone this agent deals with, or asked for: stays
                     if o is not None:
                         self._held[(t, cls)] -= 1       # does not count towards the limit any more
                         self._uncounted[(t, cls)].add(gid)
@@ -440,7 +482,7 @@ class ObjectStore:
             # invented identities pushes out the flood, not the sellers this agent deals with.
             of_kind = [o for (k, _), o in self._objects.items() if k == newest.kind]
             drop = max(1, len(of_kind) // 20)     # some room at once, so this is not done for every object
-            strangers = [o for o in of_kind if not self.known(o.author)]
+            strangers = [o for o in of_kind if not self._stays(o)]
             for o in (strangers or of_kind)[:drop]:
                 self._turn_down(o)
                 self._remove(o)
@@ -538,6 +580,8 @@ class ObjectStore:
             if o is not None and o.expires < now:
                 self._remove(o)
                 gone += 1
+        for gid in [g for g, (until, o) in self._asked.items() if until < now or self._objects.get(o.name) is not o]:
+            self._let_go(gid)
         self.share_out(now)
         for did in [d for d, by in self.records.items() if all(r["at"] < now - KEEP_EVIDENCE_S for r in by.values())]:
             del self.records[did]
@@ -582,17 +626,20 @@ class ObjectStore:
         return b"".join((names + [o.gid for o in self._of(topics, kinds)])[-limit:])
 
     def missing_from(self, theirs: Known | bytes, topics: Iterable[str] | None, kinds: Iterable[str], *,
-                     limit: int = 150, max_chars: int = 400_000,
-                     floors: dict[tuple[str, str], float] | None = None, shares: dict[str, tuple[int, int]] | None = None) -> list[str]:
+                     limit: int = 150, max_chars: int = 400_000, floors: dict[tuple[str, str], float] | None = None,
+                     shares: dict[tuple[str, str], tuple[int, int]] | None = None, first: Callable[[Parsed], float] | None = None) -> list[str]:
         """What the other side asked for and does not hold, newest first, within a size limit. If there is more than fits, half
         of the room is for the newest and the other half for the smallest: a few big objects, or a steady stream of new
         ones, then cannot keep the rest from getting through. ``floors``: from which date on it still takes objects of a
-        class on a topic (see ``floors``); ``shares``: whose, where it does not take everybody's."""
-        now = clock.now()
+        class on a topic (see ``floors``); ``shares``: whose, where it does not take everybody's. ``first``: what it is looking for, by a number
+        that is the higher the closer something comes to it: then that goes first, and of what is equally close the newest."""
+        now, none = clock.now(), (0, 0)
+
+        def takes(o: Parsed, t: str) -> bool:
+            k, lot = shares.get((t, side(o.cls)), none) if shares and o.kind != "label" else none
+            return o.issued > (floors or {}).get((t, o.cls), 0.0) and not (o.lot ^ lot) & ((1 << k) - 1)
         new = [o for o in self._of(topics, kinds) if o.expires >= now and self._shareable(o)
-               and (not (floors or shares) or any(o.issued > (floors or {}).get((t, o.cls), 0.0) and (
-                   t not in (shares or {}) or o.kind == "label" or not (o.lot ^ shares[t][1]) & ((1 << shares[t][0]) - 1)) for t in o.topics
-                                                  if topics is None or t in topics))]
+               and (not (floors or shares) or any(takes(o, t) for t in o.topics if topics is None or t in topics))]
         if new and theirs:
             named = None if isinstance(theirs, Known) else _names(theirs)
             known = theirs.among([o.gid for o in new]) if named is None else [o.gid in named for o in new]
@@ -603,8 +650,8 @@ class ObjectStore:
         if offers or deals:
             new = [o for o in new if not (o.kind == "offer" and o.key in offers)
                    and not (o.kind == "settlement" and o.payload["escrowId"] in deals)]
-        new.sort(key=lambda o: -o.issued)
-        if len(new) > limit or sum(len(o.token) for o in new) > max_chars:
+        new.sort(key=(lambda o: -o.issued) if first is None else (lambda o: (-first(o), -o.issued)))
+        if first is None and (len(new) > limit or sum(len(o.token) for o in new) > max_chars):
             n, room = 1, max_chars // 2 - len(new[0].token)
             while n < min(limit // 2, len(new)) and room >= len(new[n].token):
                 room -= len(new[n].token)

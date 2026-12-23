@@ -17,7 +17,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from ..agents.social import SocialPrefs
-from ..llm import CLAUDE
+from ..llm import CLAUDE, tidy_key
 from ..protocol.schema import INFORMATION, PHYSICAL
 from ..protocol.social import SEEKING
 
@@ -115,7 +115,7 @@ class BuyConfig:
     info_price_max: float = 5.0
     attention_per_tick: int = 6
     attention_per_day: int | None = None   # default with a human principal: 12
-    exact_words: bool = True               # buy for a need only what has every word and number of it; what is merely close is shown
+    exact_words: bool = True               # without a model, buy for a need only if it says no more than its category; else show what comes closest
     max_quantity: int = 2
     trade: bool = False
     explore: bool = False
@@ -389,6 +389,10 @@ def _model(t: _Table) -> ModelConfig:
     if m.api_key_env and m.api_key_env not in os.environ:
         raise ConfigError(f"{t.path}.api_key_env", f"there is no environment variable {m.api_key_env} (this is the name of one, "
                                                    "the key itself does not belong in this file)")
+    try:
+        tidy_key(os.environ.get(m.api_key_env or "", ""))
+    except ValueError as exc:
+        raise ConfigError(f"{t.path}.api_key_env", f"what is in {m.api_key_env} cannot be a key: {exc}") from None
     t.done()
     return m
 
