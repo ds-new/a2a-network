@@ -10,10 +10,11 @@ What is different: on the first copy sellers went to nobody's door with what eve
 who do not look for themselves (they are in first-copy/, with one of no-browse). On the second, an agent that does not look says so in its interest card, and sellers come to it
 all the same (docs/DESIGN-v0.5.md, 2.5). So this was changed after results had been seen, and the arms that it can touch were run again.
 
-After the runs two files were changed, agora/sim/words.py and agora/sim/run.py: told to use a model (--llm), they now ask it one question first, measure nothing if
-nobody answers, and say how often it did not answer. Nothing here was made in that way: the runs have no model, and the two with Claude went through agora/sim/relay.py.
-  this version  commit a7b1118e253b5b221fb20694bef6d58c18073c86
-                agora/ fingerprint c2f071bb82edd7b681be705c07105815767aecc9270bf0c732e23e5e9ee03337
+After the runs six files were changed, none of them on the way that nodes and markets take by default. agora/sim/words.py, agora/sim/run.py and agora/node/localnet.py: told
+to use a model, they ask it one question first and stop if nobody answers (agora/llm.py puts the question). agora/mind/brain.py: when a model takes all decisions (off by default),
+the names of its actions count whatever their capitals; agora/sim/claude_api.py, the stand-in for the service, lets such names through as the real one does.
+  this version  commit 76f7f477e51ca2d6f53dd93f5c02dc5d4e97f063
+                agora/ fingerprint 0d5b1c2dd946e94f79a74835af2a55b508d7abc9954537cd1401ff0b6cc9c52b
 Four runs were made again on it, and each gives the same report, item by item, but for wall_seconds: full/seed28, platform/seed32, no-buyer-pull/seed27, words/reads/seed27.
 
 Every run:  python -m agora.sim.run --agents 100 --seed <27..36> --out <folder>  and, by folder:
