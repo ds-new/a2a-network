@@ -116,7 +116,7 @@ const WORDS = {
     wrong: "Not as promised", complainDone: "It is on the seller's record now.", library: "Yours to read", people: "People",
     peopleOff: "Your agent does not look for people. To let it, fill in [buy.social] in its configuration.",
     cardSays: "What others see about you: {topics}. {about}", contacts: "In touch", contactsNone: "Nobody yet.", waitingFor: "Asked, and no answer yet: {n}.",
-    block: "Block", invite: "Invite a friend", inviteText: "Give this to one person you know. It works once, for a week.",
+    block: "Block", friends: "Friends: what you tell friends goes to them", endIt: "End it", invite: "Invite a friend", inviteText: "Give this to one person you know. It works once, for a week.",
     join: "Take up an invite", joinText: "Paste what your friend gave you", joinGo: "Connect", joined: "You are connected.", joinFailed: "That did not work. The invite may be used or out of date.",
     selling: "Selling", stock: "In stock: {n}", sold: "{orders} orders, {units} units, {rev} taken in", makeMore: "Make another batch of {cat}", made: "It is on offer now.",
     wanted: "Asked for, and nothing you have is it", wantedFor: "{cat}, up to {n} {cur}{each}, until {when}", each: " each, {q} pieces", haveIt: "I have this", putUp: "Put something on offer", putUpFor: "For the one who asks: {text}",
@@ -155,7 +155,7 @@ const WORDS = {
     wrong: "与承诺不符", complainDone: "已经记入卖家的记录。", library: "买来阅读的", people: "交友",
     peopleOff: "智能体现在不替你找人。需要的话，在配置里填写 [buy.social]。",
     cardSays: "别人能看到的你：{topics}。{about}", contacts: "已认识", contactsNone: "还没有。", waitingFor: "已经问过 {n} 个人，还没有答复。",
-    block: "拉黑", invite: "邀请朋友", inviteText: "把它交给一位你认识的人。只能用一次，一周内有效。",
+    block: "拉黑", friends: "朋友（你点「告诉朋友」，告诉的就是他们）", endIt: "不再来往", invite: "邀请朋友", inviteText: "把它交给一位你认识的人。只能用一次，一周内有效。",
     join: "接受邀请", joinText: "把朋友给你的内容粘贴到这里", joinGo: "建立联系", joined: "已经建立联系。", joinFailed: "没有成功。邀请可能已被使用或已过期。",
     selling: "在卖的", stock: "库存：{n}", sold: "{orders} 单，{units} 件，收入 {rev}", makeMore: "再做一批 {cat}", made: "已经上架。",
     wanted: "有人在找，你这里还没有的", wantedFor: "{cat}，最多 {n} {cur}{each}，{when} 前", each: "（每件），{q} 件", haveIt: "我有", putUp: "上架一样东西", putUpFor: "给提出这条需求的人：{text}",
@@ -309,12 +309,14 @@ function people(p, friends) {
   return room(t("people"), el("p", { class: "soft small" }, t("cardSays", { topics: p.myCard.topics.join(", "), about: p.myCard.about || "" })),
     el("h3", {}, t("contacts")), list(p.contacts.map((c) => el("li", {}, Object.entries(c.details).map(([k, v]) => el("div", {}, k + ": ", el("span", { class: "others" }, v))),
       btn(t("block"), "plain", (b) => act(b, "person", { did: c.did, block: true })))), t("contactsNone"), "tight"),
-    p.waiting ? el("p", { class: "soft small" }, t("waitingFor", { n: p.waiting })) : null, invites(friends));
+    p.waiting ? el("p", { class: "soft small" }, t("waitingFor", { n: p.waiting })) : null, invites(friends.filter((f) => !p.contacts.some((c) => c.did === f.did))));
 }
 let shownInvite = "";
-function invites() {
+function invites(friends) {
   const join = el("textarea", { rows: "2", "aria-label": t("joinText"), placeholder: t("joinText") });
-  return [el("h3", {}, t("invite")), shownInvite ? [el("p", { class: "small" }, t("inviteText")), el("textarea", { rows: "4", readonly: true, "aria-label": t("invite"), onfocus: (e) => e.currentTarget.select() }, shownInvite)]
+  return [friends.length ? [el("h3", {}, t("friends")), list(friends.map((f) => el("li", {}, el("span", { class: "others" }, f.name || f.did.slice(0, 24) + "…"), " ",
+      btn(t("endIt"), "plain", (b) => act(b, "person", { did: f.did, end: true })))), "", "tight")] : null,
+    el("h3", {}, t("invite")), shownInvite ? [el("p", { class: "small" }, t("inviteText")), el("textarea", { rows: "4", readonly: true, "aria-label": t("invite"), onfocus: (e) => e.currentTarget.select() }, shownInvite)]
       : btn(t("invite"), "", async (b) => { b.disabled = true; try { shownInvite = (await call("invite", {})).invite; draw(current); } catch (e) { say(e.message, true); b.disabled = false; } }),
     el("h3", {}, t("join")), join, el("div", { class: "answers" }, btn(t("joinGo"), "", (b) => act(b, "join", { invite: join.value }, (d) => t(d.friends ? "joined" : "joinFailed"))))];
 }

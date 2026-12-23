@@ -475,3 +475,23 @@ def test_waiting_for_the_one_who_finds_out_is_part_of_the_time_that_a_question_m
         took = await asyncio.gather(*(ask() for _ in range(4)))
         assert max(took) < 0.12 + 0.06
     asyncio.run(scenario())
+
+
+def test_an_invite_that_was_cut_short_is_an_invite_that_did_not_work(tmp_path):
+    """Whoever pasted half of it was told: "malformed JWS: not enough values to unpack"."""
+    async def scenario():
+        n = node(tmp_path)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=n.local_app()), base_url="http://127.0.0.1", headers={"Authorization": f"Bearer {n.token}"}) as c:
+            whole = (await c.post("/local/invite", json={})).json()["invite"]
+            for x in (whole[:-40], whole.split(".")[0], "a word", next(iter(n.agent.buyer.store.offers), "x.y.z")):
+                r = await c.post("/local/join", json={"invite": x})
+                assert (r.status_code, r.json()) == (200, {"friends": False})
+            # a friend by invite can be parted from on the page, on a node that looks for nobody, too
+            b, told = n.agent.buyer, []
+            b._push = lambda url, data: told.append((url, data["type"])) or asyncio.sleep(0)
+            b.new_friend("did:key:bea", "http://127.0.0.1:1")
+            assert b.social is None and (await c.post("/local/person", json={"did": "did:key:nobody", "end": True})).status_code == 409
+            assert (await c.post("/local/person", json={"did": "did:key:bea", "end": True})).json() == {"ended": "did:key:bea"} and not b.friends
+            assert told == [("http://127.0.0.1:1", "agora.friend.end")]
+        await n.http.aclose()
+    asyncio.run(scenario())

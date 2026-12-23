@@ -179,10 +179,14 @@ class Page:
         return {"noted": noted}
 
     async def person(self, body: dict) -> dict:
-        b = self.buyer
+        b, did, h = self.buyer, body.get("did"), body.get("request")
+        if body.get("end") is True:
+            if did not in b.friends:
+                raise NoSuchThing("no such friend")
+            await b.unfriend(did)
+            return {"ended": did}
         if b.social is None:
             raise NoSuchThing("this node does not look for people ([buy.social] is not set up)")
-        did, h = body.get("did"), body.get("request")
         if body.get("block") is True and isinstance(did, str):
             await b.unfriend(did, block=True)
             return {"blocked": did}
@@ -203,7 +207,10 @@ class Page:
         token = body.get("invite")
         if not isinstance(token, str) or not token.strip():
             raise ConfigError("body.invite", "expected the text of an invite")
-        return {"friends": await self.buyer.accept_invite("".join(token.split()))}
+        try:
+            return {"friends": await self.buyer.accept_invite("".join(token.split()))}
+        except (ProtocolError, SignatureError):          # (cut short when it was copied, say: for whoever pasted it that is the same as one that has run out)
+            return {"friends": False}
 
     async def taste(self, body: dict) -> dict:
         p, cat = self.buyer.profile, body.get("category")

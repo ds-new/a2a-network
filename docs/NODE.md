@@ -210,7 +210,7 @@ curl -s -H "Authorization: Bearer $TOKEN" $LOCAL/local/need \
 | `POST /local/judge` | 到货：`{escrowId, ok, rating?}` 留下或退回 |
 | `POST /local/complain` | 事后发现不对，记到卖家的记录上 |
 | `POST /local/taste`、`/local/unblock` | 改口味、放回来 |
-| `POST /local/person`、`/local/invite`、`/local/join` | 交友：见或不见、拉黑，发邀请、用邀请 |
+| `POST /local/person`、`/local/invite`、`/local/join` | 交友：见或不见、拉黑，发邀请、用邀请；`{did, end: true}` 是和一个朋友不再来往 |
 | `POST /local/offer` | 卖方按模板再上一批：`{category}`。写上 `title`、`price`（可以再写 `description`、`pieces`；文章写 `content`），就是上架一样配置里没有的东西。`least` 是最低多少肯卖，不写就按 `price`，不还价；`for` 写一条求购的编号，做好了马上告诉那个人，他出不起 `price` 而你肯再低的，就给他一个只给他的价。返回的 `told`：true 告诉他了，null 他现在不在（之后会再试），false 没有告诉谁；`tooDear`：告诉他的价比他愿意出的高 |
 
 ## 8. 本地网络
