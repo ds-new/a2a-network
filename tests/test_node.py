@@ -20,6 +20,7 @@ from pathlib import Path
 import httpx
 import pytest
 import uvicorn
+from starlette.responses import Response
 
 from agora import clock
 from agora.agents.base import Peer
@@ -28,6 +29,7 @@ from agora.agents.infra import BankAgent, EscrowAgent, LabelerAgent, LogisticsAg
 from agora.agents.merchant import MerchantAgent
 from agora.agents.prosumer import ProsumerAgent
 from agora.crypto import KeyPair
+from agora.llm import llm_config
 from agora.node import store as st
 from agora.node.config import ConfigError, load_config, parse_config
 from agora.node.localnet import LocalNet, cast_scaled, format_totals, free_ports, summarize, write_configs
@@ -507,25 +509,33 @@ def test_a_network_in_which_claude_reads_for_you(tmp_path, monkeypatch, capsys):
     with pytest.raises(SystemExit):
         localnet_main(["--dir", str(tmp_path / "none"), "--claude"])
     assert "ANTHROPIC_API_KEY" in capsys.readouterr().err and not (tmp_path / "none").exists()
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-only-a-test-0123456789")
+    write_configs(tmp_path / "usual", with_me=True, claude=llm_config({**os.environ, "AGORA_LLM_PROVIDER": "anthropic"}))
+    model = load_config(tmp_path / "usual" / "me.toml").model
+    assert (model.provider, model.name, model.base_url) == ("anthropic", "claude-sonnet-5-5", "https://api.anthropic.com") and load_config(tmp_path / "usual" / "alice.toml").model is None
+    there = []
 
     def reads(ask):
+        if not there:
+            return Response(json.dumps({"type": "error", "error": {"type": "authentication_error", "message": "invalid x-api-key"}}), status_code=401)
+        if "here" in ask.schema["properties"]:
+            return '{"here": true}'
         obs = json.loads(ask.messages[-1]["content"])
         return json.dumps({"requests": [{"id": r["id"], "why": "loose leaf, roasted", "fits": [o["id"] for o in obs["offers"] if "oolong" in o["title"]], "open": []} for r in obs["requests"]], "steers": []})
     api, (port,) = MessagesAPI(reads), free_ports(1)
     server = uvicorn.Server(uvicorn.Config(api.app, host="127.0.0.1", port=port, log_level="warning"))
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-only-a-test-0123456789")
-    nodes = write_configs(tmp_path, tick_seconds=0.3, with_me=True, claude=True)
-    model = load_config(tmp_path / "me.toml").model
-    assert (model.provider, model.name, model.base_url) == ("anthropic", "claude-sonnet-5-5", "https://api.anthropic.com") and load_config(tmp_path / "alice.toml").model is None
-    text = (tmp_path / "me.toml").read_text()
-    assert "sk-ant" not in text
-    (tmp_path / "me.toml").write_text(text.replace('provider = "anthropic"', f'provider = "anthropic"\nbase_url = "http://127.0.0.1:{port}"'))      # (the real one is not asked here)
-    net = LocalNet(tmp_path, nodes, ticks=10**9, timeout=60)
-    assert "ANTHROPIC_API_KEY" in net._env("me") and "ANTHROPIC_API_KEY" not in net._env("alice")
-    try:
-        net.start()
+    while not server.started:
+        time.sleep(0.02)
+    monkeypatch.setenv("AGORA_LLM_BASE_URL", f"http://127.0.0.1:{port}")      # (the real one is not asked here)
+    d = tmp_path / "net"
+    assert localnet_main(["--dir", str(d), "--claude"]) == 2 and "claude-sonnet-5-5 does not answer: HTTP 401" in capsys.readouterr().err and not d.exists()      # it says so before anything is started
+    there.append(True)
+
+    def somebody_asks(net):             # (instead of waiting for Ctrl-C)
+        assert "ANTHROPIC_API_KEY" in net._env("me") and "ANTHROPIC_API_KEY" not in net._env("alice")
+        nodes = net.nodes
         url, key = net.page("me").split("#")
         assert httpx.post(url.replace("/ui", "/need"), headers={"authorization": f"Bearer {key}"}, trust_env=False, json={
             "text": "roasted oolong, loose and not in bags", "kind": "physical", "category": "tea", "max_price": 22}).status_code == 201
@@ -535,11 +545,15 @@ def test_a_network_in_which_claude_reads_for_you(tmp_path, monkeypatch, capsys):
         s = net.get_state(nodes[-1])
         assert [a["title"] for a in s["principal"]["arrived"]] == ["oolong tea leaves"]
         assert s["model"]["name"] == "claude-sonnet-5-5" and s["model"]["requests"] >= 1 and s["model"]["trouble"] == ""
+    monkeypatch.setattr(LocalNet, "serve", somebody_asks)
+    monkeypatch.setattr("agora.node.localnet._stop_when_told", lambda: None)
+    try:
+        assert localnet_main(["--dir", str(d), "--claude", "--tick-seconds", "0.3"]) == 0
     finally:
-        codes = net.stop()
         server.should_exit = True
         thread.join(10)
-    assert all(c == 0 for c in codes.values()) and net.audit()["problems"] == []
+    said = capsys.readouterr().out
+    assert said.startswith("claude-sonnet-5-5 answers.\n") and "bank and escrow agree on every one" in said and f'base_url = "http://127.0.0.1:{port}"' in (d / "me.toml").read_text()
     assert api.asked and api.turned_down == [] and all(a.model == "claude-sonnet-5-5" for a in api.asked)
     assert "sk-ant" not in "".join(p.read_text(errors="replace") for p in tmp_path.rglob("*") if p.is_file())
 

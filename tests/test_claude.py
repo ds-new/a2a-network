@@ -3,6 +3,7 @@ back is dealt with whatever it is. (agora/sim/claude_api.py turns down what the 
 
 import asyncio
 import json
+import os
 import sys
 import threading
 import time
@@ -205,6 +206,43 @@ def served(monkeypatch):
     yield say
     server.should_exit = True
     thread.join(10)
+
+
+def test_the_way_to_the_model_can_lead_through_a_socks_proxy(served, monkeypatch):
+    """Proxy programs on somebody's own machine set ALL_PROXY=socks5://... for the whole shell. Without the package for it the client could not even be made."""
+    here, asked_for = int(os.environ["AGORA_LLM_BASE_URL"].rsplit(":", 1)[1]), []
+
+    async def pipe(r, w):
+        while (some := await r.read(65536)):
+            w.write(some)
+            await w.drain()
+        w.close()
+
+    async def socks(r, w):              # RFC 1928, as much of it as it takes
+        _, n = await r.readexactly(2)
+        await r.readexactly(n)
+        w.write(b"\x05\x00")
+        assert (await r.readexactly(4)) == b"\x05\x01\x00\x03"        # a connection, please, to a host by its name
+        name = await r.readexactly((await r.readexactly(1))[0])
+        asked_for.append((name.decode(), int.from_bytes(await r.readexactly(2), "big")))
+        r2, w2 = await asyncio.open_connection("127.0.0.1", here)
+        w.write(b"\x05\x00\x00\x01" + bytes(6))
+        await asyncio.gather(pipe(r, w2), pipe(r2, w))
+
+    async def go():
+        server = await asyncio.start_server(socks, "127.0.0.1", 0)
+        for v in ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY"):
+            monkeypatch.delenv(v, raising=False)
+            monkeypatch.delenv(v.lower(), raising=False)
+        monkeypatch.setenv("ALL_PROXY", f"socks5://127.0.0.1:{server.sockets[0].getsockname()[1]}")
+        c = LLMClient({**llm_config(), "base_url": "http://model.example:8080"}, retries=0)
+        try:
+            return await c.chat(ASK, schema=YES_NO)
+        finally:
+            await c.aclose()
+            server.close()
+    served["answer"] = lambda ask: '{"yes": true}'
+    assert asyncio.run(go()) == '{"yes": true}' and asked_for == [("model.example", 8080)]
 
 
 def test_what_the_rules_do_is_not_taken_for_what_a_model_does_that_does_not_answer(served, monkeypatch, capsys, tmp_path):

@@ -12,7 +12,7 @@ dependencies = [
   "starlette>=0.37",
   "uvicorn>=0.29",
   "sse-starlette>=2.0",
-  "httpx>=0.27",  # the code also accepts the API-compatible httpx2
+  "httpx[socks]>=0.27",  # the code also accepts the API-compatible httpx2. (socks: for those who reach their model through ALL_PROXY=socks5://...)
 ]
 
 [project.optional-dependencies]

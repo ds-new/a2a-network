@@ -44,6 +44,7 @@ environment variable `ANTHROPIC_API_KEY`, and try it in the demo first; ask for 
 python -m agora.node.localnet --dir /tmp/agora-claude --claude
 ```
 
+It asks Claude one question before it starts anything: if the key is wrong, the credit used up or the way there closed, it says so at once.
 For a node of your own, put two lines into its configuration:
 
 ```toml

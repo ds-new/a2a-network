@@ -14,7 +14,7 @@ v0.4 交付时提的三条建议都做了：接真实的大模型，让上门带
 
 ### 大模型只做一件事：读
 
-- **接 Claude**：配置里写 `provider = "anthropic"`，默认 `claude-sonnet-5-5`，钥匙放在环境变量 `ANTHROPIC_API_KEY`。别的 OpenAI 兼容服务照旧能接。想先试试，演示加一个开关：`python -m agora.node.localnet --dir /tmp/agora-claude --claude`。
+- **接 Claude**：配置里写 `provider = "anthropic"`，默认 `claude-sonnet-5-5`，钥匙放在环境变量 `ANTHROPIC_API_KEY`。别的 OpenAI 兼容服务照旧能接。想先试试，演示加一个开关：`python -m agora.node.localnet --dir /tmp/agora-claude --claude`；它先问 Claude 一句，没有人回答就写明为什么，不启动。要走代理才出得去的，`HTTPS_PROXY`、`ALL_PROXY=socks5://…` 都行。
 - 它回答一个问题：这几份报价里，哪一份是这个人要的。价格上限、信任、比价、授权仍由代码管；说不清楚的、在文字里对智能体发号施令的，拿来问人，不直接买。同一段文字对同一条需求只读一次。
 - 卖方也用它：别人在求购的，是不是我有的。
 - 一天的提问次数均着用，陌生人的求购最多用一半：谁也不能把它在中午之前用光。没有送到模型那里的（服务断了、钥匙不对）不算次数。

@@ -33,7 +33,7 @@ import time
 import weakref
 from collections import Counter
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, Mapping
 from urllib.parse import unquote, urlsplit
 
 try:
@@ -61,8 +61,8 @@ CLAUDE = {"base_url": "https://api.anthropic.com", "model": "claude-sonnet-5-5",
           "effort": "medium", "timeout_s": 120.0, "max_tokens": 8000}         # (what it thinks counts, too)
 
 
-def llm_config() -> dict | None:
-    env = os.environ.get
+def llm_config(env: Mapping[str, str] | None = None) -> dict | None:
+    env = (os.environ if env is None else env).get
     base, claude = env("AGORA_LLM_BASE_URL"), env("AGORA_LLM_PROVIDER", "openai") == "anthropic"
     if not base and not claude:
         return None
@@ -364,6 +364,19 @@ def shared_client(cfg: dict) -> LLMClient:
     if key not in mine:
         mine[key] = LLMClient(cfg, timeout=CLAUDE["timeout_s"] if cfg.get("provider") == "anthropic" else 60.0)
     return mine[key]
+
+
+async def why_silent(cfg: dict, timeout: float = 30.0) -> str:
+    """Why the model does not answer; "" if it does. One short question, for a program that is about to need it: a wrong key is better heard of now."""
+    client = LLMClient(cfg, timeout=timeout)
+    try:
+        await client.chat([{"role": "user", "content": 'Is somebody there? Say so: {"here": true}'}],
+                          schema={"type": "object", "properties": {"here": {"type": "boolean"}}, "required": ["here"], "additionalProperties": False})
+        return ""
+    except LLMUnavailable as exc:
+        return str(exc)
+    finally:
+        await client.aclose()
 
 
 async def chat(messages: list[dict], *, cfg: dict | None = None, http=None, timeout: float = 60.0,

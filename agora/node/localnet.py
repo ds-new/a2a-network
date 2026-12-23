@@ -27,6 +27,7 @@ deployment is outside this demo.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import os
 import random
@@ -41,7 +42,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..crypto import KeyPair
-from ..llm import CLAUDE
+from ..llm import CLAUDE, llm_config, why_silent
 from . import store as st
 from .audit import audit, report
 
@@ -362,9 +363,9 @@ def free_ports(n: int) -> list[int]:
 
 
 def write_configs(base: Path, *, small: bool = False, tick_seconds: float = 1.0, agents: int = 0,
-                  with_me: bool = False, claude: bool = False) -> list[dict]:
+                  with_me: bool = False, claude: dict | None = None) -> list[dict]:
     """Create state dirs, identities and config files; returns [{name, role, config, state_dir, funds, did...}].
-    ``agents`` > 0 asks for a generated network of that many processes instead of the small cast. ``claude``: who reads for ``me``."""
+    ``agents`` > 0 asks for a generated network of that many processes instead of the small cast. ``claude``: who reads for ``me`` (see llm_config)."""
     base.mkdir(parents=True, exist_ok=True)
     specs = cast_scaled(agents) if agents else cast(small=small)
     if with_me:
@@ -397,7 +398,7 @@ def write_configs(base: Path, *, small: bool = False, tick_seconds: float = 1.0,
             doc["input"] = spec["input"]
         doc["principal"] = spec.get("principal", {"mode": "auto"})
         if claude and spec["name"] == "me":
-            doc["model"] = {"provider": "anthropic"}
+            doc["model"] = {"provider": "anthropic", **{ours: claude[k] for ours, k in (("base_url", "base_url"), ("name", "model")) if claude[k] != CLAUDE[k]}}
         nodes.append({"name": spec["name"], "role": spec["role"], "doc": doc, "funds": spec["funds"],
                       "principal": principal, "state_dir": sd})
     infra = [
@@ -731,14 +732,21 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--with-me", action="store_true",
                     help="one more agent whose principal is you: prints the address of your page and runs until Ctrl-C")
     ap.add_argument("--claude", action="store_true",
-                    help=f"the same, and your agent has Claude read what it is offered; your API key is expected in {CLAUDE['key']}")
+                    help=f"the same, and your agent has Claude read what it is offered; your API key is expected in {CLAUDE['key']} (another model than "
+                         f"{CLAUDE['model']}: AGORA_LLM_MODEL; a gateway of your own: AGORA_LLM_BASE_URL)")
     ap.add_argument("--timeout", type=float, default=None, help="give up (and kill everything) after this many seconds")
     ap.add_argument("--json", action="store_true", help="also print the summary as JSON")
     args = ap.parse_args(argv)
     if args.agents and args.small:
         ap.error("--agents and --small are two different casts")
-    if args.claude and not os.environ.get(CLAUDE["key"]):
-        ap.error(f"--claude needs your API key in the environment variable {CLAUDE['key']}")
+    claude = None
+    if args.claude:
+        if not os.environ.get(CLAUDE["key"]):
+            ap.error(f"--claude needs your API key in the environment variable {CLAUDE['key']}")
+        try:
+            claude = llm_config({**os.environ, "AGORA_LLM_PROVIDER": "anthropic", "AGORA_LLM_API_KEY": ""})
+        except ValueError as exc:       # (what stands there cannot be a key)
+            ap.error(str(exc))
     args.with_me = args.with_me or args.claude
     if args.with_me:
         args.ticks = 10**9
@@ -750,9 +758,14 @@ def main(argv: list[str] | None = None) -> int:
     if base.exists() and any(base.iterdir()):
         print(f"{base} is not empty; use a fresh directory (state there would be reused)", file=sys.stderr)
         return 2
+    if claude:
+        if (why := asyncio.run(why_silent(claude))):
+            print(f"{claude['model']} does not answer: {why}\nNothing was started. Without it: --with-me", file=sys.stderr)
+            return 2
+        print(f"{claude['model']} answers.", flush=True)
     t0 = time.monotonic()
     try:
-        nodes = write_configs(base, small=args.small, tick_seconds=args.tick_seconds, agents=args.agents, with_me=args.with_me, claude=args.claude)
+        nodes = write_configs(base, small=args.small, tick_seconds=args.tick_seconds, agents=args.agents, with_me=args.with_me, claude=claude)
     except ValueError as exc:
         print(f"localnet: {exc}", file=sys.stderr)
         return 2

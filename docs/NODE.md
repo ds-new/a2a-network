@@ -122,7 +122,7 @@ provider = "anthropic"        # 用 claude-sonnet-5-5；要换别的就再写一
 
 问一次花多少：在实验的市场里，按字数估，一次提问约 500 个 token，回答不到 50 个，一个智能体一周问三四次。按 Sonnet 5.5 现在的[价格](https://platform.claude.com/docs/en/about-claude/pricing)（每百万 token 输入 2 美元、输出 10 美元），一次不到 0.002 美元；它回答之前想的那一段另算，`effort` 越高越多。
 
-它会看到你在找什么（你的原话）和报价的文字；只读的时候，看不到你的价格上限、喜好和买过什么。地址不在本机的必须是 https，或者写明 `allow_plain_http`。
+它会看到你在找什么（你的原话）和报价的文字；只读的时候，看不到你的价格上限、喜好和买过什么。地址不在本机的必须是 https，或者写明 `allow_plain_http`。要走代理才出得去的，照常设 `HTTPS_PROXY` 或 `ALL_PROXY`（`socks5://` 也行）：只有去问模型时用它，智能体之间从不走代理。
 
 **[[bank.account]]** `did`、`balance`：只有银行可以写，每个 DID 只开户一次。这是演示里「钱的来源」。**[escrow]** `fee_bps`（50）。**[labeler]** `min_refunds`（2）、`refund_rate`（0.3）。
 
@@ -221,7 +221,7 @@ curl -s -H "Authorization: Bearer $TOKEN" $LOCAL/local/need \
 |---|---|
 | `python -m agora.node.localnet --dir /tmp/agora-localnet --ticks 12` | 10 个进程，约 15 秒 |
 | `python -m agora.node.localnet --dir /tmp/agora-me --with-me` | 加上你自己，直到 Ctrl-C。你的智能体两边都开着：能买，也能卖（bob 在找磨豆机，alice 在找徒步路线，都没有人有） |
-| `python -m agora.node.localnet --dir /tmp/agora-claude --claude` | 同样，而且由 Claude 替你读报价；要先把 API key 放进环境变量 `ANTHROPIC_API_KEY` |
+| `python -m agora.node.localnet --dir /tmp/agora-claude --claude` | 同样，而且由 Claude 替你读报价；要先把 API key 放进环境变量 `ANTHROPIC_API_KEY`。启动之前先问它一句，没有人回答就写明为什么，什么也不起。换一个模型用 `AGORA_LLM_MODEL`，走自己的网关用 `AGORA_LLM_BASE_URL` |
 | `python -m agora.node.localnet --dir /tmp/agora-100 --ticks 12 --agents 100` | 100 个进程 |
 | `python -m agora.node.localnet --dir /tmp/killed --ticks 20 --kill 15` | 边跑边 kill -9 |
 

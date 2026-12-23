@@ -34,7 +34,7 @@ python -m agora.node.localnet --dir /tmp/agora-me --with-me
 python -m agora.node.localnet --dir /tmp/agora-claude --claude
 ```
 
-你自己的节点，在配置里写两行：
+它先问 Claude 一句再启动：钥匙不对、余额用完、网络不通，当场就告诉你。你自己的节点，在配置里写两行：
 
 ```toml
 [model]
