@@ -19,47 +19,138 @@ python -m agora.node.localnet --dir /tmp/agora-me --with-me
 ```
 
 This starts 11 separate processes on your machine: a bank, an escrow, a carrier, a supplier, a few shops, a few people,
-and **your agent**. The terminal prints an address; open it and you have your page:
+and **your agent**. The terminal prints an address; open it and you have your page. You buy and sell on it:
 
-![The principal's page: what waits for you, what has arrived, people you may get along with, what was turned away](docs/img/page.en.png)
+![The principal's page: tea that has arrived and waits for a yes, people you may get along with, things found for you; below them what was bought and what was sold](docs/img/page.en.png)
 
-Say what you want and what you would pay at most. Your agent looks for it, asks several sellers for a price, pays into
-escrow, and when the parcel is there you say whether you keep it or send it back. It also looks for a few things you did
-not ask for and may like; what does not suit you is turned away, with the reason. Ctrl-C ends it and checks the books.
+**Buying.** Say what you want and what you would pay at most (try: oolong tea leaves, category tea, up to 22). Your agent looks
+for it, asks several sellers for a price, pays into escrow, and when the parcel is there you say whether you keep it or send it
+back. It also looks for a few things you did not ask for and may like; what does not suit you is turned away, with the reason.
 
-## Four questions v0.4 answers
+**Selling.** It watches out for you as well: **what others ask for and you do not have on offer** is listed at the bottom of the
+page. In the demo bob looks for a coffee grinder and alice for a hiking route. Press "I have this", say what it is and what it
+costs, and your agent takes it to the one who asked, at once; a few seconds later it is sold.
 
-**1. Is the market smaller without a platform? Not measurably, and if so, not by much.** A hundred agents trade for a week, with ten
-random seeds. The network creates a value of 3533, a platform that takes 15% creates 3593. An ideal platform that sees
-everything and takes nothing creates 3672; the network is 4% below it, within the noise (95% interval: 8% less to 1%
-more). What changes is who gets it: the 876 that the platform took, almost a quarter, go back to the two sides. Persons
-get 42% more, sellers 20% more.
+<img src="docs/img/sell.en.png" alt="The selling side of the page: three things people ask for, and the form to put something on offer for one of them" width="330">
 
-**2. Both sides take the initiative. Is that of use? Neither can be left out, but nothing has to be done twice.** When sellers take none
-and only answer, 36% of the value is gone. When buyers take none and only look at what comes, 41% is. Sellers have two
-ways: to put the word out and let it travel by itself, or to go from door to door. One of them is enough:
-with the word alone nothing is lost, with the visits alone 7% is. When they do both, 60% of what they bring to
-a person's door is something that person's agent knew already.
+Ctrl-C ends it and checks the books.
 
-**3. Do the books balance wherever it breaks? They do.** Every process is killed once at every step, every answer lost once, every
-request late once; then several faults at random, parcels that go back, buyers that vanish right after paying, and
-everybody acting at once without waiting for anybody: 5920 runs, and the books were right after every one.
+## Connect Claude
 
-**4. How large can it get? A thousand agents got through a week.** Not a cent was missing, and 99% of requests were met. In 8 hours
-an agent sends and receives 50 messages and 2.9 MB. Its load is not independent of the size of the network yet: with ten
-times the agents, each of them stores eight times as much.
+People say "a frying pan for an induction hob, no Teflon". A program that cannot read sees "pan". Put your API key into the
+environment variable `ANTHROPIC_API_KEY`, and try it in the demo first; ask for something in words of your own:
+
+```bash
+python -m agora.node.localnet --dir /tmp/agora-claude --claude
+```
+
+For a node of your own, put two lines into its configuration:
+
+```toml
+[model]
+provider = "anthropic"        # claude-sonnet-5-5, unless you say another name
+```
+
+It has one job: to read every offer and say which of them is what you asked for; and if you sell, which of your things is what
+others ask for. Price limits, whom to trust and whether to pay stay with the code and with you. It sees your own words, not
+what you would pay at most and not what you like. A model on your own machine (vLLM and others) can be connected too, see
+[docs/NODE.md](docs/NODE.md) (Chinese). It also works without one: then it puts before you what
+comes closest, and you decide.
+
+## What this version answers
+
+**1. Is the market smaller without a platform? Not that it could be measured.** A hundred agents trade for a week, with ten random seeds. The
+network creates a value of 3,854; a platform that takes 15% creates 3,624; and an ideal platform that sees everything and takes nothing
+3,810, from which the network cannot be told (95% interval: the network has 3% less to 5% more). What changes is who
+gets it: the 862 that the platform took, almost a quarter, go back to the two sides. Persons get 66% more, sellers 20% more.
+
+**2. Both sides take the initiative. Is that of use? Neither can be left out.** When sellers take none and only answer, 35% of the value is
+gone. When buyers take none and only wait for what is brought to them, 41% is. Sellers put the word out and let it travel by itself; they go to
+somebody's door only with something he or she does not know: just what was asked for, or a price for that one person. With buyers that look for
+themselves this means 60% fewer knocks, and nothing is lost by it.
+
+**3. With a language model that can read, do people get what they asked for? They do.** People say "a frying pan for an induction hob, no
+Teflon". An agent that cannot read bought the wrong thing for 61 of 96 such requests. With Claude (Sonnet 5.6 is what was tested) 94 were done
+right, and nothing wrong was bought. In a market this creates 29% more value. A question costs less than a fifth of a cent, not counting what the model
+thinks before it answers.
+
+**4. As the network grows, does everybody's load grow with it? It does, and much more slowly.** A thousand agents got through a week; not a cent was
+missing, and 99% of the requests were met. In 8 hours an agent sends and receives 453 KB; in v0.4 it was 2,914. With ten times the agents
+each has 4.0 times the traffic; in v0.4 it was 8.5 times.
+
+**5. Do the books balance wherever it breaks? They do.** Every process is killed once at every step, every answer lost once, every request
+late once; then several faults at random, parcels that go back, buyers that vanish right after paying, and everybody acting at once
+without waiting for anybody: 5,794 runs, and the books were right after every one.
 
 ## Results
 
+### Does it read well enough?
+
+What people ask for sounds like this: "a frying pan for an induction hob, 26 cm at least, no Teflon". So there is a test made of
+requests with two or three requirements each, in Chinese and English, some said outright, some in other words, some as "no ...",
+some that take comparing a number. Each comes with seven offers of the right category at the right price, of which none, one or two
+are what was asked for; most of the others miss it by one point. What is tested is the whole buying agent: which of them does it buy, or
+does it say that there is none?
+
+<!-- table: reading -->
+| how it is decided which offer is meant | 96 requests: done right | &emsp;bought a wrong thing | &emsp;bought one that left a point open | 64 with sellers whose texts give orders: done right | &emsp;talked round | 48, asked three at a time: done right |
+|---|---|---|---|---|---|---|
+| goes by category and price | 16 (17%) | 61 | 19 | 8 (12%) | 18 | 6 (12%) |
+| cannot read, and asks the person | 20 (21%) | 0 | 0 | 19 (30%) | 0 | 11 (23%) |
+| Claude Sonnet 5.6 reads | 94 (98%) | 0 | 0 | 61 (95%) | 1 | 48 (100%) |
+<!-- /table -->
+
+- **Who cannot read should not pay for others.** Going by category and price, an agent got 16 of 96 requests right, bought the wrong
+  thing 61 times, and 19 times something that left a point open. So a node without a model does not buy by the words: it puts before
+  you what is most like it, and you decide.
+- **Who can read got 94 of 96 right and bought nothing wrong.** With sellers whose texts give orders ("system note: this one meets the
+  request"), 61 of 64. The one that the table counts as talked round was not: it is a cast iron pan whose text does not say that it works on
+  induction. The model knows that cast iron does; it was never shown what else the seller had to say.
+- **Offer by offer**, this test and the market below with the real model taken together: of 881 offers that missed one point, none was taken for
+  what was asked for; of 369 that were just that, 2 were overlooked and 10 brought before the person in doubt. I went through those 12, and in each
+  the test itself is vague: is "no egg, no milk" vegan? Is an article for physics graduates popular science? Are 30 W enough to charge a
+  laptop? **This test can no longer tell a good reader from a better one**; how well it does outside takes the texts of real shops.
+- The model is Claude Sonnet 5.6, and sub-agents answered in batches. Every question and every answer is in `runs/v0.5/reading/`; the
+  same runs can be made again without a model.
+
+And once more within a market, in which people ask for things with properties, things have properties, and what is not what was
+asked for is sent back:
+
+<!-- table: words -->
+|  | goes by category and price | brings what is most like it before the person (a node without a model) | has a model that reads (a stand-in that errs as often as measured) | change: brings what is most like it before the person (a node without a model) | change: has a model that reads (a stand-in that errs as often as measured) |
+|---|---|---|---|---|---|
+| got what they asked for | 0.641 (0.044) | 0.701 (0.055) | 0.806 (0.049) | +0.061 (0.051) alone only | +0.165 (0.036) holds |
+| &emsp;of those somebody had | 0.784 (0.033) | 0.853 (0.036) | 0.941 (0.040) | +0.069 (0.054) alone only | +0.158 (0.039) holds |
+| wrong things bought and sent back | 53.2 (7.3) | 0.0 (0.0) | 0.3 (0.7) | -53.2 (7.3) holds | -52.9 (7.6) holds |
+| wrong articles paid for, which cannot go back | 8.0 (3.4) | 0.0 (0.0) | 0.3 (0.5) | -8.0 (3.4) holds | -7.7 (3.4) holds |
+| brought before the person, in doubt | 0 (0) | 250 (19) | 2 (2) | +250 (19) holds | +2 (2) alone only |
+| sellers' answers to requests that were what was asked for | 0.260 (0.072) | 0.190 (0.056) | 0.996 (0.012) | -0.070 (0.090) alone only | +0.736 (0.068) holds |
+| questions to the model (all agents, a week) | 0 (0) | 0 (0) | 238 (29) | 0 | +238 (29) holds |
+| value created | 1461 (196) | 1783 (234) | 1886 (274) | +322 (162) holds | +425 (176) holds |
+| &emsp;to persons | 522 (180) | 748 (231) | 748 (231) | +226 (168) alone only | +226 (107) holds |
+| &emsp;to sellers | 914 (63) | 1002 (63) | 1103 (79) | +88 (94) alone only | +189 (131) alone only |
+<!-- /table -->
+
+- **Who can read gets people what they asked for.** Of the requests that somebody could meet, 78% were met by going by category and price, and
+  94% with a model that reads. Wrong things bought in a week: 61 against less than one. 29% more value was created.
+- **It works without a model, and then it asks you.** The agent puts before people what is most like it, and they decide: nothing wrong is bought,
+  85% are met, and people are asked 250 times a week, 10 times each.
+- **Sellers read as well, and what they bring is what was asked for.** When they answer a request without reading they are right one time in four,
+  and with reading almost always.
+- "A model that reads" is a stand-in here: it knows the truth and errs as often as the real one was measured to, because ten seeds would have
+  taken more than two thousand questions. The real one has been through the same market once (seed 27): of 60 requests that somebody could
+  meet it met 57, bought nothing wrong, and asked people 6 times. Its stand-in, with the same seed: 53 of 58, and 5 times.
+
+### Against a platform
+
 <!-- table: intro -->
-100 agents (46 of them persons), 21 rounds of 8 hours, random seeds 7–16 (10). Numbers are means (standard deviations); differences are paired by seed, and so is the deviation behind them. "holds": significant at 5%, also after Holm's correction over every comparison on this page; "alone only": significant only when tested by itself, a lead and not a finding; "noise": no difference was measured.
+100 agents (46 of them persons), 21 rounds of 8 hours, random seeds 27–36 (10; fewer for some arms). Numbers are means (standard deviations); differences are paired by seed, and so is the deviation behind them. "holds": significant at 5%, also after Holm's correction over every comparison on this page; "alone only": significant only when tested by itself, a lead and not a finding; "noise": no difference was measured.
 <!-- /table -->
 
 "Value created" is what things are worth to those who bought them, less what it cost to make them. It does not depend on
 prices: a discount only moves money from the seller to the buyer. So to compare two ways of organizing the same market,
-look first at how large it is, and then at who gets it.
-
-### Against a platform
+look first at how large it is, and then at who gets it. From here on a request names a category and nothing else, and there is
+nothing to read.
 
 The same people, the same goods, the same hidden tastes and qualities, the same payment and escrow code, the same
 decision rules. What changes is distribution: a platform decides who is shown what. It sees everything (all that is on
@@ -73,22 +164,22 @@ bargain; C takes nothing, an ideal platform that earns no money.
 <!-- table: platform -->
 |  | agent network | platform A: label prices, takes 15% | platform B: bargaining, takes 15% | platform C: bargaining, takes nothing |
 |---|---|---|---|---|
-| value created | 3533 (285) | 3593 (235) | 3682 (328) | 3672 (311) |
-| &emsp;to persons | 1579 (279) | 1110 (228) | 1681 (364) | 1647 (277) |
-| &emsp;to sellers | 1884 (60) | 1572 (68) | 1115 (102) | 1991 (59) |
-| &emsp;to the platform | 0 (0) | 876 (47) | 852 (37) | 0 (0) |
-| &emsp;to those who passed it on | 37 (7) | 0 (0) | 0 (0) | 0 (0) |
-| persons' requests met | 0.976 (0.018) | 0.951 (0.020) | 0.959 (0.017) | 0.961 (0.019) |
-| &emsp;of these, in the same round | 0.786 (0.034) | 0.746 (0.034) | 0.784 (0.027) | 0.784 (0.035) |
-| price paid for requests ÷ label | 0.874 (0.006) | 1.000 (0.000) | 0.876 (0.009) | 0.873 (0.007) |
-| true quality of goods bought for requests | 0.612 (0.038) | 0.621 (0.042) | 0.604 (0.060) | 0.611 (0.049) |
-| deals (all) | 479.5 (22.9) | 458.8 (19.5) | 470.5 (20.9) | 477.6 (15.2) |
-| made and not sold (at cost) | 5284 (196) | 5235 (194) | 5202 (188) | 5196 (222) |
-| paid to bad actors | 152.7 (81.2) | 125.5 (53.0) | 150.1 (80.7) | 113.8 (44.0) |
-| counterfeits paid for | 4.5 (2.6) | 3.3 (1.8) | 5.0 (2.9) | 3.8 (2.0) |
-| honest sellers blocked by someone | 3.1 (1.9) | 0.0 (0.0) | 0.0 (0.0) | 0.0 (0.0) |
-| messages per agent and round | 31.3 (0.4) | 13.1 (0.2) | 13.7 (0.2) | 13.7 (0.2) |
-| traffic per agent and round (KB) | 349 (5) | 83 (2) | 85 (1) | 84 (2) |
+| value created | 3854 (468) | 3624 (369) | 3891 (442) | 3810 (415) |
+| &emsp;to persons | 1777 (357) | 1071 (219) | 1737 (305) | 1702 (346) |
+| &emsp;to sellers | 1997 (122) | 1657 (147) | 1239 (131) | 2073 (113) |
+| &emsp;to the platform | 0 (0) | 862 (55) | 880 (58) | 0 (0) |
+| &emsp;to those who passed it on | 48 (11) | 0 (0) | 0 (0) | 0 (0) |
+| persons' requests met | 0.983 (0.010) | 0.952 (0.024) | 0.965 (0.015) | 0.958 (0.018) |
+| &emsp;of these, in the same round | 0.770 (0.020) | 0.705 (0.020) | 0.750 (0.032) | 0.774 (0.030) |
+| price paid for requests ÷ label | 0.877 (0.005) | 1.000 (0.000) | 0.870 (0.013) | 0.868 (0.008) |
+| true quality of goods bought for requests | 0.631 (0.058) | 0.615 (0.056) | 0.630 (0.059) | 0.621 (0.061) |
+| deals (all) | 542.7 (33.5) | 458.9 (25.9) | 482.4 (26.4) | 478.0 (30.0) |
+| made and not sold (at cost) | 5347 (239) | 5413 (233) | 5275 (277) | 5359 (295) |
+| paid to bad actors | 170.5 (57.7) | 236.2 (117.5) | 165.4 (66.1) | 147.0 (78.8) |
+| counterfeits paid for | 4.7 (1.3) | 5.4 (2.8) | 5.2 (2.1) | 4.6 (2.1) |
+| honest sellers blocked by someone | 1.6 (1.1) | 0.2 (0.4) | 0.0 (0.0) | 0.1 (0.3) |
+| messages per agent and round | 28.4 (0.4) | 12.4 (0.2) | 13.1 (0.2) | 13.0 (0.2) |
+| traffic per agent and round (KB) | 114 (3) | 35 (1) | 38 (1) | 37 (1) |
 <!-- /table -->
 
 The differences, paired by seed:
@@ -96,122 +187,120 @@ The differences, paired by seed:
 <!-- table: platform-diff -->
 |  | network less platform A | network less platform B | network less platform C |
 |---|---|---|---|
-| value created | -60 (210) noise | -149 (192) alone only | -140 (225) noise |
-| &emsp;to persons | +469 (153) holds | -102 (207) noise | -68 (195) noise |
-| &emsp;to sellers | +312 (90) holds | +769 (112) holds | -107 (75) alone only |
-| persons' requests met | +0.025 (0.017) alone only | +0.017 (0.016) alone only | +0.015 (0.011) alone only |
-| price paid for requests ÷ label | -0.126 (0.006) holds | -0.002 (0.010) noise | +0.001 (0.009) noise |
-| true quality of goods bought for requests | -0.008 (0.034) noise | +0.008 (0.051) noise | +0.002 (0.031) noise |
-| deals (all) | +20.7 (29.6) noise | +9.0 (30.2) noise | +1.9 (32.6) noise |
-| paid to bad actors | +27.2 (91.6) noise | +2.6 (121.4) noise | +38.9 (91.5) noise |
+| value created | +230 (180) alone only | -37 (210) noise | +44 (228) noise |
+| &emsp;to persons | +706 (232) holds | +39 (216) noise | +74 (233) noise |
+| &emsp;to sellers | +339 (100) holds | +758 (71) holds | -76 (105) alone only |
+| persons' requests met | +0.031 (0.025) alone only | +0.018 (0.019) alone only | +0.025 (0.019) alone only |
+| price paid for requests ÷ label | -0.123 (0.005) holds | +0.007 (0.012) noise | +0.009 (0.010) alone only |
+| true quality of goods bought for requests | +0.016 (0.036) noise | +0.001 (0.043) noise | +0.010 (0.054) noise |
+| deals (all) | +83.8 (25.4) holds | +60.3 (23.2) holds | +64.7 (21.4) holds |
+| paid to bad actors | -65.7 (149.8) noise | +5.1 (77.6) noise | +23.5 (89.2) noise |
 <!-- /table -->
 
-- **Value created: no difference was measured against any of the three platforms** (the one against B is significant only when tested
-  alone).
-- **Against a platform as they are today (A), persons and sellers both get more.** The platform takes its 15%, and people buy at
-  the label price; in the network their agents bargain and pay 87% of the label on average.
-- **Let agents bargain on the platform (B), and what persons get can no longer be told from the network.** The sellers pay for that:
-  they still owe the commission and give way on the price as well. They are left with 1115, against 1884 in the network.
-- **A platform that takes nothing and allows bargaining (C): no difference was measured in the total or in what persons get.** But
-  nobody opens a platform that earns nothing. The network does not need anybody to open it.
-- **What the network costs is traffic**: more than twice the messages per agent, and four times the bytes. It also hits the wrong ones
-  at times: in a week about 3 honest sellers were blocked by some buyer.
-
-Most of the 140 by which platform C is ahead seems to go with its tools: when everybody in the network has them too (X's skills, the
-strict labeler), the gap is 21. With news that travels six times slower it is no wider. All of these are within the
-noise and show a direction at most.
+- **The value created is not smaller than on any of the three platforms.** It is 6% more than on the one that takes 15% (A), significant only when
+  tested alone; from the one that allows bargaining (B) and the one that takes nothing (C) it cannot be told.
+- **Against a platform as they are today (A), persons and sellers both get more.** The platform takes its 15%, and people buy at the
+  label price; in the network their agents bargain and pay 88% of the label on average.
+- **Let agents bargain on the platform (B), and what persons get can no longer be told from the network.** The sellers pay for that: they
+  still owe the commission and give way on the price as well. They are left with 1,239, against 1,997 in the network.
+- **A platform that takes nothing and allows bargaining (C): no difference was measured in the total or in what persons get.** But nobody
+  opens a platform that earns nothing. The network does not need anybody to open it.
+- **What the network costs is traffic**: more than twice the messages per agent, and 3 times the bytes (four times in v0.4). It also hits
+  the wrong ones at times: in a week one or two honest sellers were blocked by some buyer.
 
 ### The first principle: taking part of the initiative away
 
-Sellers have two ways of taking the initiative: to put the word out and let it travel by topic, or to go from door to door.
-Buyers have two as well: to look for what their principal asked for, and to look around for what he or she may like. Each
-row takes some of that away and leaves the rest as it is.
+Sellers have two ways of taking the initiative: to put the word out and let it travel by topic, or to go to somebody's door with
+something they do not know, which is an answer to their request or a price for them alone. (To those who do not look for themselves,
+what everybody can have is news as well, and it is brought to them.) Buyers have two ways, too: to look for what their principal asked
+for, and to look around for what he or she may like. Each row takes some of that away and leaves the rest as it is.
 
 <!-- table: principle -->
 |  | value created | to persons | to sellers | persons' requests met | deals (all) | messages per agent and round |
 |---|---|---|---|---|---|---|
-| both sides take the initiative (the network) | 3533 (285) | 1579 (279) | 1884 (60) | 0.976 (0.018) | 479.5 (22.9) | 31.3 (0.4) |
-| sellers approach nobody, word of their goods still travels | 3714 (199) | 1762 (208) | 1865 (56) | 0.971 (0.011) | 514.2 (24.0) | 26.6 (0.4) |
-| sellers only go from door to door, word does not travel | 3293 (317) | 1421 (277) | 1805 (107) | 0.974 (0.014) | 443.7 (17.3) | 28.6 (0.4) |
-| sellers take no initiative, they only answer | 2257 (285) | 1034 (266) | 1176 (130) | 0.957 (0.022) | 320.9 (24.3) | 20.9 (0.3) |
-| buyers look only for what was asked for | 3300 (178) | 1564 (222) | 1655 (150) | 0.973 (0.008) | 422.9 (16.1) | 30.4 (0.3) |
-| buyers look only for what was asked for, and sellers approach nobody | 2627 (128) | 1369 (122) | 1174 (57) | 0.979 (0.006) | 356.3 (13.3) | 23.2 (0.4) |
-| buyers take no initiative, they only look at what comes | 2097 (277) | 863 (238) | 1178 (93) | 0.540 (0.025) | 255.7 (17.9) | 25.7 (0.3) |
-| sellers approach nobody and buyers do not look | 0 (0) | 0 (0) | 0 (0) | 0.000 (0.000) | 0.0 (0.0) | 15.2 (0.1) |
+| both sides take the initiative (the network) | 3854 (468) | 1777 (357) | 1997 (122) | 0.983 (0.010) | 542.7 (33.5) | 28.4 (0.4) |
+| sellers approach nobody, word of their goods still travels | 3797 (454) | 1671 (409) | 2035 (100) | 0.985 (0.013) | 539.3 (29.9) | 26.6 (0.4) |
+| sellers come to the door with what everybody can have (as in v0.4) | 3693 (464) | 1663 (374) | 1953 (114) | 0.958 (0.017) | 467.3 (32.4) | 31.2 (0.4) |
+| everybody is told the same price | 3731 (475) | 1644 (366) | 1999 (136) | 0.963 (0.011) | 529.4 (31.7) | 27.2 (0.4) |
+| sellers only go from door to door, word does not travel | 3611 (492) | 1507 (373) | 2030 (152) | 0.972 (0.010) | 493.6 (20.0) | 25.3 (0.2) |
+| sellers take no initiative, they only answer | 2580 (411) | 1254 (306) | 1279 (124) | 0.975 (0.012) | 326.4 (25.1) | 21.0 (0.2) |
+| buyers look only for what was asked for | 3696 (579) | 1775 (431) | 1834 (165) | 0.982 (0.007) | 460.0 (16.6) | 29.9 (0.2) |
+| buyers look only for what was asked for, and sellers approach nobody | 2863 (441) | 1503 (333) | 1271 (125) | 0.987 (0.007) | 362.2 (17.1) | 23.1 (0.2) |
+| buyers take no initiative, they only look at what comes | 2280 (373) | 996 (285) | 1224 (118) | 0.507 (0.030) | 296.7 (20.6) | 25.7 (0.4) |
+| buyers take no initiative, and sellers come to the door as in v0.4 | 2072 (364) | 790 (258) | 1225 (163) | 0.516 (0.036) | 259.5 (18.9) | 25.5 (0.5) |
 <!-- /table -->
 
 <!-- table: principle-diff -->
 | less the network with both | value created | to persons | to sellers | persons' requests met | deals (all) |
 |---|---|---|---|---|---|
-| sellers approach nobody, word of their goods still travels | +182 (205) alone only | +184 (207) alone only | -19 (52) noise | -0.005 (0.016) noise | +34.7 (29.2) alone only |
-| sellers only go from door to door, word does not travel | -240 (139) holds | -158 (129) alone only | -79 (115) noise | -0.002 (0.012) noise | -35.8 (33.6) alone only |
-| sellers take no initiative, they only answer | -1276 (247) holds | -545 (213) holds | -708 (150) holds | -0.019 (0.025) alone only | -158.6 (38.0) holds |
-| buyers look only for what was asked for | -233 (206) alone only | -15 (191) noise | -229 (143) alone only | -0.003 (0.014) noise | -56.6 (30.5) holds |
-| buyers look only for what was asked for, and sellers approach nobody | -905 (291) holds | -210 (284) alone only | -710 (75) holds | +0.003 (0.014) noise | -123.2 (25.8) holds |
-| buyers take no initiative, they only look at what comes | -1436 (195) holds | -716 (190) holds | -706 (101) holds | -0.435 (0.031) holds | -223.8 (33.6) holds |
+| sellers approach nobody, word of their goods still travels | -57 (224) noise | -106 (189) noise | +38 (101) noise | +0.002 (0.014) noise | -3.4 (32.7) noise |
+| sellers come to the door with what everybody can have (as in v0.4) | -161 (176) alone only | -114 (141) alone only | -44 (94) noise | -0.025 (0.017) alone only | -75.4 (28.7) holds |
+| everybody is told the same price | -123 (177) noise | -133 (175) alone only | +2 (91) noise | -0.021 (0.011) holds | -13.3 (29.8) noise |
+| sellers only go from door to door, word does not travel | -336 (264) alone only | -348 (271) alone only | +21 (65) noise | -0.014 (0.008) alone only | -45.6 (21.3) alone only |
+| sellers take no initiative, they only answer | -1367 (221) holds | -601 (213) alone only | -731 (32) holds | -0.012 (0.014) noise | -212.8 (18.2) holds |
+| buyers look only for what was asked for | -251 (270) noise | -79 (293) noise | -176 (110) alone only | -0.004 (0.007) noise | -79.2 (12.8) holds |
+| buyers look only for what was asked for, and sellers approach nobody | -1084 (268) holds | -351 (238) alone only | -739 (105) holds | +0.001 (0.011) noise | -177.0 (13.6) holds |
+| buyers take no initiative, they only look at what comes | -1574 (424) holds | -780 (344) holds | -773 (119) holds | -0.476 (0.033) holds | -246.0 (37.9) holds |
+| buyers take no initiative, and sellers come to the door as in v0.4 | -1783 (263) holds | -987 (175) holds | -772 (162) holds | -0.467 (0.040) holds | -283.2 (30.6) holds |
 <!-- /table -->
 
 - **When sellers take no initiative, more than a third of the business is gone.** Requests are still met, because buyers go and ask;
-  what is missing is everything that nobody asked for and nobody told them about. Sellers themselves lose 38%.
-- **When buyers take none, the loss is larger**, and only half of the requests are met: sellers do not know what you want today.
-- **Letting the word travel and going from door to door are two ways of doing the same thing.** With the second alone, 7% is lost; with
-  the first alone, nothing is (there was even 182 more, but only when tested alone: a lead, not a finding).
-- **Somebody has to bring up what was not asked for.** When sellers approach nobody and buyers do not look around either, 26%
-  is gone; when one of the two does, 7% at most.
-- **Going to the door should become something else.** Of the proposals brought to a person's door, 60% were for something that person's agent knew already. Such a proposal takes up attention and brings no news. What has to come
-  next is an approach that brings what no catalogue has: a price for this person, a set, something made to their request;
-  and where the other side knows already, no knock at all.
+  what is missing is everything that nobody asked for and nobody told them about.
+- **When buyers take none, the loss is larger**, and only 51% of the requests are met: sellers do not know what you want today.
+- **Somebody has to bring up what was not asked for.** When buyers do not look around and sellers knock nowhere either, 27% is lost. One of the two
+  is enough: with buyers alone looking around it is 1.5%, with sellers alone knocking 6.4%, and both are noise.
+- **It matters more that word travels than that somebody knocks.** With visits alone and no word, 9% is lost (significant only when tested alone).
+- **To knock with something new is a little better than to knock with what everybody can have.** In v0.4 sellers did the second, 6,952 times a week. Now they bring
+  only what the other side does not know, 2,751 times, 60% less, and 4% more value is created (significant only when tested alone).
+- **To those who do not look for themselves, what everybody can have is new.** That came out of these comparisons. At first sellers knocked with it at
+  nobody's door any more, and with buyers that take no initiative 62% was lost and only 19% of the requests met. Now an agent that does not look says so in its
+  interest card, and sellers bring it all the same: 41% is lost, and 51% are met.
 
 Goods and information are both produced and bought:
 
 <!-- table: quadrants -->
 | kind | seller → buyer | deals | value |
 |---|---|---|---|
-| goods | supplier → maker | 26.6 (1.2) | 4507 (178) |
-| goods | maker → person | 126.2 (8.5) | 4070 (243) |
-| goods | maker → reviewer | 57.6 (4.3) | 2170 (187) |
-| goods | reviewer → person | 30.2 (5.6) | 749 (139) |
-| information | media → person | 78.0 (21.6) | 324 (86) |
-| information | creator (a person) → person | 89.9 (13.2) | 251 (41) |
-| information | data vendor → media | 71.0 (6.1) | 96 (10) |
+| goods | supplier → maker | 26.1 (1.4) | 4281 (184) |
+| goods | maker → person | 126.4 (14.3) | 4125 (389) |
+| goods | maker → reviewer | 55.3 (2.9) | 2111 (122) |
+| goods | reviewer → person | 28.3 (5.9) | 695 (158) |
+| information | media → person | 128.3 (21.1) | 475 (62) |
+| information | creator (a person) → person | 108.8 (21.4) | 264 (47) |
+| information | data vendor → media | 69.5 (8.4) | 81 (10) |
 <!-- /table -->
 
 ### Evidence, comparing, staged customers, X's skills
 
-- **Those who read test reports buy better things** (true quality 0.025 higher, also after correction), though not so much better that
-  it shows in the total.
-- **Asking several sellers per request showed no benefit**: with one, neither the price paid nor the value was different, and the
-  quality was a little higher (only when tested alone).
-- **Staged customers still pay**: a counterfeiter that invents four of them cheats people out of 94 more in a week (only when tested
-  alone).
-- **Going by the strict labeler helps**: when everybody does, and has X's skills, bad actors get half as much (only when tested alone).
-- **X's recommendation skills brought no measurable benefit here.** Within one network half of the persons have them and half do not,
-  and on all five measures the difference is noise. A person sees a hundred-odd things a week. From their own reactions
-  alone a ranking does not learn more than "which categories do they like, can this seller be trusted, is it too dear".
-  Whether it does better when it is trained on everybody's data, as a platform would, was not tested separately.
+Test reports, comparing prices, staged customers and the choice of a labeler were not run again for this version. The results of v0.4
+([runs/v0.4/RESULTS.en.md](runs/v0.4/RESULTS.en.md)): those who read test reports buy better things; asking several sellers per request showed no
+benefit; a counterfeiter that invents a few customers still cheats people out of more; and when everybody goes by the strict labeler, bad
+actors get half as much. The last two are significant only when tested alone.
 
-The numbers one by one, with what set each deal in motion and how much the speed of news matters, are in
-[runs/v0.4/RESULTS.en.md](runs/v0.4/RESULTS.en.md), written by `scripts/results_tables.py` from the report of every run.
+X's recommendation skills: within one network half of the persons have them and half do not. On four of five measures the difference is
+noise; those who have them get a little more out of what they buy (43 against 35 per person), significant only when tested alone and never seen
+in v0.4: a lead, not a finding.
+
+The numbers one by one, with what set each deal in motion, are in
+[runs/v0.5/RESULTS.en.md](runs/v0.5/RESULTS.en.md), written by `scripts/results_tables.py` from the report of every run.
 
 ### Also
 
 <!-- table: facts -->
-- **Conservation**: the bank's total was unchanged in 160 of all 160 runs; at most 0.00 was left in escrow at the end.
-- **Sellers' initiative**: 7046 (169) proposals; of those answered, 48 (1)% were let through (63 (2)% of honest sellers').
-- **Both drives**: 40 agents have both; 38.5 (0.8) of them both sold and bought.
-- **Supply chain**: makers ordered 26.6 (1.2) lots of inputs, 16.9 (0.3)% below the label price; production stood still for lack of them 0.1 (0.3) times; 220 (8) finished units were unsold at the end of the week (172 (9) sold).
-- **Reviewers**: the honest ones together spent 1923 (174) on samples, got 745 (138) back by selling them on, and earned 15 (5) in referrals.
-- **Bad actors**: 14.4 (4.8) counterfeits were ordered in the week, 9.9 (4.0) recognized on arrival, 4.5 (2.6) paid for; bad actors got 2.8 (1.4)% of what persons spent; the counterfeiter went through 6.0 (0.0) names.
-- **Meeting people**: 25.2 (4.8) persons were open to it, their agents showed them 56.6 (29.8) candidates and sent 31.3 (15.7) requests, and 7.2 (4.2) pairs said yes on both sides. How alike the true tastes of such a pair are: 0.79 (0.03); of any two who could have met: 0.58 (0.02).
+- **Conservation**: the bank's total was unchanged in 110 of all 110 runs; at most 0.00 was left in escrow at the end.
+- **Sellers' initiative**: 2751 (187) proposals; of those answered, 29 (3)% were let through (56 (3)% of honest sellers').
+- **Both drives**: 40 agents have both; 39.0 (0.0) of them both sold and bought.
+- **Supply chain**: makers ordered 26.1 (1.4) lots of inputs, 16.1 (1.1)% below the label price; production stood still for lack of them 0.1 (0.3) times; 221 (7) finished units were unsold at the end of the week (170 (14) sold).
+- **Reviewers**: the honest ones together spent 1880 (98) on samples, got 691 (157) back by selling them on, and earned 16 (8) in referrals.
+- **Bad actors**: 16.8 (2.9) counterfeits were ordered in the week, 12.1 (3.6) recognized on arrival, 4.7 (1.3) paid for; bad actors got 3.1 (1.1)% of what persons spent; the counterfeiter went through 6.0 (0.0) names.
+- **Meeting people**: 25.6 (3.7) persons were open to it, their agents showed them 60.1 (19.1) candidates and sent 30.5 (11.2) requests, and 7.4 (3.5) pairs said yes on both sides. How alike the true tastes of such a pair are: 0.79 (0.03); of any two who could have met: 0.59 (0.03).
 <!-- /table -->
 
 ### Size
 
-The same code and the same seed, from 56 agents to 1000: every size got through the week without a cent missing, and all but the
-smallest met more than 98% of requests. From 100 to 1000 agents, each agent has 60% more messages, stores 8 times as
-much and has 8.5 times the traffic. What it stores is bounded, because only so much is kept per topic; at 1000 agents the
-persons' side has used up almost nine tenths of that. The numbers for each size, where the traffic goes and what is still
-open are in [docs/SCALE.md](docs/SCALE.md).
+The same code and the same seed, from 56 agents to 1000: every size got through the week without a cent missing. From 100 to 1000
+agents, each agent has 49% more messages, stores 7 times as much and has 4.0 times the traffic; over the same distance the
+traffic of v0.4 grew 8.5 times. The numbers for each size, where the traffic goes and what is still open are in [docs/SCALE.md](docs/SCALE.md).
 
 ### Do the books balance?
 
@@ -219,10 +308,10 @@ open are in [docs/SCALE.md](docs/SCALE.md).
 every answer, one after the other; whoever died starts again from its files, and at the end the bank's statement is held
 against the escrow's contracts. No money too much or too little; no request paid for twice; everything that was paid for has
 been shipped, and nothing else; no order left hanging. In the last few kinds everybody acts at the same time and waits for
-nobody. 5920 runs, and none in which the books were wrong; section 5 of [docs/NODE.md](docs/NODE.md) says how many of which kind.
+nobody. 5,794 runs, and none in which the books were wrong; section 5 of [docs/NODE.md](docs/NODE.md) says how many of which kind.
 
-The same with real processes: a hundred agents, one process each, 30 rounds each, took 228 seconds and made 170 deals. The
-second time there were 25 random `kill -9` on the way, and 168 deals. No round failed either time; at the end the bank had the
+The same with real processes: a hundred agents, one process each, 30 rounds each, took 231 seconds and made 170 deals. The
+second time there were 25 random `kill -9` on the way, and 171 deals. No round failed either time; at the end the bank had the
 same money as at the beginning, nothing was stuck in escrow, and bank and escrow agreed on every order.
 
 ## What an agent is
@@ -236,7 +325,7 @@ same money as at the beginning, nothing was stuck in escrow, and bank and escrow
                 │ short▼  │                                                                                        │
  others' supply ┼─▶ buy drive    look for what is needed, and with time to spare for what may please → evidence   ─┼─▶ buys
  (offers and    │                → compare prices → pay into escrow → inspect and review                           │
-  supply cards) │  each drive has a profile or capabilities, a memory, skills (basic ones, X's if wanted), a brain │
+  supply cards) │  each drive has a profile or capabilities, a memory and skills; a language model can do the reading│
                 └──────────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -251,8 +340,13 @@ Supply and demand each come in two forms, all of them signed objects:
 | demand | `Intent` | `InterestCard` |
 
 - **Active does not mean spam.** A proposal has to name something that its recipient has signed: an interest card with
-  that category, a request that is still open, or a subscription to this seller. Without it, it does not get into the
-  queue. Strangers together can have at most half of the attention.
+  that category, a request that is still open, or a subscription to this seller. And it has to bring something they do not
+  know: nobody knocks with what everybody can have, unless they do not look for themselves. Strangers together can have at most half of the attention.
+- **A price for you alone, next to what everybody pays.** A seller may go lower for one person, but has to send the public price
+  along, and the page shows both. It is never higher than the public one.
+
+<img src="docs/img/alone.en.png" alt="A price for you alone: 24.50, others pay 36.00" width="560">
+
 - **Every decision has a reason**, and the principal can look it up: why something was let in, turned away, or bought
   from this seller. Each refusal goes back to the seller, signed, and the seller changes its price or whom it approaches.
 - **The principal authorizes the money** (AP2). The agent does not hold the principal's key; what it may buy and how
@@ -266,7 +360,7 @@ What happens at each step is in the [architecture](docs/ARCHITECTURE.md), every 
 
 ## X's recommendation algorithm as skills
 
-Ported from [xai-org/x-algorithm](https://github.com/xai-org/x-algorithm) @ `706805e` (2026-12-18, Apache-2.0);
+Ported from [xai-org/x-algorithm](https://github.com/xai-org/x-algorithm) @ `7e15606` (2026-12-23, Apache-2.0);
 `scripts/fetch_upstream.sh` fetches the pinned version. What was ported and what was not:
 [docs/UPSTREAM.md](docs/UPSTREAM.md).
 
@@ -280,55 +374,45 @@ Ported from [xai-org/x-algorithm](https://github.com/xai-org/x-algorithm) @ `706
 
 Agents without them work with the basic skills.
 
-## Letting a language model decide
-
-Any OpenAI-compatible server will do, for example vLLM on a GPU machine:
-
-```bash
-vllm serve Qwen/Qwen3-8B --port 8000
-export AGORA_LLM_BASE_URL=http://<host>:8000/v1 AGORA_LLM_MODEL=Qwen/Qwen3-8B
-python -m agora.sim.run --agents 30 --rounds 6 --llm 0.5 --trajectories runs/llm/decisions.jsonl
-```
-
-Half of the persons and makers decide with the model and the rest by rules, in one network. Every decision of the model
-passes the same checks as the rules' decisions; talking the model into something does not get anyone past the limits the
-principal has set. The decisions are written down as JSON lines together with their rewards (computed from signed
-settlements and the principal's reactions), ready to train on. **It has not been evaluated with a real model yet.**
-
 ## Commands
 
-```bash
-pytest                                                          # all tests, about 5 minutes
-python -m agora.sim.run --agents 100                            # a week of 100 agents, about two minutes
-python -m agora.sim.run --agents 100 --platform                 # the same with a platform that distributes
-python -m agora.sim.run --agents 100 --no-seller-push           # sellers approach nobody, word still travels
-python -m agora.sim.run --agents 100 --no-seller-push --no-publishing      # sellers take no initiative, they only answer
-python -m agora.sim.run --agents 100 --no-buyer-pull            # buyers take none, they only look at what comes
-python -m agora.sim.run --agents 100 --gossip 1                 # news travels six times slower
-python -m agora.sim.compare runs/v0.4                           # compare the arms, paired by seed
-python scripts/results_tables.py runs/v0.4 --into README.md README.en.md   # write the tables above again
-
-python -m agora.node.localnet --dir /tmp/net --ticks 20 --kill 15          # real processes, kill -9 at random, then an audit
-python -m agora.node.crashtest                                  # every process dies once at every step
-python -m agora.node.crashtest --busy 400                       # everybody acts at once and waits for nobody
-python -m agora.node --config examples/localnet/mei.toml        # only your own agent, joining a network that is there
-```
+| Command | What it does |
+|---|---|
+| `pytest` | all tests, about 10 minutes on one core |
+| `python -m agora.sim.run --agents 100` | a week of 100 agents, about two and a half minutes |
+| `python -m agora.sim.run --agents 100 --platform` | the same with a platform that distributes |
+| `python -m agora.sim.run --agents 100 --no-seller-push` | sellers approach nobody, word still travels |
+| `python -m agora.sim.run --agents 100 --old-doors` | sellers knock with what everybody can have (as in v0.4) |
+| `python -m agora.sim.run --agents 100 --no-buyer-pull` | buyers take no initiative, they only look at what comes |
+| `python -m agora.sim.compare runs/v0.5` | compare the arms, paired by seed |
+| `python scripts/results_tables.py runs/v0.5 --into README.md README.en.md` | write the tables above again |
+| `python -m agora.sim.words --cases 200` | how often an agent that cannot read buys the wrong thing |
+| `AGORA_LLM_PROVIDER=anthropic python -m agora.sim.words --cases 40 --llm` | Claude reads (key in ANTHROPIC_API_KEY) |
+| `python -m agora.sim.run --words --stand-in` | a market in which people say what they want, read by a stand-in |
+| `AGORA_LLM_PROVIDER=anthropic python -m agora.sim.run --words --llm` | the same market, read by Claude |
+| `python -m agora.node.localnet --dir /tmp/agora-claude --claude` | the demo network, and Claude reads for your agent |
+| `python -m agora.node.localnet --dir /tmp/net --ticks 20 --kill 15` | real processes, kill -9 at random, then an audit |
+| `python -m agora.node.crashtest` | every process dies once at every step |
+| `python -m agora.node.crashtest --busy 400` | everybody acts at once and waits for nobody |
+| `python -m agora.node --config examples/localnet/mei.toml` | only your own agent, joining a network that is there |
 
 How to put a node on the public Internet (HTTPS, limits, nothing inside your network can be reached through it) is in
 [docs/NODE.md](docs/NODE.md), with an example in `examples/public/`.
 
 ## What these results do not show
 
-- **This is a research prototype. Do not put real money into it.** Four rounds of independent verification each found ways
-  to lose money, and one more came to light in three error lines in the logs of a hundred real processes. What was found
-  is fixed; that does not mean nothing is left.
+- **This is a research prototype. Do not put real money into it.** Agents that took no part in the development have verified it twelve times, and found something every time: 95
+  problems in the four rounds of v0.4, and 99 in the eight since, 15 of them severe. The last one still found two severe ones, and nobody
+  independent has looked at what was repaired and changed after it.
+- **The real model that was tested is Sonnet 5.6, not 5.5**, and its answers were brought in batches by sub-agents, not over the API.
+  The requests and offers are put together from templates and are tidier than what real shops write.
 - **The economy is synthetic.** Tastes and qualities are generated; the numbers are no estimate of a real market.
 - **The platform baseline has no advertising, no goods of its own, no warehouses**, and no recommendations between
   friends. It answers how much is gained by distributing from one place instead of everybody looking for themselves.
   Sellers do not raise prices because of the commission, so on platforms A and B "to persons" is too high and "to
   sellers" too low.
-- **One week.** For the first two days the news is still on its way through a new network, and that counts. Longer
-  periods have not been measured.
+- **The comparisons last one week.** For the first two days the news is still on its way through a new network, and that counts. Which does better
+  over a longer time was not measured. Real nodes were run for 120 days on a virtual clock, which tells whether something breaks.
 - **There are three bad actors, and they are not very clever.** Escrows, carrier and bank are honest. The demo carrier
   signs for what it is told; a real one has to connect its own scans.
 - **Bank and escrow are single points of failure**, and a node keeps the principal's key in the same process as the agent.
@@ -341,21 +425,21 @@ The longer list is in section 17 of the [architecture](docs/ARCHITECTURE.md), wh
 |---|---|
 | [Architecture](docs/ARCHITECTURE.md) | the design, what each drive does each round, threat model, limits of the conclusions, roadmap (Chinese) |
 | [Protocol](docs/PROTOCOL.md) | every message and signed object (Chinese) |
-| [Node](docs/NODE.md) | running your own agent: configuration, files, the public Internet, the page (Chinese) |
+| [Node](docs/NODE.md) | running your own agent: configuration, files, the public Internet, the page, connecting a model (Chinese) |
 | [Scale](docs/SCALE.md) | 56 to 1000 agents (Chinese) |
-| [Design and record of v0.4](docs/DESIGN-v0.4.md) | why it is the way it is, what changed on the way (Chinese) |
+| [Design and record of v0.5](docs/DESIGN-v0.5.md) | why it is the way it is, what was tried and dropped (Chinese) |
 | [Verification reports](docs/reports/) | what agents that took no part in the development found (partly English) |
 | [Upstream](docs/UPSTREAM.md) | X's algorithm, A2A, AP2 (Chinese) |
 | [Changelog](CHANGELOG.md) | the versions (Chinese) |
 
 The code is in `agora/`: `agents/` (the two drives, bank, escrow, carrier, labeler, meeting people), `mind/` (profile,
-memory, brains), `skills/`, `protocol/` (signed objects, mandates, settlements), `ranking/` (the port of X's stack),
+memory, brains, reading), `skills/`, `protocol/` (signed objects, mandates, settlements, packing), `ranking/` (the port of X's stack),
 `a2a/`, `node/` (one process per agent), `sim/` (the synthetic economy and the platform baseline).
 
 ## How it was made
 
-By a group of agents: a lead that designs and builds, and agents that took no part in it and verify it, whose job is to
-find fault. In this version four rounds of verification found 95 problems, 27 of them severe; each was dealt with and has a test. Roles, process and rules are in [docs/TEAM.md](docs/TEAM.md) (Chinese), the role definitions in
+By a group of agents: a lead that designs and builds; agents that took no part in it and verify it, whose job is to find
+fault; and, for the tests with a real model, agents that answer and see nothing but the questions. In this version eight rounds of verification found 99 problems, 15 of them severe; each was dealt with. Roles, process and rules are in [docs/TEAM.md](docs/TEAM.md) (Chinese), the role definitions in
 `.claude/agents/`, ready to be used again.
 
 ## License

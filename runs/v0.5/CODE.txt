@@ -1,0 +1,52 @@
+The runs in this folder were made in the night from 2026-12-23 to 24, from two frozen copies of the code.
+
+  first copy    commit a48003e557fc8308dd8224c80e5b86c92555e21f
+                agora/ fingerprint f1b17183784165b0cd9c9d663bc98674df312696f8721d29a2983577f4f585bc
+  second copy   commit 9be0054d3286c9571f6a8e7fd3fe13d378a55052: the code of this version
+                agora/ fingerprint 998b2b6a76c37a5973e26ab5a3a754ba7decfe34973f0d3f8e448c58f673caca
+  fingerprint   find agora \( -name '*.py' -o -name '*.html' \) -not -path '*__pycache__*' | LC_ALL=C sort | xargs sha256sum | sha256sum
+
+What is different: on the first copy sellers went to nobody's door with what everybody can have. The results of no-buyer-pull showed what that does to those
+who do not look for themselves (they are in first-copy/, with one of no-browse). On the second, an agent that does not look says so in its interest card, and sellers come to it
+all the same (docs/DESIGN-v0.5.md, 2.5). So this was changed after results had been seen, and the arms that it can touch were run again.
+
+Every run:  python -m agora.sim.run --agents 100 --seed <27..36> --out <folder>  and, by folder:
+
+  full                      (nothing else)
+  platform                  --platform
+  platform-bargain          --platform --platform-bargain
+  platform-free             --platform --platform-bargain --platform-commission 0
+  no-seller-push            --no-seller-push
+  old-doors                 --old-doors
+  no-private-prices         --no-private-prices
+  no-publishing             --no-publishing                      (seeds 27..31)
+  only-answers              --no-seller-push --no-publishing     (seeds 27..31)
+  no-buyer-pull             --no-buyer-pull                      (second copy)
+  old-doors-no-buyer-pull   --old-doors --no-buyer-pull          (second copy)
+  no-browse                 --no-browse                          (second copy, seeds 27..31)
+  only-needs                --no-seller-push --no-browse         (second copy, seeds 27..31)
+  scale/<n>                 --agents <n> --seed 27               (one run each)
+
+  words/category            --words                              (56 agents, as the next two; no --agents)
+  words/exact-words         --words --exact-words
+  words/reads               --words --stand-in 0.005 0.005 0.024
+
+By default everybody looks for themselves, their cards say nothing more than before, and nothing else can have changed. To be certain, one seed of every other
+folder was run again on the second copy, and each gives the same report, item by item, but for wall_seconds:
+  full/seed28, no-private-prices/seed31, no-publishing/seed27, no-seller-push/seed29, old-doors/seed30, only-answers/seed28, platform-bargain/seed33, platform-free/seed34, platform/seed32, scale/56, words/category/seed35, words/exact-words/seed36, words/reads/seed27
+
+Seeds 17 to 20 were used while the code was being written, seeds 27 to 36 only for these runs. Earlier frozen copies of this version had been run on the
+same seeds, and were given up each time a verification found something that had to be repaired (docs/DESIGN-v0.5.md, section 5); the last time the results of
+five seeds had been seen by then.
+
+  reading/words.json            the test of reading, with Claude Sonnet 5.6 (docs/DESIGN-v0.5.md, section 1): 96 + 64 + 48 requests, seeds 701, 1701, 2701
+  reading/answers.jsonl         every question of it and every answer; from these the same table comes out again without a model
+  reading/market/seed27         a week of 56 agents in which that model reads for every buyer and every honest seller: --words --llm, seed 27
+  reading/market-answers.jsonl  its questions and answers. (Those of an earlier copy of the code are among them: 158 of the 212 questions were the same)
+                                Both were gone through again from these records on the second copy, with the same outcome.
+
+  crashes                       docs/NODE.md, section 5: 5794 runs, on the second copy
+  real processes                docs/NODE.md, section 5: python -m agora.node.localnet --agents 100 --ticks 30, and again with --kill 25 --seed 5 (second copy)
+
+Reports are whole for seed 27 of full, platform and words/reads. From the others the long lists that no table uses are left out (rounds, sample decisions,
+sellers other than the counterfeiter's shops). Tables: python scripts/results_tables.py runs/v0.5
