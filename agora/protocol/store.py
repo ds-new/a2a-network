@@ -385,21 +385,29 @@ class ObjectStore:
 
     def share_out(self, now: float) -> None:
         """Does more come in on a topic than can be kept for two days? Then take half as many sellers from now on; and twice as many
-        when there is room again. (Once in a while, not at every tick: a change takes its time to show.)"""
+        when there is room again. (Once in a while, not at every tick: a change takes its time to show.) With a new share it begins
+        anew what is too old: things of ours that there was no room for before may come back, and only what overflows from now on
+        says that the share is still too large."""
         fast: dict[str, bool] = {}
         for (t, cls), since in self.floors.items():
             if cls != "label" and now - since < COVERS_S:
                 fast[t] = True
         for t in fast:
             if now - self._shared_at.get(t, 0.0) >= SHARES_CHANGE_S and self.shares.get(t, 0) < 12:
-                self.shares[t], self._shared_at[t] = self.shares.get(t, 0) + 1, now
+                self._take_share(t, self.shares.get(t, 0) + 1, now)
                 for o in [o for o in self._topics[t].values() if not self._falls_to_us(o, t) and not self.known(o.author) and o.author != self.owner]:
                     self._drop_from_topic(o, t)
         for t in [t for t in self.shares if t not in fast and now - self._shared_at.get(t, 0.0) >= 4 * SHARES_CHANGE_S]:
             if all(n < 0.35 * self.per_topic[cls] for (on, cls), n in self._held.items() if on == t and cls != "label"):
-                self.shares[t], self._shared_at[t] = self.shares[t] - 1, now
-                if not self.shares[t]:
-                    del self.shares[t]
+                self._take_share(t, self.shares[t] - 1, now)
+
+    def _take_share(self, t: str, k: int, now: float) -> None:
+        self.shares[t], self._shared_at[t] = k, now
+        if not k:
+            del self.shares[t]
+        for at in [(on, cls) for on, cls in self.floors if on == t and cls != "label"]:
+            del self.floors[at]
+        self._seen, self._seen_before = set(), frozenset()      # (what had to go for lack of room is among it, and is welcome again)
 
     def _was_latest(self, what: str, version: tuple[float, str]) -> None:
         self._latest.pop(what, None)

@@ -180,6 +180,7 @@ class MerchantAgent(AgoraAgent):
         self.logistics = logistics
         self.referral_bps = referral_bps
         self.min_margin = min_margin
+        self.info_floor = 0.5            # a copy more costs nothing: how far below the list price one may go for somebody for whom that is too much
         self.ttl_hours = ttl_hours
         self.listings: dict[str, Listing] = {}
         self.offer_of_sku: dict[str, tuple[str, dict]] = {}
@@ -253,27 +254,29 @@ class MerchantAgent(AgoraAgent):
 
     def private_price(self, offer: dict, buyer: dict) -> float:
         """At what price would this be news for a buyer (as its card or its request describes it)? What everybody can have for less than
-        they are willing to pay, their agent knows already. But if it costs more than that, and we can do it for what they are willing to pay;
-        or if there is more of it on our shelf than there should be: then there is something to tell them. Never more than everybody pays."""
+        they are willing to pay, their agent knows already. But if it costs more than that, and we can do it for less: then halfway between
+        what is the least for us and what is the most for them, so that both have something of it. Or if there is more of it on our shelf than
+        there should be. Never more than everybody pays."""
         price, most = offer["price"]["amount"], (buyer.get("priceMax") or {}).get(offer["kind"])
         listing = self.listings.get(self.sku_of_offer.get(offer["offerId"], ""))
-        if listing is None or listing.kind != PHYSICAL or most is None or listing.min_quantity > 1:
+        if listing is None or price <= 0 or most is None or listing.min_quantity > 1:
             return price
+        lowest = self.floor_price(listing) if listing.kind == PHYSICAL else round(self.info_floor * listing.list_price, 2)
         if price > most:
-            less = round(0.97 * most, 2)
+            less = round((lowest + most) / 2, 2)
         elif self.overstocked(listing.category):
-            less = round(max(0.9 * price, self.floor_price(listing)), 2)
+            less = round(max(0.9 * price, lowest), 2)
         else:
             return price
-        return less if self.floor_price(listing) <= less <= CHEAPER * price else price
+        return less if lowest <= less <= CHEAPER * price and less <= most else price
 
     def private_offer(self, offer: dict, to: str, price: float) -> tuple[str, dict]:
         """The same article at a price that is for one agent and two days, and stays between the two."""
         lst = self.listings[self.sku_of_offer[offer["offerId"]]]
+        more = {"inventory": lst.inventory, "ship_regions": lst.ship_regions or None, "ship_days": 3} if lst.kind == PHYSICAL else {"paid_content": lst.content, "teaser": lst.teaser}
         token, mine = make_offer(
             self.key, producer_url=self.rpc_url, kind=lst.kind, title=lst.title, description=lst.description, category=lst.category, tags=lst.tags, price=price,
-            inventory=lst.inventory, ship_regions=lst.ship_regions or None, ship_days=3, referral_bps=0, ttl_hours=48.0, sku=lst.sku, min_quantity=lst.min_quantity,
-            trade=bool(offer.get("trade")), for_agent=to, instead_of=offer["offerId"])
+            referral_bps=0, ttl_hours=48.0, sku=lst.sku, min_quantity=lst.min_quantity, about=lst.about, trade=bool(offer.get("trade")), for_agent=to, instead_of=offer["offerId"], **more)
         self.sku_of_offer[mine["offerId"]] = lst.sku
         if self.on_publish:
             self.on_publish(mine["offerId"], mine, lst)

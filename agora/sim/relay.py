@@ -245,7 +245,7 @@ def main(argv: list[str] | None = None) -> int:
             for n, why in r["wrong"].items():
                 print(f"!!!!! {port}-{n} was not taken: {why}. Hand it in again with the next answers.")
             got += [(f"{port}-{q['n']}", q) for q in r["questions"]] if len(got) < args.most else []
-        if not got:
+        if alive and not got:
             if time.monotonic() > until:
                 print("NO QUESTIONS YET. Run the same command again (without --answers).")
                 return 0

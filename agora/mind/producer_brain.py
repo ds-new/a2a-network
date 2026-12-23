@@ -8,7 +8,7 @@ ProducerRuleBrain decides from demand, not from a broadcast list:
                    and, when goods do not sell, to mark them down and offer them again;
   phase "target":  which consumer agents to approach with which offer, if there is something
                    to tell them that they do not know yet: an answer to their request, a price
-                   for them alone, anything new to those who follow this seller (``news_only``);
+                   for them alone (``news_only``);
                    sampling P(accept) per (consumer, category) from a Beta posterior
                    seeded by the weight on their interest card and updated by their
                    signed accept/reject feedback. SimClusters (x_audience) can add
@@ -116,7 +116,7 @@ class ProducerRuleBrain:
                 if offer.get("about") and offer["about"]["producer"] == did:
                     continue  # a test report is not pitched to the producer it rates
                 price = agent.private_price(offer, a) if self.news_only else offer["price"]["amount"]
-                if self.news_only and a["source"] == "card" and price == offer["price"]["amount"]:
+                if self.news_only and a["source"] != "intent" and price == offer["price"]["amount"]:
                     continue           # their agent has it from the network, or can look it up: that is no reason to ring the bell
                 if a["source"] != "intent" and (agent.leave_alone(did) or agent.sent_lately(did, offer) or agent.too_much_for(did, offer, price)):
                     continue
