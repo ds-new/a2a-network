@@ -12,6 +12,7 @@ A2A carries these tokens in ``data`` parts:
 from __future__ import annotations
 
 import math
+from functools import lru_cache
 from typing import Any
 
 from .. import clock, ids
@@ -339,6 +340,16 @@ def article(offer: dict) -> str | None:
                 del _articles[old]
         _articles[oid] = content_id({k: v for k, v in offer.items() if k not in TERMS})
     return _articles[oid]
+
+
+def wording(offer: dict) -> str:
+    """What an offer says about the thing, whatever it costs today and whoever sells it: a hash of its text."""
+    return _wording(offer["title"], offer.get("description", ""), tuple(offer.get("tags", ())))
+
+
+@lru_cache(maxsize=20_000)
+def _wording(*text) -> str:
+    return content_id(list(text))
 
 
 # --------------------------------------------------------------------------- #

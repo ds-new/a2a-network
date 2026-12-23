@@ -77,7 +77,7 @@ from ..ranking.retrieval import offer_text, text_vector
 from ..protocol.store import CORE_KINDS, EVIDENCE_KINDS, label_topic, topic
 from ..ranking.value_model import BINARY_ACTIONS, ValueModelWeights
 from ..ranking.visibility import default_rules
-from ..skills.market import consumer_base_skills, evidence_view, need_fit
+from ..skills.market import NEED_FIT_MIN, consumer_base_skills, evidence_view, need_fit
 from ..skills.x_stack import consumer_x_skills, hydrate
 from ..protocol.social import make_invite, new_code, verify_invite
 from .base import AgoraAgent, Peer, reply
@@ -155,6 +155,7 @@ class ConsumerAgent(AgoraAgent):
         self.max_order_amount = max_order_amount or max_item_price   # most one order may cost (price x quantity)
         self.haggle = True                        # False: takes the first price or leaves it
         self.feedback_sources = FEEDBACK_SOURCES
+        self.reader = None                        # a model that reads what is asked for and what is on offer (see take_reader)
         self.on_purchase = None                   # hook(candidate, outcome, need): the sell drive writes a report on it, say
         self.on_input = None                      # hook(category, units, unit price): something for the sell drive's production is here
         self._asked_at: dict[str, float] = {}     # open orders -> when they were last asked about
@@ -876,6 +877,7 @@ class ConsumerAgent(AgoraAgent):
                         make_feedback(self.key, to=it.producer, offer_id=it.meta.get("sent_as", it.offer_id), decision="reject", reasons=reasons))
             elif d.action == "accept":
                 shown.append((it, d))
+                self.metrics.inc("asked_about", bool(d.args.get("near")))
                 self.memory.producers[it.producer]["accepted"] += 1
                 if it.source in self.feedback_sources:
                     feedback[it.offer["producerUrl"]].append(
@@ -982,9 +984,9 @@ class ConsumerAgent(AgoraAgent):
 
     def _came_of(self, action: str, target: str, what: str, value: float | None) -> None:
         """Tell the brain what came of a decision (one that keeps a record for training: LLMBrain with a log)."""
-        tell = getattr(self.brain, "outcome", None)
-        if tell is not None and value is not None:
-            tell(self, action, target, what, value)
+        for who in (self.brain, self.reader):
+            if value is not None and hasattr(who, "outcome"):
+                who.outcome(self, action, target, what, value)
 
     # ------------------------------------------------------------ the principal sees what was let through
     async def present(self, shown: list[tuple[Candidate, Decision]], report: dict) -> None:
@@ -1163,6 +1165,11 @@ class ConsumerAgent(AgoraAgent):
                 await self._book_purchase(it, outcome, need, report, defaultdict(list))
         return closed
 
+    def take_reader(self, reader) -> None:
+        """From now on, whether something is what a need asks for is read (agora/mind/reading.py) and not guessed from the category."""
+        self.reader = reader
+        self.skills.add(reader.skill())
+
     def train(self, epochs: int = 2, window: int = 200) -> float | None:
         if not self.skills.has("x_rank") or not self.examples:
             return None
@@ -1311,7 +1318,7 @@ class ConsumerAgent(AgoraAgent):
                     obs["browse"] = obs.get("browse", 1) - 1
                 if "need" in d.args:      # "and this is what they asked for" closes the request: only if it is, and is free
                     n, it = needs.get(d.args["need"]), by_id[d.target]
-                    if n is None or it.offer["price"]["amount"] > 0 or need_fit(self, it, n) < ConsumerRuleBrain().need_fit_min:
+                    if n is None or it.offer["price"]["amount"] > 0 or need_fit(self, it, n) < NEED_FIT_MIN:
                         del d.args["need"]
             if d.action == "buy":  # the model may only buy for an open need, of the right kind, near its price
                 n, it = needs.get(d.args.get("need")), by_id[d.target]
@@ -1320,7 +1327,7 @@ class ConsumerAgent(AgoraAgent):
                         or (n.only_producer and it.producer != n.only_producer)
                         or it.offer.get("minQuantity", 1) > n.quantity):
                     continue
-                if need_fit(self, it, n) < ConsumerRuleBrain().need_fit_min:
+                if need_fit(self, it, n) < NEED_FIT_MIN:
                     veto(d, "not-what-was-asked-for")     # close is not enough, whatever the seller's text says
                     continue
                 d.args["reservation"] = n.max_price

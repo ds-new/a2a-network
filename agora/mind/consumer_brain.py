@@ -21,7 +21,7 @@ from __future__ import annotations
 from collections import Counter
 
 from ..protocol.schema import PHYSICAL
-from ..skills.market import UNTESTED_Q, need_fit
+from ..skills.market import NEED_FIT_MIN, UNTESTED_Q, need_fit
 from .brain import Decision
 
 EXPLAIN = {
@@ -40,7 +40,7 @@ SOURCE_RANK = {"friend": 0, "review": 1, "intent": 2, "subscribed": 3, "producer
 
 
 class ConsumerRuleBrain:
-    def __init__(self, accept_threshold: float = 0.22, need_fit_min: float = 0.55, x_blend: float = 0.5,
+    def __init__(self, accept_threshold: float = 0.22, need_fit_min: float = NEED_FIT_MIN, x_blend: float = 0.5,
                  explore_slots: int = 1, explore_rate: float = 0.35, explore_max_shows: int = 2,
                  block_after: int = 6, block_precision: float = 0.2, pull: bool = True, hold_ticks: int = 3):
         self.hold_ticks = hold_ticks   # how many ticks something relevant waits for attention before it is turned down
@@ -53,6 +53,7 @@ class ConsumerRuleBrain:
     async def decide(self, agent, obs: dict) -> list[Decision]:
         exclude = obs.get("exclude", set())
         decisions = await self.gather(agent, obs)
+        await self._read(agent, obs["items"], obs)
         items = self._dedupe([it for it in obs["items"] if it.offer_id not in exclude])
         needs = [n for n in self._open(agent, obs) if n.need_id not in exclude]
         if items:
@@ -71,6 +72,11 @@ class ConsumerRuleBrain:
     def _is_new(agent, it) -> bool:
         return it.offer["price"]["amount"] > 0 or it.offer_id not in agent.memory.decided
 
+    async def _read(self, agent, items: list, obs: dict) -> None:
+        """If the agent has a model that reads: what do the words say of the offers that could be what is asked for?"""
+        if agent.reader is not None:
+            await agent.skills.call(agent, "read_offers", items=items, needs=self._open(agent, obs))
+
     async def gather(self, agent, obs: dict) -> list[Decision]:
         """Go and get what open needs require: search, ask producers, ask friends. And with attention to spare, what
         the principal might like among all that is known here. What is found is added to obs["items"]. Once per tick,
@@ -79,7 +85,7 @@ class ConsumerRuleBrain:
             return []
         obs["gathered"] = True
         prof, skills, decisions = agent.profile, agent.skills, []
-        items = self._dedupe(obs["items"])
+        items, looked = self._dedupe(obs["items"]), []
         for need in self._open(agent, obs) if self.pull else []:
             # information before the purchase: once per need for goods, ask those who test this category
             if (prof.use_evidence and need.kind == PHYSICAL and need.purpose == "use" and not need.asked_reviewers
@@ -106,7 +112,10 @@ class ConsumerRuleBrain:
             fresh = [g for g in found if not agent.done_with(g.offer) and g.offer_id not in known]
             items = self._dedupe(items + fresh)
             obs["items"].extend(fresh)
-            if (not any(self._would_do(agent, g, need) for g in fresh) and need.attempts >= 1
+            looked.append((need, fresh))
+        await self._read(agent, items, obs)
+        for need, fresh in looked:
+            if (not any(self._would_do(agent, g, need) for g in (fresh if agent.reader is None else items)) and need.attempts >= 1
                     and need.intent_token is None):
                 decisions.append(Decision("intent", need.need_id, reason="search, producers and friends had nothing "
                                           "suitable; broadcasting a signed intent so producers can come to us"))
@@ -192,7 +201,7 @@ class ConsumerRuleBrain:
             taken.add(best.offer_id)   # the others were only asked for a price: they may still be shown
 
         # close to a need, and not by its words what was asked for: bought by nobody but the principal
-        for need in needs if prof.exact_words else []:
+        for need in needs if prof.exact_words or agent.reader is not None else []:
             near = [it for it in ok if it.offer_id not in taken and it.offer_id not in agent.memory.decided
                     and fits[it.offer_id][0] is need and 0.25 < fits[it.offer_id][1] < self.need_fit_min
                     and it.offer["price"]["amount"] <= need.max_price]

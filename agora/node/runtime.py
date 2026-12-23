@@ -52,6 +52,7 @@ from ..mind.brain import Brain, LLMBrain
 from ..mind.consumer_brain import ConsumerRuleBrain
 from ..mind.producer_brain import ProducerRuleBrain
 from ..mind.profile import UserProfile
+from ..mind.reading import Reader
 from ..mind.trajectory import Trajectories
 from ..protocol.records import sign_instruction
 from ..protocol.schema import INFORMATION, PHYSICAL
@@ -210,9 +211,13 @@ class Model:
         # the last ones are held back: what comes of a decision is known later
         return cls(client, Trajectories(limit=200, path=st.private_file(cfg.state_dir / st.TRAJECTORIES)) if m.record else None)
 
-    def mind(self, rules: Brain, cfg: NodeConfig) -> LLMBrain:
+    def reader(self, cfg: NodeConfig) -> Reader:
         m = cfg.model
-        return LLMBrain(rules, cfg=self.client.cfg, client=self.client, timeout=m.timeout_s, max_items=m.max_items,
+        return Reader(self.client, max_items=m.max_items, calls_per_day=m.calls_per_day, timeout=m.timeout_s, log=self.log, looks_on=m.looks_on)
+
+    def mind(self, rules: Brain, cfg: NodeConfig) -> Brain:
+        m = cfg.model
+        return rules if not m.decides else LLMBrain(rules, cfg=self.client.cfg, client=self.client, timeout=m.timeout_s, max_items=m.max_items,
                         calls_per_day=m.calls_per_day, log=self.log, shadow=m.looks_on)
 
 
@@ -271,6 +276,8 @@ def build_agent(cfg: NodeConfig, *, identity: dict, services: Services, http=Non
         seller.make_listing = listing_factory(cfg.sell, seller)
     if buyer is not None:
         buyer.confirm_within_s = cfg.principal.confirm_within_hours * 3600.0
+        if model is not None:
+            buyer.take_reader(model.reader(cfg))
     return agent
 
 

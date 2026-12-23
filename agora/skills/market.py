@@ -12,6 +12,7 @@ from collections import Counter, defaultdict
 from functools import lru_cache
 
 from .. import clock
+from ..mind.reading import FITS, NO, OPEN
 from ..mind.skills import Skill
 from ..protocol.records import sign_instruction, verify_settlement
 from ..protocol.schema import INFORMATION, PHYSICAL, card_price_cap, endorsement_chain, verify_offer
@@ -54,7 +55,27 @@ def words_found(need, offer: dict) -> float:
     return share_of_words(need.text, need.category, offer)
 
 
+def says_more(need) -> bool:
+    """Does a request say more than which category it is about? (What an agent orders for its own production does not.)"""
+    return need.purpose == "use" and bool(telling_words(need.text) - telling_words(need.category.replace(":", " ").replace("-", " ")))
+
+
+def could_be(agent, item: Candidate, need) -> bool:
+    """All but the words: is it the kind of thing, from somebody who comes into question, to be had by the piece and here, at a price
+    that can come down to the limit? And not something the agent is done with."""
+    o, price = item.offer, item.offer["price"]["amount"]
+    return (o["kind"] == need.kind and o["category"] == need.category and o["producer"] != agent.did and o["producer"] not in agent.blocked
+            and (not need.only_producer or o["producer"] == need.only_producer) and o.get("minQuantity", 1) <= need.quantity
+            and price <= need.max_price * (1.15 if agent.haggle else 1.0) and not agent.done_with(o) and agent.memory.may_ask(o["offerId"])
+            and (o["kind"] != PHYSICAL or agent.profile.region in o["shipping"]["regions"]) and (price > 0 or o["offerId"] not in agent.memory.decided))
+
+
+NEED_FIT_MIN = 0.55    # an offer with at least this fit is what a need asks for
+
+
 def need_fit(agent, item: Candidate, need) -> float:
+    """How far an offer is what a need asks for: by what a model made of the words, if the agent has one that reads (agora/mind/reading.py),
+    else by the category and the words they have in common."""
     o = item.offer
     if o["kind"] != need.kind or o["category"] != need.category:
         return 0.0
@@ -62,7 +83,10 @@ def need_fit(agent, item: Candidate, need) -> float:
         return 0.0
     if o.get("minQuantity", 1) > need.quantity:   # a wholesale lot does not meet a need for one
         return 0.0
-    sim = float(agent.text_vec(item.offer_id, o) @ text_vector(need.text))
+    said = agent.memory.reading(need.need_id, o)
+    if said == NO or (said is None and agent.reader is not None and agent.reader.counts and says_more(need)):
+        return 0.0                      # read, and it is something else; or it has not been read yet
+    sim = float(agent.text_vec(item.offer_id, o) @ text_vector(need.text)) if said is None else 1.0
     fit = 0.6 + 0.4 * min(1.0, 2 * sim)
     price = o["price"]["amount"]
     if price > need.max_price and not agent.haggle:     # the price on the label is the price
@@ -71,8 +95,8 @@ def need_fit(agent, item: Candidate, need) -> float:
         fit *= 0.4
     elif price > need.max_price:        # may come down in negotiation
         fit *= 0.85
-    if agent.profile.exact_words and words_found(need, o) < ENOUGH_WORDS:
-        fit = min(0.6 * fit, 0.5)       # the right kind of thing, and by its words not what was asked for
+    if said == OPEN or (said != FITS and agent.profile.exact_words and words_found(need, o) < ENOUGH_WORDS):
+        fit = min(0.6 * fit, 0.5)       # the right kind of thing, and by its words not (or not surely) what was asked for
     return round(fit, 3)
 
 
@@ -164,7 +188,7 @@ async def search_local(agent, need=None, k: int = 10, explore: bool = False) -> 
         if need is not None:
             if cat != need.category or p["kind"] != need.kind:
                 continue
-            if need.only_producer and p["producer"] != need.only_producer:
+            if need.only_producer and p["producer"] != need.only_producer or agent.memory.reading(need.need_id, p) == NO:
                 continue
             s = float(agent.text_vec(oid, p) @ want)
         elif explore:

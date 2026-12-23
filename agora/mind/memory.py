@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import defaultdict, deque
 
 from .. import clock
-from ..protocol.schema import article, shelf_mark
+from ..protocol.schema import article, shelf_mark, wording
 
 
 def _counter() -> defaultdict:
@@ -67,7 +67,18 @@ class Memory:
         self.unsafe = Recent()    # offers turned down as unsafe/blocked/untrusted (never reconsidered)
         self.sent_back: dict[str, list[float]] = {}      # what went back (see shelf_mark) -> when, each time
         self.read = Recent()      # hashes of texts the principal has: free ones they were shown, others they bought
+        self.readings: dict[tuple[str, str], str] = {}   # (a need, the words of an offer) -> "fits", "open" or "no": read once, as neither changes
         self.offered = Recent()   # hashes of texts they were offered: the same one in a new offer is no news (they may still buy it)
+
+    def keep_reading(self, need_id: str, offer: dict, verdict: str) -> None:
+        """What a model that read both made of a request and an offer (agora/mind/reading.py)."""
+        self.readings[need_id, wording(offer)] = verdict
+        if len(self.readings) > 20_000:
+            for old in list(self.readings)[:4_000]:
+                del self.readings[old]
+
+    def reading(self, need_id: str, offer: dict) -> str | None:
+        return self.readings.get((need_id, wording(offer))) if self.readings else None
 
     def went_back(self, offer: dict, at: float | None = None) -> None:
         """Not this thing again for a while, whatever it costs tomorrow. (An offer changes with every change of its price. What

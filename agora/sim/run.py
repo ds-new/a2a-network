@@ -251,10 +251,15 @@ def main() -> int:
     ap.add_argument("--seeds", type=int, default=1, help="repeat with seeds seed, seed+1, ...")
     ap.add_argument("--no-scammers", action="store_true")
     ap.add_argument("--llm", type=float, nargs="?", const=1.0, default=0.0, metavar="SHARE",
-                    help="share of persons and makers whose agent decides with a model (see agora/llm.py for which)")
+                    help="share of persons whose agent has a model that reads (see agora/llm.py for which)")
     ap.add_argument("--llm-looks-on", action="store_true", help="with --llm: the model is asked, and the rules decide")
     ap.add_argument("--trajectories", default="", metavar="FILE",
                     help="with --llm: write what the models saw, decided and got for it, one JSON line per decision")
+    ap.add_argument("--llm-decides", action="store_true", help="with --llm: the model takes the decisions, too, and makers have one as well")
+    ap.add_argument("--words", action="store_true", help="an economy in which it matters what a request and an offer say (agora/sim/worded.py)")
+    ap.add_argument("--exact-words", action="store_true", help="with --words: agents buy only what has the words of the request, and ask about the rest")
+    ap.add_argument("--stand-in", type=float, nargs="*", metavar="P", help="with --words: agents have a stand-in for a model that reads. It takes a "
+                    "wrong thing for the right one, overlooks the right one, asks about it with these probabilities (default: none of the three)")
     ap.add_argument("--no-producer-learning", action="store_true", help="comparison: producers ignore feedback")
     ap.add_argument("--no-seller-push", action="store_true", help="comparison: nobody approaches anybody")
     ap.add_argument("--no-publishing", action="store_true", help="comparison: what is on offer is shown to who asks, and not passed on")
@@ -280,13 +285,16 @@ def main() -> int:
                  "AGORA_LLM_MODEL), or start python -m agora.sim.mock_llm")
     if (args.platform_bargain or args.platform_commission != 15.0) and not args.platform:
         ap.error("--platform-bargain and --platform-commission are about the --platform baseline")
-    if (args.trajectories or args.llm_looks_on) and not args.llm:
-        ap.error("--trajectories and --llm-looks-on are about models: they need --llm")
+    if (args.trajectories or args.llm_looks_on or args.llm_decides) and not args.llm:
+        ap.error("--trajectories, --llm-looks-on and --llm-decides are about models: they need --llm")
+    if (args.exact_words or args.stand_in is not None) and not args.words:
+        ap.error("--exact-words and --stand-in are about what the words say: they need --words")
     reports = []
     for i in range(args.seeds):
         kw = dict(transport=args.transport, seed=args.seed + i, platform=args.platform, wash=args.wash,
                   platform_bargain=args.platform_bargain, platform_commission_bps=round(100 * args.platform_commission),
-                  scammers=not args.no_scammers, llm=args.llm, llm_looks_on=args.llm_looks_on, trajectories=args.trajectories,
+                  scammers=not args.no_scammers, llm=args.llm, llm_looks_on=args.llm_looks_on, llm_decides=args.llm_decides, words=args.words, exact_words=args.exact_words,
+                  stand_in=None if args.stand_in is None else dict(zip(("takes_wrong", "overlooks", "asks"), args.stand_in)), trajectories=args.trajectories,
                   producer_learning=not args.no_producer_learning, seller_push=not args.no_seller_push, publish=not args.no_publishing,
                   buyer_pull=not args.no_buyer_pull, evidence=not args.no_evidence,
                   compare_quotes=not args.no_compare, browse=not args.no_browse, x_fraction=args.x_share,

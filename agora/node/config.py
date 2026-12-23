@@ -177,14 +177,16 @@ class LimitsConfig:
 
 @dataclass
 class ModelConfig:
-    """A language model that decides, within what the code allows; without this table the built-in rules do."""
+    """A language model that reads: is this what was asked for? The rest is counted by the built-in rules, which without this table
+    go by the category and the words that are the same."""
     base_url: str                    # Claude: https://api.anthropic.com. Or any OpenAI-compatible server, e.g. vLLM: http://127.0.0.1:8000/v1
     name: str
     provider: str = "openai"         # which API the server speaks: anthropic, or openai (most others do)
     api_key_env: str | None = None   # the name of the environment variable that holds the key (never the key itself)
     json: str = "off"                # have the server enforce the reply format: schema, object, or off
     effort: str = "medium"           # Claude: how much it thinks before it answers
-    looks_on: bool = False           # it is asked, and what it would do is recorded; what is done is what the rules say
+    decides: bool = False            # it takes the decisions as well, within what the code allows (some seven times as many questions)
+    looks_on: bool = False           # it is asked, and what it says is recorded; what is done is what the rules say
     calls_per_day: int = 200
     concurrency: int = 4
     max_items: int = 24              # how much it is given to read at a time; the rest goes to the rules
@@ -372,7 +374,8 @@ def _model(t: _Table) -> ModelConfig:
         provider=provider, base_url=_url(f"{t.path}.base_url", t.str("base_url", *[known["base_url"]] if known else ())),
         name=t.str("name", *[known["model"]] if known else ()), api_key_env=t.str("api_key_env", known.get("key")),
         json=t.str("json", known.get("json", "off"), choices=("off", "schema") if known else ("off", "object", "schema")),
-        effort=t.str("effort", CLAUDE["effort"], choices=("low", "medium", "high", "xhigh", "max")), looks_on=t.bool("looks_on", False),
+        effort=t.str("effort", CLAUDE["effort"], choices=("low", "medium", "high", "xhigh", "max")),
+        decides=t.bool("decides", False), looks_on=t.bool("looks_on", False),
         calls_per_day=t.num("calls_per_day", 200, lo=0, integer=True), concurrency=t.num("concurrency", 4, lo=1, integer=True),
         max_items=t.num("max_items", 24, lo=1, integer=True), timeout_s=t.num("timeout_s", known.get("timeout_s", 60.0), lo=1.0),
         record=t.bool("record", False))

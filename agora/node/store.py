@@ -368,6 +368,7 @@ def snapshot_buyer(b) -> dict:
         "decided": list(b.memory.decided), "bought": list(b.memory.bought), "unsafe": list(b.memory.unsafe),      # (oldest first)
         "sent_back": {m: list(ts) for m, ts in b.memory.sent_back.items()},
         "seen": {a: list(x) for a, x in b.memory.seen.items()}, "found": [list(x) for x in b.found],
+        "readings": [[need, text, v] for (need, text), v in b.memory.readings.items()] if b.memory.readings else [],
         "read": list(b.memory.read), "offered": list(b.memory.offered), "said": dict(b.profile.said),
         "blocked": sorted(b.blocked), "subscriptions": dict(b.subscriptions), "producer_urls": dict(b.producer_urls),
         "friends": dict(b.friends),
@@ -413,6 +414,7 @@ def restore_buyer(b, s: dict) -> None:
     b.found.extend(tuple(x) for x in s.get("found", []))
     b.memory.bought |= s.get("bought", [])
     b.memory.read |= s.get("read", [])
+    b.memory.readings.update({(need, text): v for need, text, v in s.get("readings", [])})
     b.memory.offered |= s.get("offered", [])
     b.memory.unsafe |= s.get("unsafe", [])
     b.memory.sent_back.update({m: [float(t) for t in ts] for m, ts in s.get("sent_back", {}).items()})

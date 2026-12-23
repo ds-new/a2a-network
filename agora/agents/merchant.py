@@ -97,6 +97,7 @@ class Listing:
     look: float = 0.65               # how good the listing looks to somebody who has not held the thing in their hands
     honest: bool = True
     bait_content: str | None = None  # what a bait-and-switch producer actually delivers
+    spec: dict | None = None         # its properties, where they matter (agora/sim/worded.py)
 
 
 MAX_ROUNDS = 20        # quotes in one negotiation

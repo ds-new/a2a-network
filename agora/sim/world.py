@@ -48,9 +48,11 @@ from ..agents.merchant import Listing, MerchantAgent, make_producer_brain
 from ..agents.prosumer import ProsumerAgent
 from ..agents.social import SocialPrefs
 from ..crypto import KeyPair
+from ..llm import llm_config, shared_client
 from ..mind.brain import LLMBrain
 from ..mind.producer_brain import ProducerRuleBrain, SpamBrain
 from ..mind.profile import PRIOR, UserProfile
+from ..mind.reading import Reader
 from ..mind.trajectory import Trajectories
 from ..net import HttpServerGroup, MemoryNetwork, free_port
 from ..protocol import store as object_store
@@ -176,7 +178,8 @@ class SimConfig:
     friends: int = 3
     concurrency: int = 8
     starting_balance: float = 500.0   # what a person starts with when ``budgets`` is off
-    llm: float = 0.0              # share of persons and of makers whose agent decides with a model (needs AGORA_LLM_BASE_URL)
+    llm: float = 0.0              # share of persons whose agent has a model that reads (agora/mind/reading.py; which one: agora/llm.py)
+    llm_decides: bool = False     # ... and that takes the decisions, too; then the makers' agents have one as well
     llm_client: object = None     # ... asked through this client (default: the one for that address)
     llm_looks_on: bool = False    # ... or is only asked: what is done is what the rules say
     trajectories: str = ""        # file for what the models saw, decided and got for it (agora/mind/trajectory.py)
@@ -200,6 +203,9 @@ class SimConfig:
     lot: tuple[int, int, int] = (10, 15, 5)   # inputs: smallest lot sold, lot ordered, reorder point (units)
     split_tests: bool = True      # reviewers do not test what a colleague they respect has tested already
     social: float = 0.6           # share of persons (who do not keep everything private) open to meeting people
+    words: bool = False           # what people ask for and what is made has properties, said in words (agora/sim/worded.py) ...
+    exact_words: bool = False     # ... and their agents buy only what has the words of the request, and ask about the rest
+    stand_in: dict | None = None  # ... or have a reader, or rather a stand-in for one that errs so often: see worded.StandIn
     platform: bool = False        # persons and sellers meet on a central platform instead (the baseline) ...
     platform_bargain: bool = False           # ... that lets agents ask several sellers and bargain, as the network does
     platform_commission_bps: int = 1500      # ... and takes this much of every sale: what large marketplaces charge
@@ -524,6 +530,10 @@ class World:
         self.discoveries: list[tuple[float, ConsumerAgent, str, str]] = []   # (when, who, settlement, seller): fakes not recognized
         self.found_out = 0
         self.scam_shops = 0
+        self.on_offer: list[tuple[float, float, dict, dict]] = []    # (when, price, offer, properties), where words matter
+        if cfg.words:
+            from . import worded  # noqa: PLC0415  (which is made of what is in this module)
+            self.worded = worded
         self.met_before: set[frozenset] = set()       # pairs of persons who knew each other from the start
 
     # ------------------------------------------------------------------ setup
@@ -545,14 +555,24 @@ class World:
         self.bank.open_account(did, amount)
         self.initial_money += amount
 
+    def _has_model(self, name: str) -> bool:
+        """(Its own draw: the rest of the world stays as it is without.)"""
+        return random.Random(f"{self.cfg.seed}/llm/{name}").random() < self.cfg.llm
+
     def _thinks(self, name: str) -> dict:
-        """Does this agent decide with a model? (Its own draw: the rest of the world stays as it is without.)"""
+        """Does this agent decide with a model?"""
         cfg = self.cfg
-        if random.Random(f"{cfg.seed}/llm/{name}").random() >= cfg.llm:
+        if not cfg.llm_decides or not self._has_model(name):
             return {"llm": False}
+        return {"llm": True, "llm_kw": {"client": self._client(), "log": self._log(), "shadow": cfg.llm_looks_on}}
+
+    def _client(self):
+        return self.cfg.llm_client or shared_client(llm_config())      # type: ignore[arg-type]
+
+    def _log(self) -> Trajectories:
         if self.llm_log is None:
-            self.llm_log = Trajectories(path=Path(cfg.trajectories) if cfg.trajectories else None)
-        return {"llm": True, "llm_kw": {"client": cfg.llm_client, "log": self.llm_log, "shadow": cfg.llm_looks_on}}
+            self.llm_log = Trajectories(path=Path(self.cfg.trajectories) if self.cfg.trajectories else None)
+        return self.llm_log
 
     def _producer_brain(self, name: str = "", **kw):
         brain = make_producer_brain(**(self._thinks(name) if name else {"llm": False}), learn=self.cfg.producer_learning, **kw)
@@ -774,7 +794,7 @@ class World:
         persons: list[ConsumerAgent] = []
         for i in range(cfg.consumers):
             name = f"c{i:02d}"
-            p = Principal(self, name, random.Random(cfg.seed * 1000 + i))
+            p = (self.worded.WordedPrincipal if cfg.words else Principal)(self, name, random.Random(cfg.seed * 1000 + i))
             u = rng.random()
             strict = cfg.strict_fraction
             labelers = {self.labelers[0].did} if u < strict else {self.labelers[1].did} if u < (1 + strict) / 2 else set()
@@ -805,6 +825,11 @@ class World:
             else:
                 c = ConsumerAgent(name, **buy, **base(i))
                 self.agents.append(c)
+            prof.exact_words = cfg.exact_words
+            if self._has_model(name):
+                c.take_reader(Reader(self._client(), log=self._log(), looks_on=cfg.llm_looks_on))
+            elif cfg.stand_in is not None:
+                c.take_reader(self.worded.StandIn(p, seed=cfg.seed * 1000 + i, **cfg.stand_in))
             self.principals[c.did] = p
             self.buyer_role[c.did] = "person"
             persons.append(c)
@@ -928,6 +953,8 @@ class World:
 
     def _register_truth(self, offer_id: str, offer: dict, listing: Listing) -> None:
         self.truth[offer_id] = listing
+        if self.cfg.words and listing.spec is not None and listing.honest:
+            self.on_offer.append((clock.now(), offer["price"]["amount"], offer, listing.spec))
         if getattr(self, "platform", None) is not None and not offer.get("trade"):   # listed the moment it exists
             for m in self.sellers:
                 if m.did == offer["producer"]:
@@ -956,6 +983,8 @@ class World:
                 return Listing(sku=sku, kind=INFORMATION, title=f"[data] {base}: {topic}",
                                description=f"{base} dataset behind {topic}", category=category, tags=[base, "dataset"],
                                list_price=price, content=body, teaser=f"{base} dataset: {topic}", quality=q, honest=True)
+            if self.cfg.words:
+                return self.worded.listing(self, meta, category, paid, price, sku=sku, cost=m.unit_cost(category), quality=q, look=look)
             if meta["kind"] == PHYSICAL:
                 _, items, tags = PHYSICAL_CATS[category]
                 item = rng.choice(items)
@@ -1291,7 +1320,7 @@ class World:
             "welfare": self._welfare(settlements),
             "prices": self._prices(),
             "people": self._people(),
-            **({"models": self._models()} if self.cfg.llm else {}),
+            **({"models": self._models()} if self.cfg.llm else {}), **({"words": self.worded.summary(self)} if self.cfg.words else {}),
             "first_principle": self._first_principle(),
             "quadrants": self._quadrants(),
             "both_drives": self._both_drives(settlements),
