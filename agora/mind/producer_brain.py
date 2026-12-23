@@ -112,7 +112,7 @@ class ProducerRuleBrain:
         scored = []
         for _, offer in offers:
             cat = offer["category"]
-            for did, a in demand.get(cat, {}).get("audience", {}).items():
+            for did, a in ((did, a) for did, first in demand.get(cat, {}).get("audience", {}).items() for a in (first, *first.get("more", ()))):
                 if a["source"] != "intent" and ((did, offer["offerId"]) in agent.proposed or agent.sent_today(did) >= a["maxPerDay"]):
                     continue           # (an answer to a request is given once for each request, whatever they have had from us before)
                 if offer["kind"] == PHYSICAL and a.get("region") and a["region"] not in offer["shipping"]["regions"]:
@@ -138,7 +138,7 @@ class ProducerRuleBrain:
                 if ceiling is not None and price > 1.1 * ceiling:
                     p *= 0.3
                 if a["source"] == "intent":
-                    p += 0.5
+                    p += 0.5 - 0.6 * agent.was_not_there(a["intentId"])        # (whoever is there comes before those who were not when they were told last)
                 p += 0.2 * boost.get(did, 0.0)
                 scored.append((p, did, a, offer, price))
         scored.sort(key=lambda x: -x[0])

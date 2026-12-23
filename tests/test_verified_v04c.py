@@ -342,6 +342,7 @@ def test_the_audit_finds_money_that_nobody_has_taken(tmp_path):
                 (tmp_path / name).mkdir(exist_ok=True)
                 st.write_json(tmp_path / name / st.STATE, {name: snap(agent)})
                 st.write_json(tmp_path / name / st.LOCAL, {"did": agent.did})
+                (tmp_path / name / st.AHEAD).touch()
             return audit(tmp_path / "bank", [tmp_path / "escrow"], opening=300.0)
         res = books()
         assert res["problems"] == [] and len(res["waiting"]) == 1 and res["orders"] == {"open": 1}

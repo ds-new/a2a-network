@@ -667,6 +667,7 @@ def test_the_audit_knows_how_long_money_has_been_waiting_in_a_quiet_market(tmp_p
                 (tmp_path / name).mkdir(exist_ok=True)
                 st.write_json(tmp_path / name / st.STATE, {name: snap(agent)})
                 st.write_json(tmp_path / name / st.LOCAL, {"did": agent.did})
+                (tmp_path / name / st.AHEAD).touch()
             return audit(tmp_path / "bank", [tmp_path / "escrow"])
         assert books()["problems"] == [] and "0.0 days ago" in books()["waiting"][0]
         later(14 * DAY)

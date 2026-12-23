@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import bisect
 import logging
+import time
 from collections import defaultdict
 
 from .. import clock, ids
@@ -61,6 +62,10 @@ from .base import AgoraAgent, Refused, reply
 
 log = logging.getLogger("agora.escrow")
 
+
+def day(t: float) -> str:
+    return time.strftime("%Y-%m-%d", time.gmtime(t))
+
 # --------------------------------------------------------------------------- #
 # Bank
 # --------------------------------------------------------------------------- #
@@ -80,6 +85,7 @@ class BankAgent(AgoraAgent):
         # one side was restarted), the bank shows the receipt again and moves nothing
         self.done: dict[str, dict] = {}
         self.keep_receipts_s = 60 * 86400.0
+        self._seen_at, self._back_at = clock.now(), float("-inf")        # when it was last there, and since when it is there again
         self.max_orders = 200                              # transfers in one message
         self.handlers.update({"agora.pay": self.on_pay, "agora.paid": self.on_paid, "agora.transfer": self.on_transfer,
                               "agora.balance": self.on_balance, "agora.statement": self.on_statement})
@@ -246,7 +252,13 @@ class BankAgent(AgoraAgent):
 
     def housekeeping(self) -> None:
         super().housekeeping()
-        old = clock.now() - self.keep_receipts_s     # long after any mandate or order of the time has expired
+        now = clock.now()
+        if now - self._seen_at > 12 * 3600.0:
+            self._back_at = now
+        self._seen_at = now
+        if now - self._back_at < 30 * 86400.0:       # (it has been away, for however long: whoever waited for an answer all that time gets it before it is forgotten)
+            return
+        old = now - self.keep_receipts_s     # long after any mandate or order of the time has expired
         for key in [k for k, d in self.done.items() if d["at"] < old]:
             del self.done[key]
         for key in [k for k, v in self.spent.items() if v[0][0] < old]:
@@ -322,7 +334,8 @@ class EscrowAgent(AgoraAgent):
         self.forgotten_s = 30 * 86400.0         # an order that nobody comes back to is closed so long after somebody could have closed it
         self._forgotten: list[str] = []
         self._being_paid: set[str] = set()       # contracts for which the bank has been asked just now, and has not answered yet
-        self._for_a_person: set[str] = set()     # ... and those which nobody but a person can sort out: said once
+        self._for_a_person: set[str] = set()     # ... and what nobody but a person can sort out: said once
+        self._unread: list[list[float]] = []     # from when to when the bank could not say any more what had come in: we had been away for longer than it remembers
         self.patience_s = 10.0       # with a carrier that is asked about a parcel: less than whoever waits for our answer has with us
         self._read_until = self._read_at = 0.0  # the bank's statement: up to when, and when it was read last
         self.absence_s = 12 * 3600.0       # away for longer than this (switched off, asleep), it could not be told anything ...
@@ -438,7 +451,7 @@ class EscrowAgent(AgoraAgent):
         # too old to be used, and, if we have read what came in at that time, too old to know whether it was: what was used
         # is remembered for so long. What came in while we were away and has not been read yet is sure to be unused
         late = clock.now() - r["at"] > self.receipt_age_s
-        if late and r["at"] <= self._read_until:
+        if late and r["at"] <= self._read_until and not any(a <= r["at"] <= b for a, b in self._unread):
             raise ProtocolError("this payment receipt is too old")
         # used up only once what it is for has been done and written down: if that fails (the bank does not answer,
         # the disk is full, this process dies), it can be shown again
@@ -467,7 +480,7 @@ class EscrowAgent(AgoraAgent):
             # As with a settlement: what is going to happen is written down before the bank is asked, and from then on nothing
             # else can happen with this payment. Its order may well be open still, and the money gone while nobody has
             # noted it (the bank's answer was lost): the same receipt would then fund the order with other people's money
-            plan = {"to": r["payer"], "amount": r["amount"], "currency": r["currency"], "reference": r["reference"], "why": why}
+            plan = {"to": r["payer"], "amount": r["amount"], "currency": r["currency"], "reference": r["reference"], "why": why, "at": clock.now()}
             self.note("receipt", {"id": tid, "returning": plan})
             self._returning[tid] = plan
             await self._send_back(tid)
@@ -481,12 +494,27 @@ class EscrowAgent(AgoraAgent):
     async def _send_back(self, tid: str) -> None:
         """Send a payment back that it was decided to send back. (Named after its receipt: once, however often this is tried.)"""
         p = self._returning[tid]
+        if self._too_late_to_ask(tid, p["at"], f"payment {tid} ({p['amount']:.2f}) was to go back to {p['to']}"):
+            raise ProtocolError("this payment was to go back long ago, and nobody knows whether it has: whoever runs this escrow has to look at it")
         await self._pay([(p["to"], p["amount"], "bounce")], f"bounce:{tid}:{p['reference']}"[:180], p["currency"])
         if tid in self._returning:       # (else: somebody else finished it while we waited)
             self.note("receipt", {"id": tid, "back": [p["amount"], p["why"]]})
             self._bounced[tid] = [clock.now(), p["amount"], p["why"]]
             del self._returning[tid]
             self.metrics.inc("payments_returned")
+
+    def _too_late_to_ask(self, what: str, since: float, words: str) -> bool:
+        """The bank remembers what it has paid for a limited time. Asked after that, it would pay again, with other people's money: from then on this is
+        for the person who runs the escrow. (Said once.)"""
+        days = (clock.now() - since) / 86400.0
+        if days * 86400.0 <= self.bank_knows_s:
+            return False
+        self.metrics.inc("payments_for_the_operator")
+        if what not in self._for_a_person:
+            self._for_a_person.add(what)
+            log.error("%s: %s %.0f days ago, and the bank has never confirmed it. Whether the money has moved is on the bank's statement; if it is asked "
+                      "again now, it may pay twice. Somebody has to look at it", self.name, words, days)
+        return True
 
     def _state_of(self, eid: str) -> dict:
         """How an order stands. For a closed one the signed settlement comes along: it is a public record."""
@@ -546,6 +574,8 @@ class EscrowAgent(AgoraAgent):
     async def _carry_out(self, eid: str, *, first: bool = False) -> dict:
         c = self.contracts[eid]
         plan = c["plan"]
+        if self._too_late_to_ask(eid, plan["at"], f"order {eid} was to be paid out ({plan['final']})"):
+            raise ProtocolError("this order was to be paid out long ago, and nobody knows whether it has been: whoever runs this escrow has to look at it")
         self._being_paid.add(eid)
         try:
             await self._pay([(s["to"], s["amount"], s["role"]) for s in plan["splits"]], f"{eid}:{plan['final']}",
@@ -588,14 +618,7 @@ class EscrowAgent(AgoraAgent):
             c = self.contracts.get(eid)
             if c is None or c["status"] != "settling" or eid in self._being_paid:     # (whoever has asked the bank just now sees to it. A
                 continue                                                    # second order beside the first, and its "no" would mean nothing)
-            if clock.now() - c["plan"]["at"] > self.bank_knows_s:
-                # the bank remembers what it paid for a limited time. Asked after that, it would pay again: this
-                # one is for the person who runs the escrow
-                self.metrics.inc("settlements_for_the_operator")
-                if eid not in self._for_a_person:
-                    self._for_a_person.add(eid)
-                    log.error("%s: order %s was to be paid out %.0f days ago (%s), and the bank has never confirmed it. Whether the money has moved is on the bank's statement; "
-                              "if it is asked again now, it may pay twice. Somebody has to look at it", self.name, eid, (clock.now() - c["plan"]["at"]) / 86400.0, c["plan"]["final"])
+            if self._too_late_to_ask(eid, c["plan"]["at"], f"order {eid} was to be paid out ({c['plan']['final']})"):
                 continue
             try:
                 await self._carry_out(eid)
@@ -603,7 +626,7 @@ class EscrowAgent(AgoraAgent):
             except Exception:  # noqa: BLE001  next time
                 continue
         for tid in list(self._returning):
-            if tid not in self._returning:
+            if tid not in self._returning or self._too_late_to_ask(tid, self._returning[tid]["at"], f"payment {tid} ({self._returning[tid]['amount']:.2f}) was to go back to {self._returning[tid]['to']}"):
                 continue
             try:
                 await self._send_back(tid)
@@ -638,12 +661,21 @@ class EscrowAgent(AgoraAgent):
         # about receipts goes back as far, see ``housekeeping``)
         since, until = self._read_until or now - self.receipt_age_s + 86400.0, now - self.unclaimed_s
         self._read_at = now               # (also if it fails: it is a page of up to 200 receipts, and the next tick is seconds away)
+        lost = [since, now - self.bank_knows_s] if since < now - self.bank_knows_s else None
         skip, returned, upto, last = 0, 0, until, since
         while True:
             ask = sign_instruction(self.key, {"type": "agora.statement", "target": self.bank.did, "since": since, "skip": skip})
             d = self.status_data(await self.send(self.bank.rpc_url, {"type": "agora.statement", "instruction": ask}), "agora.statement")
             if d is None:
                 raise ProtocolError("the bank gives no statement")
+            if lost is not None:
+                # so long ago that the bank may not list it any more. What came in then and is not on our list is sure to be unused (that goes back as far, see
+                # ``housekeeping``): whoever still has the receipt gets the money back when they show it
+                self._unread.append(lost)
+                log.warning("%s: nobody has read for %.0f days what came in here, and the bank remembers for %.0f. Money that came in before %s, and that nobody shows a receipt "
+                            "for, may be on no list: compare the account with what is held (python -m agora.node.audit)", self.name, (now - since) / 86400.0,
+                            self.bank_knows_s / 86400.0, day(lost[1]))
+                lost = None
             for token in d["receipts"]:
                 try:
                     said = jws_decode_unverified(token)[1]
@@ -687,7 +719,8 @@ class EscrowAgent(AgoraAgent):
         super().housekeeping()
         now = clock.now()
         # (not while the statement has not been read as far: there, "not on this list" means that nobody has used it)
-        old = min(now - self.receipt_age_s - 86400.0, self._read_until)
+        self._unread = [x for x in self._unread if now - x[1] < 400 * 86400.0]
+        old = min(now - self.receipt_age_s - 86400.0, self._read_until, *(a for a, _ in self._unread))
         if len(self._receipts) > 1000:
             self._receipts = {k: t for k, t in self._receipts.items() if t >= old}
         if len(self._bounced) > 1000:      # (rare, and its payer may be away for long)

@@ -525,7 +525,7 @@ class MerchantAgent(AgoraAgent):
         if x is None or self.least_for(category) > most or not self.can_make(category):
             return None
         there = [p for _, p in self.active_offer_tokens() if p["category"] == category]
-        if any(p["title"] == x["title"] for p in there) or share <= max((share_of_words(text, category, p, most, pieces) for p in there), default=0.0):
+        if any((p["title"], p["description"]) == (x["title"], x.get("description") or x["title"]) for p in there) or share <= max((share_of_words(text, category, p, most, pieces) for p in there), default=0.0):
             return None
         return x
 
@@ -671,12 +671,19 @@ class MerchantAgent(AgoraAgent):
         return told
 
     def not_reached(self, request_id: str) -> None:
-        """Whoever asked for this could not be reached: the answer is still to be given. Not at once, and less and less often: they may have gone for good."""
+        """Whoever asked for this could not be reached: the answer is still to be given. Not at once, less and less often, and six times in all (over some thirteen hours):
+        asking is free, and with an address where nobody is it would keep us busy for ever. Nor for more than a thousand of them at a time."""
         _, times = self._not_there.pop(request_id, (0.0, 0))
-        self._not_there[request_id] = (clock.now(), times + 1)
-        self.answered_intents.discard(request_id)
+        if times < 5:
+            self._not_there[request_id] = (clock.now(), times + 1)
+            self.answered_intents.discard(request_id)
         if len(self._not_there) > 1000:
-            del self._not_there[next(iter(self._not_there))]
+            first = next(iter(self._not_there))
+            del self._not_there[first]
+            self.answered_intents.add(first)            # (given up, and not forgotten: else it would be its turn at once)
+
+    def was_not_there(self, request_id: str) -> bool:
+        return request_id in self._not_there
 
     def may_answer(self, request_id: str) -> bool:
         at, times = self._not_there.get(request_id, (-math.inf, 0))
@@ -1711,6 +1718,8 @@ class MerchantAgent(AgoraAgent):
                 if (offer.get("about") or {}).get("producer") == to:
                     continue  # a test report is not pitched to the producer it rates
                 planned[to] += 1
+                if a.get("more"):              # (which of their requests is it an answer to?)
+                    a = next((x for x in (a, *a["more"]) if (e := self.store.intents.get(x["intentId"])) is not None and (got := self.answer_to(e[1])) is not None and got[1]["offerId"] == d.target), a)
                 d.args = {"to": to, "url": a["url"], "intentId": a.get("intentId")}  # the card's address, not the model's
                 out.append(d)
         return out

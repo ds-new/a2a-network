@@ -65,7 +65,7 @@ from .page import Page, buyers_view, sellers_view
 from .principal import AutoPrincipal, HumanPrincipal
 
 log = logging.getLogger("agora.node")
-NOTHING_MOVED = {"rejected", "failed", "escrow_refused", "payment_refused"}         # what can come of an order for which no money was paid
+NOTHING_MOVED = {"rejected", "walked", "failed", "escrow_refused", "payment_refused"}         # what can come of an order for which no money was paid
 
 
 # --------------------------------------------------------------------------- assembling the agent
@@ -140,7 +140,7 @@ def listing_factory(sell: SellConfig, seller: MerchantAgent) -> Callable[[str, b
             return None   # all there is to read is on offer already: the same text again is no news
         t = min(temps, key=lambda p: (p.title in shelf, turn[category, p.title], temps.index(p)))
         if seller.wish is not None:
-            t = next((p for p in temps if p.title == seller.wish["title"]), t)
+            t = next((p for p, x in zip(temps, seller.makes[category]) if x is seller.wish), t)
         turn[category, t.title] = max(turn.values(), default=0) + 1
         cap = caps[category]
         sku = f"{category}-{os.urandom(4).hex()}"
@@ -468,6 +468,9 @@ class Node:
         if fresh:
             self._first_start()
         self._apply_genesis()
+        if saved.get("who") and self.ahead.size == 0 and not self.ahead.gone:
+            log.warning("%s: %s is empty. If this node was killed in the moment in which it wrote its snapshot, nothing is missing; if somebody has emptied the file, "
+                        "whatever has happened since the snapshot is", cfg.name, st.AHEAD)
         since = self.ahead.entries(int(saved.get("ahead", 0)), first=fresh)
         st.catch_up(agent, since, self._purchase_ended)
         if since:
@@ -654,15 +657,22 @@ class Node:
                     self.deals.remove(same)
                     entry["times"] = same.get("times", 1) + 1
             if before is None:
+                self._room_for_a_deal()
                 self.deals.append(entry)
             else:
                 before.update({k: v for k, v in entry.items() if v is not None})
+
+    def _room_for_a_deal(self) -> None:
+        """The list has an end. What goes first is the oldest of what came to nothing: a purchase can still be complained about."""
+        if len(self.deals) == self.deals.maxlen and (none := next((d for d in self.deals if d.get("status") in NOTHING_MOVED), None)) is not None:
+            self.deals.remove(none)
 
     def _purchase_ended(self, eid: str, o: dict, status: str, at: float) -> None:
         """An order was closed after the last snapshot (so the log says): on the list of purchases, too."""
         deal = next((d for d in self.deals if d.get("escrowId") == eid), None)
         if deal is None:
             offer = jws_decode_unverified(o["offer"])[1]
+            self._room_for_a_deal()
             self.deals.append(deal := {
                 "t": round(at, 3), "producer": o["producer"], "producerName": "", "category": offer["category"], "kind": o["kind"], "title": offer["title"],
                 "quantity": o["quantity"], "unitPrice": o["unitPrice"], "amount": o["amount"], "purpose": (o.get("ctx") or {}).get("purpose"),

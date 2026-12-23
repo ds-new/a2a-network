@@ -307,7 +307,8 @@ class LLMClient:
             return Answer(None, "the server does not take a response format", there=False, wait=0.0, free=True)
         if (resp.status_code in (408, 409, 425, 429) or resp.status_code >= 500) and resp.headers.get("x-should-retry") != "false":
             after = re.fullmatch(r"[0-9]{1,6}(?:\.[0-9]{1,6})?", resp.headers.get("retry-after", ""))
-            return Answer(None, f"HTTP {resp.status_code}", there=False, wait=min(15.0, float(after.group())) if after else None, free=True)
+            return Answer(None, f"HTTP {resp.status_code}", there=False, wait=min(15.0, float(after.group())) if after else None,
+                          free=resp.status_code not in (408, 504, 524))         # (these say that somebody in between has waited in vain: the model may well have worked on it)
         return Answer(None, f"HTTP {resp.status_code}: {said}", again=False, there=False, free=True)      # wrong key, wrong model, a prompt that is too long, no money left: asking again does not help
 
     def _without_key(self, said: str, answer: bool = False) -> str:

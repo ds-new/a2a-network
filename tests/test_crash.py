@@ -91,9 +91,10 @@ def test_the_bank_carries_out_each_order_once_and_a_batch_as_a_whole():
         repeat = await transfer(order(shop.did, 20.0, "t-1"), order(alice.did, 10.0, "t-2"))
         assert ok["receipts"] == repeat["receipts"] and bank.balances[w.escrow.did] == 0.0 and bank.balances[shop.did] == 20.0
         assert sum(bank.balances.values()) == pytest.approx(300.0)
-        # what is long over is forgotten, or the list would grow for ever
-        clock.get_clock().advance(bank.keep_receipts_s + 1)
-        bank.housekeeping()
+        # what is long over is forgotten, or the list would grow for ever (by a bank that was there all the time; one that was away waits: tests/test_verified_v05h.py)
+        for _ in range(int(bank.keep_receipts_s // 21600) + 2):
+            clock.get_clock().advance(21600.0)
+            bank.housekeeping()
         assert bank.done == {}
     run(scenario)
 

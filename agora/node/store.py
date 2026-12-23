@@ -332,8 +332,10 @@ class WriteAhead:
         self.durable = durable
         self.seq = 0            # number of the last entry
         self.pending = 0        # entries since the last snapshot
-        self._fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
-        self._size = os.fstat(self._fd).st_size
+        # (a node that has written a snapshot has a log. If there is none any more, that has to be said, and not made good for by an empty one)
+        self.gone = (state_dir / STATE).exists() and not self.path.exists()
+        self._fd = -1 if self.gone else os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
+        self._size = 0 if self.gone else os.fstat(self._fd).st_size
 
     def append(self, op: str, data: dict) -> None:
         """Write one entry, or raise and leave the log as it was: the caller then does not do what it was about to."""
@@ -356,6 +358,9 @@ class WriteAhead:
 
         Any other line was finished, and what it says has happened: money has moved, an order has been paid. If one of them cannot be read, or is
         missing, it is not for a program to go on as if it had not: raises ValueError, and the log stays as it is."""
+        if self.gone:
+            raise ValueError(f"{self.path.name} is missing, and with it whatever has happened since {STATE} was written: put it back from a copy, or, if nothing has happened "
+                             "or you can do without it, put an empty file there")
         out, good, last = [], 0, after
         with open(self.path, "rb") as f:
             for at, line in enumerate(f, 1):
@@ -394,6 +399,10 @@ class WriteAhead:
                 self._size = len(line)
             else:
                 os.ftruncate(self._fd, 0)
+
+    @property
+    def size(self) -> int:
+        return self._size
 
     def close(self) -> None:
         if self._fd >= 0:
@@ -659,7 +668,7 @@ def seller_catches_up(m, e: dict) -> None:
 
 def snapshot_bank(bank) -> dict:
     return {"balances": {k: round(v, 6) for k, v in bank.balances.items()},
-            "spent": {k: list(v) for k, v in bank.spent.items()}, "done": dict(bank.done)}
+            "spent": {k: list(v) for k, v in bank.spent.items()}, "done": dict(bank.done), "seen": [bank._seen_at, max(0.0, bank._back_at)]}
 
 
 def restore_bank(bank, s: dict) -> None:
@@ -668,9 +677,11 @@ def restore_bank(bank, s: dict) -> None:
     bank.spent = {k: [(float(t), float(x)) for t, x in v] for k, v in s.get("spent", {}).items() if isinstance(v, list)}
     # (oldest first, as they were made: the file has them by name)
     bank.done.update(sorted(s.get("done", {}).items(), key=lambda kv: kv[1]["at"]))
+    bank._seen_at, bank._back_at = map(float, s.get("seen", (0.0, 0.0)))            # (a version before this one does not say: then it has been away)
 
 
 def bank_catches_up(bank, e: dict) -> None:
+    bank._seen_at = max(bank._seen_at, e["t"])
     if e["op"] == "paid":
         bank.apply(e["moves"])
     elif e["op"] == "never":
@@ -681,7 +692,7 @@ def snapshot_escrow(esc) -> dict:
     # the receipts already acted on are part of the escrow's books: forgetting them would let an old
     # receipt be "returned" a second time out of other customers' money
     return {"contracts": esc.contracts, "receipts": dict(esc._receipts), "bounced": dict(esc._bounced), "returning": dict(esc._returning), "books": esc.books,
-            "seq": esc._seq, "read_until": esc._read_until, "there": esc._there}
+            "seq": esc._seq, "read_until": esc._read_until, "there": esc._there, "unread": esc._unread}
 
 
 def restore_escrow(esc, s: dict) -> None:
@@ -697,6 +708,9 @@ def restore_escrow(esc, s: dict) -> None:
     esc._read_until = float(s.get("read_until", clock.now()))
     if s.get("there"):
         esc._there = [[float(a), float(b)] for a, b in s["there"]]
+    esc._unread = [[float(a), float(b)] for a, b in s.get("unread", [])]
+    for p in esc._returning.values():         # (a version before this one gives no date: it is not later than the last time that this escrow was there)
+        p.setdefault("at", esc._there[-1][1])
     esc.books.update(s.get("books", {}))
     esc._seq = int(s.get("seq", 0))
     if "books" not in s:             # written by v0.3: count the contracts that are still there
@@ -722,7 +736,7 @@ def escrow_catches_up(esc, e: dict) -> None:
     esc._there[-1][1] = max(esc._there[-1][1], e["t"])
     if e["op"] == "receipt":
         if e.get("returning"):
-            esc._returning[e["id"]] = e["returning"]
+            esc._returning[e["id"]] = {"at": e["t"], **e["returning"]}
         elif e.get("back"):
             esc._bounced[e["id"]] = [e["t"], *e["back"]]
             esc._returning.pop(e["id"], None)

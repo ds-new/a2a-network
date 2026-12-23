@@ -35,16 +35,17 @@ CENT = 0.005
 def _log(state_dir: Path, after: int) -> list[dict]:
     out = []
     path = state_dir / st.AHEAD
-    if path.exists():
-        for i, line in enumerate(path.read_text(encoding="utf-8").splitlines(keepends=True), 1):
-            if not line.endswith("\n"):         # (the process died while it wrote it: nobody has heard of it)
-                break
-            try:
-                e = json.loads(line)
-            except ValueError:
-                raise ValueError(f"{path}: line {i} is damaged") from None
-            if e["n"] > after:
-                out.append(e)
+    if not path.exists():
+        raise ValueError(f"{path} is missing: what has happened since the snapshot is not known")
+    for i, line in enumerate(path.read_text(encoding="utf-8").splitlines(keepends=True), 1):
+        if not line.endswith("\n"):         # (the process died while it wrote it: nobody has heard of it)
+            break
+        try:
+            e = json.loads(line)
+        except ValueError:
+            raise ValueError(f"{path}: line {i} is damaged") from None
+        if e["n"] > after:
+            out.append(e)
     return out
 
 
@@ -55,9 +56,16 @@ def last_seen(state_dir: Path) -> float:
     return max([float(there[-1][1])] + [float(e["t"]) for e in _log(state_dir, int(s.get("ahead", 0)))])
 
 
+def _state(state_dir: Path, of: str) -> dict:
+    s = st.read_json(state_dir / st.STATE)
+    if of not in s:
+        raise ValueError(f"{state_dir} is not the state directory of {'an' if of == 'escrow' else 'a'} {of}")
+    return s
+
+
 def bank_books(state_dir: Path) -> tuple[dict[str, float], list[dict]]:
     """(balances, every payment the bank still remembers)."""
-    s = st.read_json(state_dir / st.STATE)
+    s = _state(state_dir, "bank")
     balances = defaultdict(float, s["bank"]["balances"])
     done = dict(s["bank"]["done"])
     for e in _log(state_dir, int(s.get("ahead", 0))):
@@ -70,7 +78,7 @@ def bank_books(state_dir: Path) -> tuple[dict[str, float], list[dict]]:
 
 def escrow_books(state_dir: Path) -> tuple[str, dict[str, dict]]:
     """(the escrow's DID, its contracts)."""
-    s = st.read_json(state_dir / st.STATE)
+    s = _state(state_dir, "escrow")
     contracts = {eid: dict(c) for eid, c in s["escrow"]["contracts"].items()}
     for e in _log(state_dir, int(s.get("ahead", 0))):
         if e["op"] == "contract":
@@ -178,7 +186,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("bank", type=Path, help="state directory of the bank")
     ap.add_argument("escrow", type=Path, nargs="+", help="state directory of each escrow that banks there")
     args = ap.parse_args(argv)
-    res = audit(args.bank, args.escrow)
+    try:
+        res = audit(args.bank, args.escrow)
+    except (ValueError, OSError) as exc:            # (a file is damaged or not there: nothing can be said about the books)
+        sys.exit(f"agora-audit: {exc}")
     print(report(res))
     return 1 if res["problems"] else 0
 

@@ -489,9 +489,11 @@ async def demand_scan(agent) -> dict[str, dict]:
                 and it["consumer"] not in agent.blocked_by and it["consumer"] != agent.did
                 and int(cap.get("min_quantity", 1)) <= int(it.get("quantity") or 1)):
             out[it["category"]]["intents"].append(it)
+            before = out[it["category"]]["audience"].get(it["consumer"])
+            more = [*before.pop("more", ()), before] if before is not None and before["source"] == "intent" else []         # (one can ask for several things of a kind)
             out[it["category"]]["audience"][it["consumer"]] = {
                 "url": it["consumerUrl"], "weight": 1.0, "priceMax": {it["kind"]: it["maxPrice"]}, "maxPerDay": 1,
-                "region": it.get("region"), "source": "intent", "intentId": it["intentId"]}
+                "region": it.get("region"), "source": "intent", "intentId": it["intentId"], **({"more": more} if more else {})}
     for cat, d in out.items():
         fb = agent.feedback_stats[cat]
         d["accept_rate"] = round((fb["accept"] + 1) / (fb["n"] + 3), 3)

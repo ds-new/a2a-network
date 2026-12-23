@@ -40,12 +40,13 @@ class Recent:
 
     def written(self) -> dict:
         """As a node writes it down: the members, oldest first, and beside them since when."""
-        return {"what": list(self._items), "since": [round(t) for t in self._items.values()]}
+        return {"what": list(self._items), "since": [round(t, 3) for t in self._items.values()]}
 
     def update(self, items, since=()) -> None:
+        """(If nobody has written down since when: until now, so that it counts for every request that is there already, and for none that is still to come.)"""
         since = list(since)
         for i, x in enumerate(items):
-            self.add(x, since[i] if i < len(since) else 0.0)
+            self.add(x, since[i] if i < len(since) else None)
 
     def __ior__(self, items) -> "Recent":
         self.update(items)
@@ -105,6 +106,8 @@ class Memory:
         again on Friday wants another bag of it, and a maker uses up what it has bought and needs the next lot. (What there is to read is bought once.)"""
         oid = offer["offerId"]
         if oid in self.unsafe:
+            return True
+        if offer["kind"] == INFORMATION and offer["price"]["amount"] > 0 and offer.get("contentHash") in self.read:
             return True
         if oid in self.bought and (need is None or offer["kind"] == INFORMATION or need.purpose != "input" and need.created_at <= self.bought.since(oid)):
             return True

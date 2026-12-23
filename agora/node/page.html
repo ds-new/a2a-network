@@ -308,7 +308,7 @@ function reads(m) {            // who reads what is offered, and if it does not:
   return el("p", { class: m.trouble ? "bad small" : "soft small" }, t(m.trouble ? "notReading" : m.looksOn ? "looksOn" : "readsForYou", { name: m.name, n: m.requests, why }));
 }
 function bought(deals) {
-  const rows = deals.slice().reverse().filter((d) => d.status !== "rejected").slice(0, 15);
+  const rows = deals.slice().reverse().filter((d) => !["rejected", "walked", "failed"].includes(d.status)).slice(0, 15);
   return room(t("bought"), rows.length ? el("table", {}, el("tr", {}, el("th", {}, t("what")), el("th", {}, ""), el("th", { class: "num" }, t("paid"))),
     rows.map((d) => el("tr", {}, el("td", {}, el("span", { class: "others" }, d.title || d.category), d.producerName ? el("span", { class: "soft small" }, " " + t("from", { who: d.producerName.split(":").pop() })) : null),
       el("td", { class: "small" }, status(d.status), d.status === "completed" && d.why === "need" && d.escrowId && !d.complained ? [" ", btn(t("wrong"), "plain", (b) => act(b, "complain", { escrowId: d.escrowId }, t("complainDone")))] : null),

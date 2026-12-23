@@ -802,6 +802,9 @@ class ConsumerAgent(AgoraAgent):
             elif it.offer["expiresAt"] >= now:
                 items.append(it)
         self.queue = []
+        if self.unseen:                     # (a request that has run out: what was only like it does not wait any longer)
+            for need_id in {w["need"] for w in self.unseen.values() if w.get("near")} - {n.need_id for n in self.profile.needs if n.is_open(now) or n.status == "pending"}:
+                self.no_longer(need_id=need_id)
         obs = {"now": now, "items": items, "exclude": set()}
         decisions = await self.brain.decide(self, obs)
         taken = {d.target for d in decisions if d.action in ("accept", "buy")}
@@ -849,7 +852,7 @@ class ConsumerAgent(AgoraAgent):
                 text = text_of(it.offer)
                 if d.action == "buy" and text in self.memory.read:
                     continue                          # they have it
-                if d.action == "accept" and text in self.memory.offered and it.offer_id not in self.memory.decided:
+                if d.action == "accept" and (text in self.memory.offered or text in self.memory.read) and it.offer_id not in self.memory.decided:
                     d = Decision("reject", d.target, {"reasons": ["duplicate"]}, reason="the same text in another offer")
             if d.action in ("accept", "reject"):
                 need = self.need_of(d.args.get("need")) if d.action == "accept" else None
@@ -1146,6 +1149,7 @@ class ConsumerAgent(AgoraAgent):
         if (need is not None and need.is_open() and signal >= (0.8 if near else 0.5) and it.kind == INFORMATION
                 and not it.offer["price"]["amount"]):  # free information: reading it meets the need
             need.status, need.satisfied_by = "satisfied", it.offer_id
+            self.no_longer(need_id=need.need_id)
             report["needs_satisfied"].append(need.need_id)
         if acts & {"repost", "share"} and self.profile.forward_to_friends:
             report["forwards"] += await self.forward(it)
@@ -1565,6 +1569,10 @@ class ConsumerAgent(AgoraAgent):
             self.memory.bought.add(offer["offerId"], at)
         if status == "refunded":
             self.memory.went_back(offer, at)
+        if status == "completed" and offer["kind"] == INFORMATION:        # (whoever picked it out, and in whatever offer it comes the next time: they have it)
+            self.memory.read.add(text_of(offer))
+            for oid in [i for i, w in self.unseen.items() if text_of(jws_decode_unverified(w["offer"])[1]) == text_of(offer)]:
+                del self.unseen[oid]
         need = next((n for n in self.profile.needs if n.need_id == need_id), None)
         if need is not None and need.status != "satisfied" and status == "completed":
             need.status, need.satisfied_by = "satisfied", offer["offerId"]

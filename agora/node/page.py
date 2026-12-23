@@ -209,7 +209,7 @@ class Page:
             raise ConfigError("body.invite", "expected the text of an invite")
         try:
             return {"friends": await self.buyer.accept_invite("".join(token.split()))}
-        except (ProtocolError, SignatureError):          # (cut short when it was copied, say: for whoever pasted it that is the same as one that has run out)
+        except Exception:  # noqa: BLE001  (cut short when it was copied, or something else altogether: for whoever pasted it that is the same as one that has run out)
             return {"friends": False}
 
     async def taste(self, body: dict) -> dict:
