@@ -267,7 +267,7 @@ async def ask_peers(agent, need, limit: int = 3) -> list[Candidate]:
     out: list[Candidate] = []
     for did, res in await _all_answers(agent, {did: (url, signed_query(agent, did, need)) for did, url in friends}):
         out += _items_from_reply(_entries(agent, res), "friend", did, True)
-    await agent.ingest([c.endorsement_token or c.token for c in out])  # keep what we were told, verified
+    await agent.ingest([c.endorsement_token or c.token for c in out], asked=True)  # keep what we were told, verified
     return out
 
 
@@ -303,7 +303,7 @@ async def query_producers(agent, need, limit: int = 4) -> list[Candidate]:
             if c.producer == did:       # it says itself that it has it (again)
                 agent.memory.no_deal.pop(c.offer_id, None)
         out += got
-    await agent.ingest([c.token for c in out])
+    await agent.ingest([c.token for c in out], asked=True)
     return out
 
 
@@ -422,7 +422,7 @@ async def ask_reviewers(agent, need, limit: int = 2) -> list[Candidate]:
         reports += [e["offer"] for e in entries[:8] if isinstance(e.get("offer"), str)]
         out += [c for c in _items_from_reply([e for e in entries if e.get("endorsement")], "review", did, False)
                 if c.endorsers == [did]]  # the reviewer's own endorsement, not a chain it relays
-    await agent.ingest(reports + [c.endorsement_token for c in out])
+    await agent.ingest(reports + [c.endorsement_token for c in out], asked=True)
     agent.metrics.inc("evidence_asked")
     return out
 

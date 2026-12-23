@@ -1493,8 +1493,9 @@ class World:
             "objects_held_by_role": {r: round(statistics.fmean(sum(a.store._count.values()) for a in xs), 1)
                                      for r, xs in sorted(per_role.items())},
             "peers": spread([len(a.peers) for a in here]),
-            "topics_shared": {k: sum(1 for a in self.agents for x in a.store.shares.values() if x == k) for k in sorted({x for a in self.agents for x in a.store.shares.values()})},
-                "gossip_objects_received_per_agent": round(sum(a.count("gossip_objects_received") for a in self.agents) / self.cfg.agents, 1),
+            "shares_taken": {f"{of}, 1 in {2 ** k}": n for (of, k), n in sorted(Counter((of, k) for a in self.agents for (_, of), k in a.store.shares.items()).items())},
+            "asked_around_per_agent": round(sum(a.count("finds") for a in self.agents) / self.cfg.agents, 2),
+            "gossip_objects_received_per_agent": round(sum(a.count("gossip_objects_received") for a in self.agents) / self.cfg.agents, 1),
         }
 
     # ---- sections added in v0.3 ------------------------------------------------

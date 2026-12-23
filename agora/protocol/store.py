@@ -252,13 +252,14 @@ class ObjectStore:
         self._max_seen = 60_000
 
     # ------------------------------------------------------------------ intake
-    def add(self, token: str, wanted: Callable[[str, tuple[str, ...]], bool] | None = None, asked: bool = False) -> tuple[str, dict] | None:
+    def add(self, token: str, wanted: Callable[[str, tuple[str, ...]], bool] | None = None, *, whoever: bool = False, asked: bool = False) -> tuple[str, dict] | None:
         """Verify and insert; returns (kind, payload) if it was new, else None. ``wanted(kind, topics)``: take
-        it only if this says so (used for what other agents send along without being asked). ``asked``: this agent has asked for it."""
+        it only if this says so (used for what other agents send along without being asked). ``whoever``: also if it is of somebody who does not
+        fall to us (it was brought to our door). ``asked``: this agent has asked for it, and keeps it for a while however full the shelf is."""
         if not isinstance(token, str) or len(token) > MAX_TOKEN:
             return None
         digest = SeenGood.digest(token)
-        if not asked and (digest in self._seen or digest in self._seen_before):
+        if not (asked or whoever) and (digest in self._seen or digest in self._seen_before):        # (it can have been turned away for whose it is)
             return None
         obj = parse(token, digest)
         if obj is not None and self._objects.get(obj.name) is obj:
@@ -278,7 +279,7 @@ class ObjectStore:
             self.refused += 1
             self._remember(digest)
             return None
-        if self._insert(obj, asked):
+        if self._insert(obj, whoever, asked):
             return obj.kind, obj.payload
         self._remember(digest)
         return None
@@ -307,7 +308,7 @@ class ObjectStore:
                 del self._was[k]
         self._was[o.key] = what
 
-    def _insert(self, o: Parsed, asked: bool = False) -> bool:
+    def _insert(self, o: Parsed, whoever: bool = False, asked: bool = False) -> bool:
         now = clock.now()
         if o.issued > now + 300 or o.name in self._objects or "for" in o.payload:      # (a price for one agent is between two)
             return False
@@ -339,7 +340,7 @@ class ObjectStore:
                 self._remove(cur)
         mine = asked or self.known(o.author)
         cls = o.cls
-        topics = [t for t in o.topics if mine or o.issued > self.floors.get((t, cls), 0.0) and (not self.shares or self._falls_to_us(o, t))]
+        topics = [t for t in o.topics if mine or o.issued > self.floors.get((t, cls), 0.0) and (whoever or not self.shares or self._falls_to_us(o, t))]
         if not topics:   # older than anything still kept on its topics, or of somebody else's share
             return False
         entry, p = o.entry, o.payload
@@ -386,7 +387,7 @@ class ObjectStore:
         self.version += 1
         self._keep_asked(o, asked)
         for token in o.embedded:
-            self.add(token, asked=asked)
+            self.add(token, whoever=whoever, asked=asked)
         self._keep_within_limits(o)
         return o.name in self._objects   # (older than everything kept on a full topic, it went straight out again)
 

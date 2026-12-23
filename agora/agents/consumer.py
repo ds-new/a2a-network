@@ -79,7 +79,8 @@ from ..ranking.retrieval import offer_text, text_vector
 from ..protocol.store import CORE_KINDS, EVIDENCE_KINDS, label_topic, topic
 from ..ranking.value_model import BINARY_ACTIONS, ValueModelWeights
 from ..ranking.visibility import default_rules
-from ..skills.market import NEED_FIT_MIN, consumer_base_skills, evidence_view, need_fit
+from ..skills.market import NEED_FIT_MIN, consumer_base_skills, evidence_view, need_fit, words_found
+from ..skills.wording import ENOUGH_WORDS
 from ..skills.x_stack import consumer_x_skills, hydrate
 from ..protocol.social import make_invite, new_code, verify_invite
 from .base import AgoraAgent, Peer, reply
@@ -1342,8 +1343,8 @@ class ConsumerAgent(AgoraAgent):
                         or (n.only_producer and it.producer != n.only_producer)
                         or it.offer.get("minQuantity", 1) > n.quantity):
                     continue
-                if need_fit(self, it, n) < NEED_FIT_MIN:
-                    veto(d, "not-what-was-asked-for")     # close is not enough, whatever the seller's text says
+                if need_fit(self, it, n) < NEED_FIT_MIN and (d.by != "llm" or self.memory.reading(n.need_id, it.offer) is not None or words_found(n, it.offer) < ENOUGH_WORDS):
+                    veto(d, "not-what-was-asked-for")     # (a model that decides has read it: then a third of the words will do, but whatever the seller's text says, no less)
                     continue
                 d.args["reservation"] = n.max_price
                 d.args.pop("alternatives", None)  # which other sellers to ask is decided in code, not by the model

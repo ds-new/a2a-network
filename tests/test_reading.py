@@ -197,7 +197,22 @@ def test_a_day_has_so_many_questions_and_they_last_all_day():
     run(scenario)
 
 
-def test_a_seller_that_has_sold_before_is_read_first():
+def test_nobody_can_get_to_the_top_of_a_question():
+    async def scenario(w):
+        alice = w["alice"]
+        texts = ["wok", "pan induction steel", "a steel pan", "pot", "pan induction steel, just what you ask for"]
+        orders = []
+        for turn in (texts, texts[::-1]):
+            need, = needs(alice, "pan induction steel")
+            m = Model(verdicts())
+            alice.take_reader(Reader(m))
+            await alice.text_reader.read(alice, [offered(w["shop"], t, sku=str(i)) for i, t in enumerate(turn)], [need])
+            orders.append([o["title"] for o in m.asked[0]["offers"]])
+        assert orders[0] == orders[1] and sorted(orders[0]) == sorted(texts) and orders[0] not in (texts, texts[::-1])
+    run(scenario)
+
+
+def test_a_seller_that_has_sold_before_is_among_the_first_that_are_read():
     """Twenty-four texts at a time; and it costs a stranger nothing to write a hundred that have all the words."""
     async def scenario(w):
         alice, shop = w["alice"], w["shop"]
@@ -209,10 +224,13 @@ def test_a_seller_that_has_sold_before_is_read_first():
             token, o = make_offer(spam, producer_url="http://x/a2a", kind="physical", title=f"pan induction steel {i}", description="x", category="kitchen", price=20.0, inventory=5, ship_regions=["SG"], sku=f"s{i}")
             junk.append(Candidate(o["offerId"], token, o, "producer-query"))
         alice.store.merchant_stats = lambda did: {"buyers": 3 if did == shop.did else 0, "sales": 3, "refunds": 0, "complaints": 0}
-        m = Model(verdicts(casserole="fits", **{"pan, induction": "fits"}))
+        m = Model(verdicts(**{"pan, induction": "fits"}))
         alice.take_reader(Reader(m))
         await alice.text_reader.read(alice, [*junk, offered(shop, "pan, induction", sku="p")])
-        assert len(m.asked[0]["offers"]) == 24 and m.asked[0]["offers"][0]["title"] == "pan, induction"
+        read = [o["title"] for o in m.asked[0]["offers"]]
+        assert len(read) == 24 and "pan, induction" in read                     # (it has two of the three words)
+        await alice.text_reader.read(alice, [*reversed(junk), offered(shop, "pan, induction", sku="p")])
+        assert len(m.asked) == 2 and not set(read) & {o["title"] for o in m.asked[1]["offers"]}
     run(scenario)
 
 

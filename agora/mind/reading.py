@@ -89,8 +89,9 @@ class Reader:
         return self._calls[1] < now and (not for_others or self._for_others < now / 2)
 
     def unread(self, agent, needs: list, items: list) -> tuple[list, list]:
-        """The requests and the offers there is something to find out about, the likeliest first (what has most of the words, and rather from somebody who has
-        sold something before); of several that say the same, one."""
+        """The requests and the offers there is something to find out about: of several that say the same, one, and if there are more than are read at a time, the
+        likeliest (what has most of the words, and rather from somebody who has sold something before). They stand in an order that nobody can do
+        anything about, so that whoever copies the words of a request does not come first."""
         from ..skills.market import could_be, says_more, words_found  # noqa: PLC0415  (which uses this module)
         some, best = [], {}
         for n in needs:
@@ -102,7 +103,8 @@ class Reader:
                     likely = words_found(n, it.offer) + 0.5 * (agent.store.merchant_stats(it.producer)["buyers"] > 0)
                     best[says] = (max(likely, best.get(says, (0.0, None))[0]), it)
                     some += [n] if n not in some else []
-        return some, [it for _, it in sorted(best.values(), key=lambda x: -x[0])][: self.max_items]
+        likeliest = [it for _, it in sorted(best.values(), key=lambda x: -x[0])[: self.max_items]]
+        return some, sorted(likeliest, key=lambda it: wording(it.offer))
 
     async def read(self, agent, items: list, needs: list | None = None) -> None:
         """Find out about the offers among ``items`` that could be what is asked for and have not been read yet. What it

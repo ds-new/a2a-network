@@ -516,9 +516,10 @@ class AgoraAgent:
         elif p.topics is not None and not p.topics:
             p.topics = topics
 
-    async def ingest(self, tokens: list[str]) -> int:
-        """Objects this agent asked for or made itself: kept whatever they are about, and whoever's they are."""
-        return await self._take_in(tokens, None, asked=True)
+    async def ingest(self, tokens: list[str], asked: bool = False) -> int:
+        """Objects this agent made itself or was brought: taken whatever they are about, and whoever's they are. ``asked``: the answer to a
+        question of ours, and kept for two days, however full the shelf is."""
+        return await self._take_in(tokens, None, whoever=True, asked=asked)
 
     async def take_gossip(self, tokens) -> int:
         """Objects another agent sent along: only what is on our topics, and not more than a message's worth."""
@@ -526,10 +527,10 @@ class AgoraAgent:
         self.metrics.inc("gossip_objects_received", len(tokens))
         return await self._take_in(tokens, self.wanted())
 
-    async def _take_in(self, tokens: list[str], wanted, asked: bool = False) -> int:
+    async def _take_in(self, tokens: list[str], wanted, *, whoever: bool = False, asked: bool = False) -> int:
         new = 0
         for t in tokens:
-            res = self.store.add(t, wanted, asked)
+            res = self.store.add(t, wanted, whoever=whoever, asked=asked)
             if res is not None:
                 new += 1
                 self.on_stored(t)

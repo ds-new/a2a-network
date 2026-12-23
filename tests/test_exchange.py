@@ -423,3 +423,24 @@ def test_a_buyer_that_carries_a_share_finds_what_is_not_in_it():
         await alice.skills.call(alice, "find_sellers", need=alice.profile.add_need(text="", kind="physical", category="coffee", max_price=60.0))
         assert alice.count("finds") == found                                                          # what would do is here already: nobody is asked
     run(scenario)
+
+
+def test_what_is_brought_to_the_door_is_taken_whoever_brings_it_but_crowds_nothing_out():
+    """Somebody who comes with his request, or his offer, is heard though he does not fall to us. But a stranger can come four hundred times: what
+    we have asked for stays, and he has his place on the shelf like everybody, by how new it is."""
+    async def scenario(w):
+        shop, alice = shop_of(w), w.person("alice", ["coffee"], funds=300.0, browse=False)
+        await w.up()
+        wish = offer("somebody", title="the one", ttl=24 * 9)
+        await alice.ingest([wish], asked=True)
+        s = shop.store
+        s.lot, s.shares["coffee", "buyers"] = lot_of(alice.did) + 1, 1
+        ask = make_intent(alice.key, consumer_url=alice.rpc_url, text="beans", kind="physical", category="coffee", max_price=20.0, region="SG")
+        assert s.add(ask) is None and await shop.ingest([ask]) == 1
+        alice.store.per_topic["offer"] = 50
+        for i in range(500):
+            clock.get_clock().advance(1)
+            await alice.ingest([offer(f"door{i}")])
+        held = {p["title"] for _, p in alice.store.offers.values()}
+        assert "the one" in held and alice.store.count("offer") == 51 and len(alice.store._asked) == 1
+    run(scenario)

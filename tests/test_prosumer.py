@@ -580,12 +580,13 @@ def test_a_seller_with_unsold_stock_marks_it_down_and_offers_it_again_instead_of
         report = await shop.step()                         # still unsold: cut again, approach again
         assert report["produced"] == 0 and report["marked_down"] == 2 and len(shop.listings) == 2
         assert [c.offer["price"]["amount"] for c in alice.queue] == [27.6, 25.39]
-        assert await shop.markdown("coffee", 0.1) == 2     # however hard it cuts, never under cost plus margin
-        assert {p["price"]["amount"] for _, p in shop.active_offer_tokens()} == {17.25}
+        assert await shop.markdown("coffee", 0.1) == 2     # however hard it cuts, never under cost plus margin (and a little that only it knows)
+        (least,) = {p["price"]["amount"] for _, p in shop.active_offer_tokens()}
+        assert 17.25 < least <= 1.06 * 17.25 and least == shop.lowest_price(next(iter(shop.listings.values())))
         # an offer signed earlier at a higher price can still be ordered: same stock, today's price
         offer = verify_offer(old)
         deal = await alice.buy(Candidate(offer["offerId"], old, offer, "search"), reservation=40)
-        assert deal["status"] == "completed" and deal["unitPrice"] == 17.25 and shop.unsold_units("coffee") == 24
+        assert deal["status"] == "completed" and deal["unitPrice"] == least and shop.unsold_units("coffee") == 24
         # once it sells, the shelf is no longer overstocked
         next(iter(shop._orders.values()))["qty"] = 30
         assert not shop.overstocked("coffee")

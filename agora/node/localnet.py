@@ -104,13 +104,13 @@ def cast(*, small: bool = False) -> list[dict]:
                         "likes": likes, "dislikes": ["sports"], "info_price_max": 6.0, "use_evidence": False,
                         "need": needs}}
     alice = person("alice", {"coffee": 0.8}, [
-        {"text": "need espresso beans", "kind": "physical", "category": "coffee", "max_price": 35.0}])
+        {"text": "need single-origin espresso beans", "kind": "physical", "category": "coffee", "max_price": 35.0}])
     bob = person("bob", {"tea": 0.8, "coffee-news": 0.6}, [
         {"text": "need oolong tea leaves", "kind": "physical", "category": "tea", "max_price": 22.0},
-        {"text": "want a coffee harvest report", "kind": "information", "category": "coffee-news", "max_price": 6.0}])
+        {"text": "want this week's coffee harvest report", "kind": "information", "category": "coffee-news", "max_price": 6.0}])
     carol = person("carol", {"coffee": 0.7, "coffee-news": 0.7}, [
         {"text": "need house blend coffee beans", "kind": "physical", "category": "coffee", "max_price": 36.0},
-        {"text": "coffee market report", "kind": "information", "category": "coffee-news", "max_price": 6.0}])
+        {"text": "this week's coffee harvest report", "kind": "information", "category": "coffee-news", "max_price": 6.0}])
     if small:
         return [supplier, roaster, alice]
     return [supplier, roaster, teahouse, media, alice, bob, carol]
@@ -141,10 +141,11 @@ def sociable(specs: list[dict]) -> None:
 
 # category: (raw input, what the input is called, supplier's unit cost and list price for it,
 #            maker's processing cost and list price, [(title, description, tags, what a buyer would ask for)])
+# (They ask for things by their name: none of these agents has a model that reads, and there is nobody to ask whether something else would do.)
 GOODS = {
     "coffee": ("raw:coffee", "green coffee beans", 4.8, 8.0, 7.0, 30.0, [
         ("single-origin espresso beans", "freshly roasted single-origin espresso beans, 1 kg", ["arabica", "espresso"],
-         "need espresso beans"),
+         "need single-origin espresso beans"),
         ("house blend coffee beans", "medium roast house blend for filter coffee, 1 kg", ["blend", "filter"],
          "need house blend coffee beans")]),
     "tea": ("raw:tea", "dried tea leaves", 3.0, 5.0, 4.0, 18.0, [
@@ -157,7 +158,7 @@ GOODS = {
          "need an illustrated cookbook")]),
     "apparel": ("raw:yarn", "merino yarn", 6.0, 10.0, 9.0, 42.0, [
         ("merino t-shirt", "a soft merino wool t-shirt", ["merino", "t-shirt"], "need a merino t-shirt"),
-        ("wool socks three-pack", "three pairs of warm wool socks", ["wool", "socks"], "need wool socks")]),
+        ("wool socks three-pack", "three pairs of warm wool socks", ["wool", "socks"], "need a wool socks three-pack")]),
     "home": ("raw:clay", "stoneware clay", 3.5, 6.0, 6.0, 28.0, [
         ("ceramic mug set", "a set of four hand-glazed ceramic mugs", ["ceramic", "mugs"], "need a ceramic mug set"),
         ("stoneware bowl", "a large stoneware serving bowl", ["stoneware", "bowl"], "need a stoneware bowl")]),
@@ -169,13 +170,13 @@ GOODS = {
 REPORTS = {
     "coffee-news": (4.0, "this week's coffee harvest report", "prices and quality of the new harvest, by origin",
                     "Harvest report: yields up in Minas Gerais, Yirgacheffe lots scarce, prices firm.",
-                    "which origins will be scarce this year", ["coffee", "market"], "want a coffee harvest report"),
+                    "which origins will be scarce this year", ["coffee", "market"], "want this week's coffee harvest report"),
     "market-notes": (5.0, "weekly rates and currencies note", "what moved in rates and currencies this week",
                      "Rates note: front end steady, long end heavier; the dollar gave back last week's gains.",
-                     "where the long end goes next", ["rates", "fx"], "want a rates and currencies note"),
+                     "where the long end goes next", ["rates", "fx"], "want the weekly rates and currencies note"),
     "tech-notes": (4.5, "notes on running language models cheaply", "practical notes on inference cost",
                    "Inference notes: batch small requests, cache prefixes, and measure cost per answer, not per token.",
-                   "the three settings that matter most", ["llm", "inference"], "want notes on language model inference"),
+                   "the three settings that matter most", ["llm", "inference"], "want the notes on running language models cheaply"),
 }
 
 

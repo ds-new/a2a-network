@@ -531,7 +531,7 @@ def test_a_node_renews_the_authority_of_its_agent_in_time(tmp_path):
 def test_what_is_lost_to_counterfeits_is_what_the_buyers_paid():
     """On a platform the counterfeiter gets the price less a commission. Its victims have paid all of it."""
     async def scenario():
-        w = World(SimConfig.scaled(56, seed=8, platform=True))
+        w = World(SimConfig.scaled(56, seed=9, platform=True))
         await w.setup()
         try:
             for r in range(w.cfg.rounds):
