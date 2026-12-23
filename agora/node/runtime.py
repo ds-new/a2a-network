@@ -363,6 +363,7 @@ class Node:
             self.http_own, _ = egress.client(trust, named=cfg.named, private=private, timeout=patience, connections=32)
         self.state_dir = st.ensure_dir(cfg.state_dir)
         self.agent: AgoraAgent | None = None
+        self.opened = False                          # (the agent is what it was when it last stopped, and what is on disk may be written anew)
         self.principal_key: KeyPair | None = None
         self.services = Services()
         self.tenancy = st.Tenancy(self.state_dir)
@@ -426,6 +427,14 @@ class Node:
         """Build the agent and bring it to where it was when it last stopped, however it stopped: the last
         snapshot, then what the log says happened after it. From here on what it does is written down.
         Returns (first start?, objects reloaded, objects dropped)."""
+        try:
+            return self._open(identity, services)
+        except ConfigError:
+            raise
+        except Exception as exc:
+            raise RuntimeError(f"{self.cfg.name}: what is written down in {self.state_dir} could not be read ({type(exc).__name__}: {exc}). Nothing there has been changed") from exc
+
+    def _open(self, identity: dict, services: Services) -> tuple[bool, int, int]:
         cfg = self.cfg
         self.services = services
         agent = self.agent = build_agent(cfg, identity=identity, services=services, http=self.http, model=self.model)
@@ -468,6 +477,7 @@ class Node:
             agent.notice_absence()
         agent.on_stored = self.journal.append   # every object that enters the store is written to disk
         agent.note = self.ahead.append          # and so is every step that must not be lost, before it takes effect
+        self.opened = True
         return fresh, kept, dropped
 
     def _first_start(self) -> None:
@@ -702,7 +712,8 @@ class Node:
 
     async def close(self) -> None:
         try:
-            self.last_snapshot()
+            if self.opened:          # (if it was never brought to where it was, this would write down that it has nothing)
+                self.last_snapshot()
         except Exception:  # noqa: BLE001
             log.exception("final snapshot failed")
         if self.agent is not None:

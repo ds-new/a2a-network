@@ -234,7 +234,7 @@ class ObjectStore:
         self.shares: dict[tuple[str, str], int] = {}         # (topic, side) on which there is too much -> k: one seller (buyer) in 2**k is carried ...
         self.lot = 0                             # ... those whose number ends like this one
         self._shared_at: dict[tuple[str, str], float] = {}   # when that was last changed
-        self._asked: dict[bytes, tuple[float, str, Parsed]] = {}  # what this agent has asked for -> (until when it is kept for that, on which topic it asked)
+        self._asked: dict[bytes, tuple[float, str, Parsed]] = {}  # what this agent has asked for -> (until when it is kept for that, about what it asked whom)
         self._by_author: dict[tuple[str, str], int] = defaultdict(int)     # (kind, author) -> how many (cards: one)
         self._crowds: dict[tuple[str, str], list] = {}     # ... which ones, oldest first, for those who have sent more than their share
         self._nth = 1 << 40
@@ -256,7 +256,7 @@ class ObjectStore:
             until: float | None = None) -> tuple[str, dict] | None:
         """Verify and insert; returns (kind, payload) if it was new, else None. ``wanted(kind, topics)``: take
         it only if this says so (used for what other agents send along without being asked). ``whoever``: also if it is of somebody who does not
-        fall to us (it was brought to our door). ``asked``: this agent has asked for it, on this topic, and keeps it for a while (``until``), however full the shelf is."""
+        fall to us (it was brought to our door). ``asked``: this agent has asked for it (a name for what about, and whom), and keeps it for a while (``until``), however full the shelf is."""
         if not isinstance(token, str) or len(token) > MAX_TOKEN:
             return None
         digest = SeenGood.digest(token)
@@ -327,6 +327,8 @@ class ObjectStore:
                 self._replaced(o, what)
                 return False
             if cur is not None:
+                if asked is None and cur.gid in self._asked:         # (what we asked for has another price now: it is still what we asked for)
+                    until, asked, _ = self._asked.pop(cur.gid)
                 self._replaced(cur, what)
                 self._remove(cur)
             self._was_latest(what, o.version)       # (until it is in)
@@ -401,12 +403,12 @@ class ObjectStore:
         if asked is not None and o.author != self.owner:
             self._asked.pop(o.gid, None)
             self._asked[o.gid] = (clock.now() + KEEPS_ASKED_S if until is None else until, asked, o)
-            while len(self._asked) > MOST_ASKED:        # (the oldest of what we asked for on the topic of which there is most: the answers to one question do not push out those to another)
+            while len(self._asked) > MOST_ASKED:        # (the oldest of what we have most of: neither the answers to another question push something out, nor another one's answers to the same)
                 most = Counter(on for _, on, _ in self._asked.values()).most_common(1)[0][0]
                 self._let_go(next(gid for gid, (_, on, _) in self._asked.items() if on == most))
 
     def asked_for(self) -> dict[str, list]:
-        """What is kept because this agent has asked for it: name -> [until when, on which topic]. A node writes it down: see ``add``."""
+        """What is kept because this agent has asked for it: name -> [until when, about what it asked whom]. A node writes it down: see ``add``."""
         return {gid.hex(): [until, on] for gid, (until, on, _) in self._asked.items()}
 
     def _let_go(self, gid: bytes) -> None:

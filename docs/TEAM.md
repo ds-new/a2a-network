@@ -114,7 +114,8 @@
 | 第六次独立验收 | agora-verifier，又一个新的 | 这一版的新代码里的 7 个问题，2 个严重，`docs/reports/v0.5-verification-6.md` | 全部修了；其中「没有模型时按字面买」不再补洞，整条规则换掉 |
 | 第七次独立验收 | agora-verifier，又一个新的 | 只查第六次之后的修复：12 个问题，2 个严重，`docs/reports/v0.5-verification-7.md` | 全部处理了；两个严重的都是上一次的修复带进来的 |
 | 第八次独立验收 | agora-verifier，又一个新的 | 只查第七次之后的修复：16 个问题，2 个严重，`docs/reports/v0.5-verification-8.md` | 全部处理了；停掉已经在跑的正式实验，重新冻结 |
-@@NINTH@@
+| 第九次独立验收 | agora-verifier，又一个新的 | 只查第八次之后的修复：13 个问题，1 个严重（一直都在：启动失败会清空账本），`docs/reports/v0.5-verification-9.md` | 全部处理了；实验又重新开始 |
+@@TENTH@@
 | 结果 | 负责人 | @@EXPERIMENTS@@ | README |
 
 学到的几点：

@@ -100,6 +100,9 @@ def _writable(text: str) -> str:
     return text.encode("utf-8", "replace").decode("utf-8")
 
 
+BEGINNINGS = ("skantapi03", "skantadmin01", "sksvcacct", "skproj", "skorv1")          # of keys, as ``_bare`` writes them: everybody's begin like that
+
+
 def _bare(x: str) -> str:
     """Letters and digits only, however else it is written: %2F for /, a dash or a line end after every fourth character."""
     return re.sub(r"[^a-z0-9]", "", unquote(x).casefold())
@@ -212,7 +215,7 @@ class LLMClient:
         self._own = None
         self.failures, self.resting_until, self.unsure = 0, 0.0, False       # (unsure: it had stopped answering, and since then nobody has had an answer)
         key = _bare(self.cfg["api_key"])         # what gives it away: eight characters of it with a letter and a digit among them, which no word has; or any twelve
-        self._mixed = {p for i in range(len(key) - 7) if re.search("[a-z]", p := key[i:i + 8]) and re.search("[0-9]", p)}
+        self._mixed = {p for i in range(len(key) - 7) if re.search("[a-z]", p := key[i:i + 8]) and re.search("[0-9]", p) and not any(p in b for b in BEGINNINGS)}
         self._long = {key[i:i + 12] for i in range(len(key) - 11)}
         self.stats: Counter = Counter()      # requests, retries, failed, declined, refused_while_down, prompt_tokens, completion_tokens ...
         self.seconds: list[float] = []       # how long the last answers took
@@ -240,25 +243,28 @@ class LLMClient:
 
     async def _chat(self, messages: list[dict], temperature: float, schema: dict | None, timeout: float, retries: int) -> str:
         self._refuse_while_down()           # (the others in the queue found out)
-        got = Answer(None)
-        for attempt in range(retries + 1):
-            if attempt:
-                self.stats["retries"] += 1
-            t0 = time.monotonic()
-            try:
-                async with asyncio.timeout(timeout):         # (all of it: a server can keep the line open for as long as it likes)
-                    got = await self._once(messages, temperature, schema, timeout)
-            except Exception as exc:  # noqa: BLE001  (the way there, the server, what it says: whatever is broken, there is no answer, and the agent goes on without)
-                got = Answer(None, self._without_key(f"{type(exc).__name__}: {exc}"), there=False)
-            if got.text is not None:
-                self.failures, self.unsure = 0, False
-                self.seconds = [*self.seconds[-999:], time.monotonic() - t0]
-                return got.text
-            if not got.again:
-                break
-            wait = got.wait if got.wait is not None else 0.0 if got.there else self.backoff_s * 2 ** attempt * (0.5 + random.random())
-            if attempt < retries and wait:
-                await asyncio.sleep(wait)
+        got = Answer(None, there=False)
+        try:
+            async with asyncio.timeout(timeout):         # (all of it, however often it is tried: a server can keep the line open for as long as it likes)
+                for attempt in range(retries + 1):
+                    if attempt:
+                        self.stats["retries"] += 1
+                    t0 = time.monotonic()
+                    try:
+                        got = await self._once(messages, temperature, schema, timeout)
+                    except Exception as exc:  # noqa: BLE001  (the way there, the server, what it says: whatever is broken, there is no answer, and the agent goes on without)
+                        got = Answer(None, self._without_key(f"{type(exc).__name__}: {exc}"), there=False)
+                    if got.text is not None:
+                        self.failures, self.unsure = 0, False
+                        self.seconds = [*self.seconds[-999:], time.monotonic() - t0]
+                        return got.text
+                    if not got.again:
+                        break
+                    wait = got.wait if got.wait is not None else 0.0 if got.there else self.backoff_s * 2 ** attempt * (0.5 + random.random())
+                    if attempt < retries and wait:
+                        await asyncio.sleep(wait)
+        except TimeoutError:
+            got = Answer(None, f"no answer within {timeout:g} s{f' (before that: {got.why})' if got.why else ''}", there=False)
         if got.there:                     # the service is there; it is this question that it has no answer to
             self.failures, self.unsure = 0, False
             self.stats["declined"] += 1
@@ -290,7 +296,7 @@ class LLMClient:
         and shown to the model. If a piece of the key is left after it has been taken out (because it is cut off, or written in another way), nothing of it is repeated.
         In an ``answer`` only what cannot be a word counts as a piece: a usual dummy is "sk-no-key-required", and there are locks that need no key, too."""
         key, pieces = self.cfg["api_key"], self._mixed if answer else self._mixed | self._long
-        if len(key) >= 4 and (pieces or not answer):
+        if len(key) >= 4 and (pieces or not answer or len(key) >= 12):
             said = said.replace(key, "[key]")
         bare = _bare(said) if pieces else ""
         return "(it quotes the key)" if any(p in bare for p in pieces) else said

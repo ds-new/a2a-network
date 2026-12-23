@@ -518,7 +518,7 @@ class AgoraAgent:
 
     async def ingest(self, tokens: list[str], asked: str | None = None) -> int:
         """Objects this agent made itself or was brought: taken whatever they are about, and whoever's they are. ``asked``: the answer to a
-        question of ours about this topic, and kept for two days, however full the shelf is."""
+        question of ours (about what, and whom we asked), and kept for two days, however full the shelf is."""
         return await self._take_in(tokens, None, whoever=True, asked=asked)
 
     async def take_gossip(self, tokens) -> int:
@@ -704,9 +704,9 @@ class AgoraAgent:
             except Exception:  # noqa: BLE001
                 p.fails += 1
                 return {}
-        new = 0
-        for d in await asyncio.gather(*(one(p) for p in (close + far)[:ask])):      # (at the same time: it takes as long as the slowest)
-            new += await self._take_in(self._received(d)[:20], lambda kind, on: kind in ("offer", "capability") and not topics.isdisjoint(on), asked=min(topics, default=""))
+        new, whom = 0, (close + far)[:ask]
+        for p, d in zip(whom, await asyncio.gather(*(one(p) for p in whom))):      # (at the same time: it takes as long as the slowest)
+            new += await self._take_in(self._received(d)[:20], lambda kind, on: kind in ("offer", "capability") and not topics.isdisjoint(on), asked=f"{min(topics, default='')} {p.did}")
             self.hear_of(d.get("peers"))
         self.metrics.inc("finds")
         return new

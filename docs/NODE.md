@@ -46,7 +46,7 @@ python -m agora.node.localnet --dir /tmp/agora-me --with-me
 - **门里**：智能体放进来的东西，每件写明为什么（你的需求、你喜欢的品类、朋友转来的、新鲜的）、卖家的记录，以及它自己拿不准的提醒。你可以买（价格上限自己定）、「多来点」「不要」「转给朋友」「别再让他来」；
 - **到货**：钱还在托管方手里，等你看过。「留下」就放款；「退回去」就找承运方退货，这几天卖家领不到钱，承运方收到退件，钱退给你。一直不表态，到页面写明的时间按没问题处理；离线太久、卖家已经可以领款的，页面会直说；
 - **门外**：被挡掉的东西和理由，看得出它挡得对不对；
-- **找东西**：写一条需求，智能体去找、议价、下单。有大模型替你读的，读过才买；没有的，它把最像的拿来给你看，由你点头。只写了品类名字的（「咖啡」），哪种都行，它自己买；写的和东西的名字一个字符都不差的，它也自己买；
+- **找东西**：写一条需求，智能体去找、议价、下单。有大模型替你读的，读过才买；没有的，它把最像的拿来给你看，由你点头。写的就是品类的名字（品类是 `coffee`，写 `coffee`），哪种都行，它自己买；写的和东西的名字一个字符都不差的，它也自己买；
 - **你在卖的**：订单、库存、给过几次只给某一个人的价。下面列着**有人在找、你这里还没有的**：你要是有，按「我有」，写上是什么、多少钱，它马上去告诉那个人；也可以随时上架一样新东西，不用改配置；
 - **想认识的人**：见 `[buy.social]`；对方同意了才交换联系方式；
 - 买过的（「和说的不一样」可以事后投诉，记进卖家的公开记录）、读物、它眼里你的口味（可以改）。
@@ -141,6 +141,8 @@ provider = "anthropic"        # 用 claude-sonnet-5-5；要换别的就再写一
 
 ## 5. 被杀、断网、磁盘满：账要对得上
 
+**读不回来就不启动，也不动磁盘上的东西。** 状态目录里有读不懂的内容，节点报错退出，说明是哪里，原样留着；老版本写的、新版本不认识的字段跳过去。（问别人要来的商品，在写下快照之前被杀，重启后会再问一次。）
+
 **先写下来，再去做，最后才回答。** 动账、接单、发货、付款，每一步先追加进 `ahead.jsonl`（银行和托管还要等磁盘确认），再改内存，再告诉对方。写不下来就当没发生，拒绝这次请求；磁盘满了节点不退出，腾出空间接着跑。为什么这样就够、断在中间怎么接上，见 `docs/ARCHITECTURE.md` 第 14 节。
 
 三个工具：
@@ -192,7 +194,7 @@ TOKEN=$(cat state/mei/local_token)
 LOCAL=$(python -c "import json;print(json.load(open('state/mei/local.json'))['local'])")
 curl -s -H "Authorization: Bearer $TOKEN" $LOCAL/local/state
 curl -s -H "Authorization: Bearer $TOKEN" $LOCAL/local/need \
-     -d '{"text":"oolong tea","kind":"physical","category":"tea","max_price":22}'
+     -d '{"text":"oolong tea leaves","kind":"physical","category":"tea","max_price":22}'
 ```
 
 | 接口 | 做什么 |
@@ -204,7 +206,7 @@ curl -s -H "Authorization: Bearer $TOKEN" $LOCAL/local/need \
 | `POST /local/complain` | 事后发现不对，记到卖家的记录上 |
 | `POST /local/taste`、`/local/unblock` | 改口味、放回来 |
 | `POST /local/person`、`/local/invite`、`/local/join` | 交友：见或不见、拉黑，发邀请、用邀请 |
-| `POST /local/offer` | 卖方按模板再上一批 |
+| `POST /local/offer` | 卖方按模板再上一批：`{category}`。写上 `title`、`price`（可以再写 `description`、`pieces`、`least` 最低多少肯卖；文章写 `content`），就是上架一样配置里没有的东西；`for` 写一条求购的编号，做好了马上告诉那个人 |
 
 ## 8. 本地网络
 

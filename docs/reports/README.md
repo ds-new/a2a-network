@@ -17,5 +17,6 @@
 | `v0.5-verification-6.md` | 第六次验收：查这一版的新代码，7 个问题 | 同一个文件的前半部分；`docs/DESIGN-v0.5.md` 第 5 节 |
 | `v0.5-verification-7.md` | 第七次验收：只查第六次之后的修复，12 个问题 | 同一个文件的前半部分；`docs/DESIGN-v0.5.md` 第 5 节 |
 | `v0.5-verification-8.md` | 第八次验收：只查第七次之后的修复，16 个问题 | 同一个文件的前半部分；`docs/DESIGN-v0.5.md` 第 5 节 |
+| `v0.5-verification-9.md` | 第九次验收：只查第八次之后的修复，13 个问题 | 同一个文件的前半部分；`docs/DESIGN-v0.5.md` 第 5 节 |
 
 第四轮报告里有一处笔误：它写种子 7 的 `passed_between_bad_actors` 为 0，实际是 67.67（串通的评测方买下假货商的两件货）；`paid_out_to_bad_actors` 为 0 是对的。

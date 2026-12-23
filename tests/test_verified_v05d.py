@@ -114,8 +114,8 @@ def test_an_article_to_read_says_nothing_about_goods_of_the_same_category():
         beans = Listing(sku="b", kind=PHYSICAL, title="beans", description="x", category="coffee", tags=[], list_price=30.0, cost=15.0, inventory=5, ship_regions=["SG"])
         assert shop.lowest_price(text) == 10.0 and 17.25 < shop.lowest_price(beans) <= 1.06 * 17.25 + 0.01      # (half of what stands on it, which everybody can work out)
         said = [Listing(sku=f"mug {i}", kind=PHYSICAL, title="mug", description="x", category="coffee", tags=[], list_price=30.0, cost=20.0 / 1.15, least=20.0, inventory=1, ship_regions=["SG"]) for i in range(9)]
-        got = [shop.lowest_price(x) for x in said]              # what its principal has set a least price for: never less, and each with a little of its own
-        assert min(got) >= 20.0 and max(got) <= 21.2 + 0.01 and len(set(got)) > 5
+        got = [shop.lowest_price(x) for x in said]              # what its principal has set a least price for: never less, and the same for all that are to fetch as much
+        assert min(got) >= 20.0 and max(got) <= 21.2 + 0.01 and len(set(got)) == 1
     run(scenario)
 
 
@@ -316,7 +316,7 @@ def test_a_server_that_keeps_the_line_open_is_not_waited_for():
         server = await asyncio.start_server(one, "127.0.0.1", 0)
         c = LLMClient({"provider": "openai", "base_url": f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}", "model": "m", "api_key": ""}, retries=0, timeout=0.4)
         t0 = time.monotonic()
-        with pytest.raises(LLMUnavailable, match="TimeoutError"):
+        with pytest.raises(LLMUnavailable, match="no answer within 0.4 s"):
             async with asyncio.timeout(10):
                 await c.chat([{"role": "user", "content": "?"}])
         assert time.monotonic() - t0 < 3 and c.failures == 1

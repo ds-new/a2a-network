@@ -448,8 +448,9 @@ class LocalNet:
             if self.away.get(n["name"], now + 1) <= now:
                 del self.away[n["name"]]
                 self.spawn(n)
-        if self.kills_left and now >= self._next_kill:
-            name = self.rng.choice(sorted(set(self.procs) - set(self.away)))
+        there = sorted(set(self.procs) - set(self.away))
+        if self.kills_left and there and now >= self._next_kill:
+            name = self.rng.choice(there)
             self.away[name] = now + self.rng.uniform(0.0, 1.5)
             self.procs[name].kill()          # SIGKILL: no handler runs, nothing is flushed
             self.procs[name].wait()

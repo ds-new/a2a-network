@@ -258,6 +258,12 @@ def _items_from_reply(entries: list[dict], source: str, sender: str, in_network:
     return out
 
 
+async def _keep(agent, need, told: list[tuple[str, str]]) -> None:
+    """What we were told in answer to a question, (by whom, the signed object): verified, and kept for a while."""
+    for who in dict.fromkeys(w for w, _ in told):
+        await agent.ingest([token for w, token in told if w == who], asked=f"{need.category} {who}")
+
+
 def signed_query(agent, target: str, need, **extra) -> dict:
     """An agora.query whose asker is proven by signature and bound to one recipient (friends answer only friends)."""
     return {"type": "agora.query", "query": sign_instruction(agent.key, {"type": "agora.query", "target": target,
@@ -270,7 +276,7 @@ async def ask_peers(agent, need, limit: int = 3) -> list[Candidate]:
     out: list[Candidate] = []
     for did, res in await _all_answers(agent, {did: (url, signed_query(agent, did, need)) for did, url in friends}):
         out += _items_from_reply(_entries(agent, res), "friend", did, True)
-    await agent.ingest([c.endorsement_token or c.token for c in out], asked=need.category)  # keep what we were told, verified
+    await _keep(agent, need, [(c.meta["from"], c.endorsement_token or c.token) for c in out])
     return out
 
 
@@ -306,7 +312,7 @@ async def query_producers(agent, need, limit: int = 4) -> list[Candidate]:
             if c.producer == did:       # it says itself that it has it (again)
                 agent.memory.no_deal.pop(c.offer_id, None)
         out += got
-    await agent.ingest([c.token for c in out], asked=need.category)
+    await _keep(agent, need, [(c.meta["from"], c.token) for c in out])
     return out
 
 
@@ -419,13 +425,13 @@ async def ask_reviewers(agent, need, limit: int = 2) -> list[Candidate]:
     trusted = getattr(agent, "reviewers", set())
     targets = sorted(advisers.items(), key=lambda kv: -agent.memory.lab_weight(kv[0], kv[0] in trusted))[:limit]
     out: list[Candidate] = []
-    reports: list[str] = []
+    reports: list[tuple[str, str]] = []
     for did, res in await _all_answers(agent, {did: (url, signed_query(agent, did, need, region=agent.profile.region, want="evidence")) for did, url in targets}):
         entries = _entries(agent, res)
-        reports += [e["offer"] for e in entries[:8] if isinstance(e.get("offer"), str)]
+        reports += [(did, e["offer"]) for e in entries[:8] if isinstance(e.get("offer"), str)]
         out += [c for c in _items_from_reply([e for e in entries if e.get("endorsement")], "review", did, False)
                 if c.endorsers == [did]]  # the reviewer's own endorsement, not a chain it relays
-    await agent.ingest(reports + [c.endorsement_token for c in out], asked=need.category)
+    await _keep(agent, need, reports + [(c.meta["from"], c.endorsement_token) for c in out])
     agent.metrics.inc("evidence_asked")
     return out
 

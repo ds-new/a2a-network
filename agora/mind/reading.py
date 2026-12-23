@@ -101,8 +101,8 @@ class Reader:
             for it in items:
                 if could_be(agent, it, n) and agent.memory.reading(n.need_id, it.offer) is None and (n.need_id, wording(it.offer)) not in self._looked_at:
                     says = (n.category, wording(it.offer))
-                    likely, sold = max(words_found(n, it.offer), best.get(says, (0.0,))[0]), agent.store.merchant_stats(it.producer)["buyers"] > 0
-                    best[says] = (likely, sold, it) if sold or says not in best else (likely, *best[says][1:])
+                    likely, buyers = max(words_found(n, it.offer), best.get(says, (0.0,))[0]), agent.store.merchant_stats(it.producer)["buyers"]
+                    best[says] = (likely, buyers, it) if says not in best or buyers > best[says][1] else (likely, *best[says][1:])       # (it is whose who has sold most)
                     some += [n] if n not in some else []
         likeliest = sorted(best.values(), key=lambda x: -x[0])
         if len(likeliest) > self.max_items:       # (a third of the places is for those who have sold before, whatever words they use: it costs nothing to copy the words of a request a hundred times)

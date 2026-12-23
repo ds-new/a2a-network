@@ -358,6 +358,11 @@ class WriteAhead:
 # --------------------------------------------------------------------------- runtime snapshot
 
 
+def _made(cls, d: dict):
+    """An object as it was written down, by this version or another: what this one does not know about it is left out."""
+    return cls(**{k: v for k, v in d.items() if k in cls.__dataclass_fields__})
+
+
 def _counter_dict(c) -> dict:
     return {k: v for k, v in dict(c).items() if v}
 
@@ -399,7 +404,7 @@ def _same_mandate(saved: str, fresh: str, now: float) -> bool:
 
 def restore_buyer(b, s: dict) -> None:
     prof = b.profile
-    prof.needs = [Need(**n) for n in s.get("needs", [])]
+    prof.needs = [_made(Need, n) for n in s.get("needs", [])]
     prof.likes.update(s.get("likes", {}))
     prof.evidence.update({k: (float(v[0]), int(v[1])) for k, v in s.get("evidence", {}).items()})
     for cat, v in (s.get("said") or {}).items():   # what was said on the page is newer than the configuration
@@ -457,7 +462,7 @@ def buyer_catches_up(b, e: dict, on_end=None) -> None:
             b._no_longer_waiting(jws_decode_unverified(e["set"]["offer"])[1])
         n = e.get("need")
         if n is not None and all(x.need_id != n["need_id"] for x in b.profile.needs):
-            b.profile.needs.append(Need(**n))
+            b.profile.needs.append(_made(Need, n))
     elif e["op"] == "order_over":
         o = b.open_orders.pop(e["id"], None)
         if o is not None:           # (every order was written down when it was paid for)
@@ -548,7 +553,7 @@ def restore_seller(m, s: dict) -> None:
     offers = s.get("offers", {})
     m.sku_of_offer.update(s.get("sku_of_offer", {}))
     for sku, d in s.get("listings", {}).items():
-        m.listings[sku] = Listing(**d)
+        m.listings[sku] = _made(Listing, d)
         tok = offers.get(sku)
         if tok:   # our own signature: its payload is what we signed (ObjectStore re-verified it at replay)
             payload = jws_decode_unverified(tok)[1]
@@ -582,7 +587,7 @@ def seller_catches_up(m, e: dict) -> None:
 
     if e["op"] == "published":
         sku, payload = e["listing"]["sku"], jws_decode_unverified(e["offer"])[1]
-        m.listings[sku] = Listing(**e["listing"])
+        m.listings[sku] = _made(Listing, e["listing"])
         m.offer_of_sku[sku] = (e["offer"], payload)
         m.sku_of_offer[payload["offerId"]] = sku
         m.stock.clear()

@@ -44,6 +44,7 @@ from .consumer import BUY_CARD_SKILLS, ConsumerAgent
 from .merchant import SELL_CARD_SKILLS, MerchantAgent
 
 PurchaseHook = Callable[["ProsumerAgent", object, dict, Need], Awaitable[None] | None]
+INPUTS_MAY_RISE = 1.05        # a maker pays so much more for an input than what it has cost lately, also if its goods sell at their lowest price: that rises with it
 
 
 class ProsumerAgent(AgoraAgent):
@@ -188,6 +189,10 @@ class ProsumerAgent(AgoraAgent):
                             for ic, p in cap["inputs"].items() if ic != input_cat)
                 limits.append((s.price_for(cat) / (1 + s.min_margin) - cap["unit_cost"] - s.nobody_knows(cat) - other) / per)
         limit = min(limits) if limits else float(cfg.get("max_price", 0.0))
+        # (at its lowest price, what is left for the input is what that cost last time, to the cent. If that were all, it could never pay a cent more, and would stop
+        # making anything; but its own price follows what its inputs cost)
+        limit = max(limit, INPUTS_MAY_RISE * max((s.input_cost.get(input_cat, (cap.get("input_price") or {}).get(input_cat, 0.0))
+                                                  for cap in s.capabilities.values() if input_cat in (cap.get("inputs") or {})), default=0.0))
         if cfg.get("max_price"):
             limit = min(limit, float(cfg["max_price"]))
         return round(max(0.01, limit), 2)
@@ -199,10 +204,11 @@ class ProsumerAgent(AgoraAgent):
         does not order twice."""
         if self.buyer is None or input_cat not in self.inputs_cfg:
             return None
+        cfg = self.inputs_cfg[input_cat]
         for n in self.buyer.profile.needs:   # open, or waiting for an order that is paid and not settled yet
             if n.purpose == "input" and n.category == input_cat and (n.status == "pending" or n.is_open()):
+                n.text = cfg.get("text", input_cat)          # (as the settings say now: they may be others than when it was opened)
                 return n
-        cfg = self.inputs_cfg[input_cat]
         kind = cfg.get("kind", PHYSICAL)
         qty = 1 if kind == INFORMATION else max(int(cfg.get("lot", 1)), int(units))
         need = self.buyer.profile.add_need(

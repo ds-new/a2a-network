@@ -21,6 +21,7 @@ from ..ranking.retrieval import Remembered, offer_text
 
 ENOUGH_WORDS = 1 / 3   # of a request's points, for an offer to be worth showing to who asked
 LONGEST = 2_000        # characters of a text that are looked at. (Texts are strangers', and everything else waits while one is looked at)
+OF_A_REQUEST = 500     # ... of what somebody asks for: a shop can have a thousand open requests, and goes through them every round
 
 
 # ------------------------------------------------------------------------------------------------ is it surely this
@@ -95,7 +96,7 @@ def _words(rest: str) -> set[str]:
 
 
 def _asked(text: str) -> frozenset[str]:
-    counted, _, rest = _numbers(_LIMITS_CJK.sub(" ", _clean(text)))
+    counted, _, rest = _numbers(_LIMITS_CJK.sub(" ", _clean(text[:OF_A_REQUEST])))
     out = counted | _words(rest)
     for run in _CJK.findall(rest):
         for part in _BETWEEN.split(run):

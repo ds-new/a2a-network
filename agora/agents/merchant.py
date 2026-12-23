@@ -597,10 +597,12 @@ class MerchantAgent(AgoraAgent):
         higher than ours (see ``nobody_knows``)."""
         if listing.kind == INFORMATION:          # (half of what stands on it: that is no secret)
             least = self.info_floor * listing.list_price
-        elif listing.least is not None:
-            least = listing.least * (1 + self._a_little(f"{listing.sku}"))
-        else:
+        elif listing.least is not None:          # (the same for everything that is to fetch as much: whoever sees it on ten things learns no more than from one)
+            least = listing.least * (1 + self._a_little(f"{listing.category}, at least {listing.least}"))
+        elif listing.category in self.capabilities:
             least = (listing.cost + self.nobody_knows(listing.category)) * (1 + self.min_margin)
+        else:                                    # (it is not made any more)
+            least = listing.cost * (1 + self._a_little(listing.category)) * (1 + self.min_margin)
         return min(listing.list_price, round(max(least, 0.01), 2))
 
     def nobody_knows(self, category: str) -> float:
@@ -609,7 +611,10 @@ class MerchantAgent(AgoraAgent):
         So the cost itself is: every number that others hear is worked out from one that is a little higher, by no more than ``margin_nobody_knows`` of what such a
         thing usually costs, and always by the same. What they can put together is that number, and never the real one."""
         cap = self.capabilities.get(category) or {}
-        usual = cap.get("unit_cost", 0.0) + sum(per * (cap.get("input_price") or {}).get(ic, 0.0) for ic, per in (cap.get("inputs") or {}).items())
+        inputs, price = cap.get("inputs") or {}, cap.get("input_price") or {}
+        usual = cap.get("unit_cost", 0.0) + sum(per * price.get(ic, 0.0) for ic, per in inputs.items())
+        if any(ic not in price for ic in inputs):          # (nobody has said what they usually cost)
+            usual = max(usual, cap.get("base_price", 0.0) / 2)
         return usual * self._a_little(category)
 
     def _a_little(self, what: str) -> float:
