@@ -481,7 +481,19 @@ def test_a_network_with_you_in_it(tmp_path):
             "text": "oolong tea leaves", "kind": "physical", "category": "tea", "max_price": 22}).status_code == 201
         while time.monotonic() < end and not net.get_state(mine)["principal"]["arrived"]:
             time.sleep(0.3)
-        assert [a["title"] for a in net.get_state(mine)["principal"]["arrived"]] == ["oolong tea leaves"]
+        s = net.get_state(mine)
+        assert [a["title"] for a in s["principal"]["arrived"]] == ["oolong tea leaves"]
+        # ... and the other half: two of them look for what nobody here has. You say that you have it, they are told, and buy it
+        assert {w["text"] for w in s["wanted"]} == {"coffee grinder", "hiking route"} and s["makes"] == [] and s["offers"] == []
+        for w in s["wanted"]:
+            goods = w["kind"] == "physical"
+            r = httpx.post(url.replace("/ui", "/offer"), headers={"authorization": f"Bearer {key}"}, trust_env=False, json={
+                "category": w["category"], "title": "the one from my kitchen" if goods else "along the old railway", "price": 40 if goods else 4, "for": w["request"],
+                **({"pieces": 1} if goods else {"content": "Start at the station, go north."})})
+            assert r.status_code == 201 and r.json()["told"] is True
+        while time.monotonic() < end and net.get_state(mine)["sales"]["orders"] < 2:
+            time.sleep(0.3)
+        assert net.get_state(mine)["sales"] == {"orders": 2, "units": 2, "revenueGross": 44.0}
     finally:
         codes = net.stop()
     assert all(c == 0 for c in codes.values()), codes

@@ -59,7 +59,7 @@ def test_an_agent_that_is_not_to_look_around_does_not():
 
 
 def test_a_days_attention_is_not_spent_in_the_morning():
-    """Six things a day: one every four hours if nothing else comes; and when something does, that was it for a while."""
+    """Six things a day: a quarter of them at once, then one every four hours if nothing else comes; and when something does, that was it for a while."""
     async def scenario(w):
         shops, ann = [shop(w, f"tea{i}", "coffee") for i in range(6)], w.person("ann", ["coffee"])
         ann.profile.attention_per_day = 6
@@ -69,7 +69,7 @@ def test_a_days_attention_is_not_spent_in_the_morning():
         for _ in range(24):
             got.append(len((await ann.step())["shown"]))
             clock.get_clock().advance(HOUR)
-        assert sum(got) == 6 and max(got) == 1 and got[:5] == [1, 0, 0, 0, 1]
+        assert sum(got) == 6 and got[:9] == [2, 0, 0, 0, 1, 0, 0, 0, 1]
         clock.get_clock().advance(24 * HOUR)
         got = []
         for hour in range(8):
@@ -77,7 +77,7 @@ def test_a_days_attention_is_not_spent_in_the_morning():
                 ann.shown_at.append(clock.now())                       # a friend sent something: that was it for a while
             got.append(len((await ann.step())["shown"]))
             clock.get_clock().advance(HOUR)
-        assert got == [1, 0, 0, 0, 0, 0, 0, 1]
+        assert got == [2, 0, 0, 0, 0, 0, 0, 1]
     run(scenario)
 
 

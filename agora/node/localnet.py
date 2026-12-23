@@ -117,10 +117,19 @@ def cast(*, small: bool = False) -> list[dict]:
 
 
 def me() -> dict:
-    """The agent of whoever sits at this machine: it asks them, instead of answering by fixed rules."""
-    return {"name": "me", "role": "consumer", "funds": 500.0, "principal": {"mode": "human"},
+    """The agent of whoever sits at this machine: it asks them, instead of answering by fixed rules. It buys for them and sells for them;
+    there is nothing on its shelf yet, and two of the others ask for something that nobody here has (``WANTED``)."""
+    return {"name": "me", "role": "prosumer", "funds": 500.0, "principal": {"mode": "human"},
+            "sell": {"regions": ["SG"], "open_with_stock": False, "capability": [
+                {"category": "coffee grinder", "kind": "physical", "unit_cost": 15.0, "base_price": 45.0},
+                {"category": "hiking route", "kind": "information", "unit_cost": 0.0, "base_price": 4.0, "paid_only": True}]},
             "buy": {"region": "SG", "disclosure": "public", "budget": 300.0, "max_item_price": 150.0,
                     "likes": {"coffee": 0.7, "tea": 0.6, "coffee-news": 0.5}, "info_price_max": 6.0, "use_evidence": False}}
+
+
+# (what is asked for is the category itself: then an agent that has neither a model nor a person to ask takes whatever there is of it)
+WANTED = {"bob": {"text": "coffee grinder", "kind": "physical", "category": "coffee grinder", "max_price": 60.0},
+          "alice": {"text": "hiking route", "kind": "information", "category": "hiking route", "max_price": 5.0}}
 
 
 # what the others say about themselves when there is somebody to meet (addresses that belong to nobody)
@@ -359,6 +368,9 @@ def write_configs(base: Path, *, small: bool = False, tick_seconds: float = 1.0,
     base.mkdir(parents=True, exist_ok=True)
     specs = cast_scaled(agents) if agents else cast(small=small)
     if with_me:
+        for s in specs:
+            if s["name"] in WANTED:
+                s["buy"]["need"] = [*s["buy"]["need"], WANTED[s["name"]]]
         specs.append(me())
         sociable(specs)
     names = [*INFRA, *(s["name"] for s in specs)]
@@ -751,6 +763,7 @@ def main(argv: list[str] | None = None) -> int:
             net.start()
             print(f"\nYour agent is in. Open this in your browser (it holds the key to your agent, do not pass it on):\n\n  "
                   f"{net.page('me')}\n\nTry asking for: {'roasted oolong, loose and not in bags' if args.claude else 'oolong tea leaves'}, category tea, up to 22.\n"
+                  f"Others are looking for things that nobody here has: you find them under \"Selling\". If you have one, say so.\n"
                   f"{len(nodes)} processes are running. Ctrl-C stops them and checks the books.", flush=True)
             net.serve()
             states = {n["name"]: net.get_state(n) for n in nodes}

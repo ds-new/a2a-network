@@ -86,7 +86,7 @@ config error: input[0].category: 'raw:tea' is not an input of any capability
 
 **[services]**：`bank`、`escrows`、`logistics`、`labelers`、`reviewers`，都写 URL。买的驱动要 bank、logistics、至少一个 escrow；卖实物要 escrow 和 logistics；escrow 要 bank，要接实物的单还必须写 logistics：它只认写在这里的承运方，没写就只接信息商品。logistics 写上 escrows，就只给钱在这些托管方手里的单发货，并自己去登记交付。
 
-**[sell]**：`referral_bps`（300）、`regions`、`min_margin`（0.15）、`ttl_hours`（48）、`min_batch`（5）、`open_with_stock`（true）。`[[sell.capability]]`：`category`、`kind`、`unit_cost`、`base_price`、`inputs`、`input_price`、`min_quantity`、`trade`、`lead_days`、`paid_only`、`advises`。`[[sell.product]]`：上架用的模板：`category`、`title`、`description`、`tags`、`inventory`、`content` / `teaser`、`ttl_hours`。每个 capability 至少一份。
+**[sell]**：`referral_bps`（300）、`regions`、`min_margin`（0.15）、`ttl_hours`（48）、`min_batch`（5）、`open_with_stock`（true）。只是偶尔有东西要卖的人（`mode = "human"`）可以只写品类，不写 `[[sell.product]]`：智能体不自己做货，只卖你在网页上自己上架的。`[[sell.capability]]`：`category`、`kind`、`unit_cost`、`base_price`、`inputs`、`input_price`、`min_quantity`、`trade`、`lead_days`、`paid_only`、`advises`。`[[sell.product]]`：上架用的模板：`category`、`title`、`description`、`tags`、`inventory`、`content` / `teaser`、`ttl_hours`。每个 capability 至少一份。
 
 **[buy]**：`region`、`disclosure`（public / subscribers / private）、`budget`（每 30 天的上限）、`max_item_price`、`max_order_amount`、`likes`、`dislikes`、`price_max`、`default_price_max`、`info_price_max`、`attention_per_tick`、`attention_per_day`（真人默认 12）、`exact_words`、`max_quantity`（同一样东西一次最多买几件，默认 2；写在授权里，要得更多的需求当场拒绝）、`trade`、`browse`（注意力有空时，自己去找你可能喜欢的；个人默认开，做生意的默认关）、`explore`（偶尔看点你没提过的）、`use_evidence`、`compare_quotes`、`use_x_skills`。`[[buy.need]]`：`text`、`kind`、`category`、`max_price`、`quantity`、`ttl_hours`、`purpose`，只在第一次启动时加入。`[[buy.checkout_item]]`：授权允许买什么，不写就按上面的设置推出来。
 
@@ -220,7 +220,7 @@ curl -s -H "Authorization: Bearer $TOKEN" $LOCAL/local/need \
 | 命令 | 做什么 |
 |---|---|
 | `python -m agora.node.localnet --dir /tmp/agora-localnet --ticks 12` | 10 个进程，约 15 秒 |
-| `python -m agora.node.localnet --dir /tmp/agora-me --with-me` | 加上你自己，直到 Ctrl-C |
+| `python -m agora.node.localnet --dir /tmp/agora-me --with-me` | 加上你自己，直到 Ctrl-C。你的智能体两边都开着：能买，也能卖（bob 在找磨豆机，alice 在找徒步路线，都没有人有） |
 | `python -m agora.node.localnet --dir /tmp/agora-claude --claude` | 同样，而且由 Claude 替你读报价；要先把 API key 放进环境变量 `ANTHROPIC_API_KEY` |
 | `python -m agora.node.localnet --dir /tmp/agora-100 --ticks 12 --agents 100` | 100 个进程 |
 | `python -m agora.node.localnet --dir /tmp/killed --ticks 20 --kill 15` | 边跑边 kill -9 |

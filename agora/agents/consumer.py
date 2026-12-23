@@ -355,12 +355,15 @@ class ConsumerAgent(AgoraAgent):
 
     def places_to_browse(self, used: int = 0) -> int:
         """How many things that nobody asked for, and nobody came with, may the agent put before its principal now?
-        As many as there is attention left in this tick. With a budget per day they come one at a time, spread over
-        the day: when it is spent in the morning, nothing is left for what comes in the evening."""
+        As many as there is attention left in this tick. With a budget per day the first quarter of it may come at once (a page with
+        next to nothing on it is of no use either), and the rest one at a time, spread over the day: when it is spent in the morning,
+        nothing is left for what comes in the evening."""
         p, now = self.profile, clock.now()
         free = max(0, p.attention_per_tick - used)
         if not p.browse or not free or p.attention_per_day is None:
             return free if p.browse else 0
+        if (first := -(-p.attention_per_day // 4) - len(self.shown_at) - used) > 0:
+            return min(free, first)
         last = max(self.browsed_at, self.shown_at[-1] if self.shown_at else 0.0)
         return int(now - last >= 86400.0 / p.attention_per_day)
 

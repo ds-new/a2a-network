@@ -350,7 +350,7 @@ class MerchantAgent(AgoraAgent):
         if not self.capabilities:
             return None
         cats = {cat: {"kind": cap["kind"], "priceFrom": self.price_for(cat), "leadDays": int(cap.get("lead_days", 3)),
-                      "madeToOrder": self.make_listing is not None, "minQuantity": int(cap.get("min_quantity", 1)),
+                      "madeToOrder": self.make_listing is not None and not self.only_by_hand(cat), "minQuantity": int(cap.get("min_quantity", 1)),
                       "advises": bool(cap.get("advises")), "trade": bool(cap.get("trade"))}
                 for cat, cap in self.capabilities.items()}
         return make_capability_card(self.key, agent_url=self.rpc_url, categories=cats, regions=self.regions)
@@ -498,8 +498,14 @@ class MerchantAgent(AgoraAgent):
             return self.info_floor * self.price_for(category)
         return min(self.price_for(category), (self.unit_cost(category) + self.nobody_knows(category)) * (1 + self.min_margin))
 
+    def only_by_hand(self, category: str) -> bool:
+        """Is there nothing in this category that we make by ourselves? What is sold in it is what our principal puts on offer."""
+        return self.makes_to_wish and not self.makes.get(category)
+
     def can_make(self, category: str) -> bool:
         """Is there enough of its inputs for the smallest batch?"""
+        if self.only_by_hand(category):
+            return False
         least = self.min_batch if self.capabilities[category]["kind"] == PHYSICAL else 1
         return self.makeable_units(category, least) >= least
 

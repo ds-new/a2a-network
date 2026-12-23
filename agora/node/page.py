@@ -272,7 +272,8 @@ def sellers_view(s: MerchantAgent) -> dict:
     """What a person wants to know about what their agent sells for them; and what is asked for that they do not have."""
     return {"wanted": [{"request": r["intentId"], "text": r["text"], "category": r["category"], "kind": r["kind"], "maxPrice": r["maxPrice"], "currency": r.get("currency", "USD"),
                         "quantity": int(r.get("quantity") or 1), "region": r.get("region"), "until": r["expiresAt"]} for r in s.unanswered()[:20]],
-            "sells": {c: cap["kind"] for c, cap in s.capabilities.items()}, "privatePrices": s.count("private_prices")}
+            "sells": {c: cap["kind"] for c, cap in s.capabilities.items()}, "makes": [c for c in s.capabilities if not s.only_by_hand(c)],
+            "privatePrices": s.count("private_prices")}
 
 
 def buyers_view(b: ConsumerAgent, node) -> dict:
@@ -313,7 +314,7 @@ def buyers_view(b: ConsumerAgent, node) -> dict:
         p = jws_decode_unverified(o["offer"])[1]
         return {"escrowId": eid, "title": p["title"], "category": p["category"], "quantity": o["quantity"], "amount": o["amount"],
                 "producer": o["producer"], "producerName": names.get(o["producer"], ""), "deliveredAt": o.get("deliveredAt"),
-                "takenAsGoodAt": o.get("decideBy"), "returnBy": o.get("returnBy"),
+                "takenAsGoodAt": o.get("decideBy"), "returnBy": o.get("returnBy"), "need": (o.get("ctx") or {}).get("need"),
                 # it was here before this node noticed: the seller may take the money before the principal has decided
                 "sellerCanClaimAt": due if (due := o.get("claimableAt")) and o.get("decideBy") and due < o["decideBy"] else None}
 

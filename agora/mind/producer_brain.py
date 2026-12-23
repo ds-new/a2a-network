@@ -82,7 +82,9 @@ class ProducerRuleBrain:
         # justify: every unit costs money before it earns any
         for cat in list(scores):
             cap = agent.capabilities[cat]
-            if cap["kind"] == PHYSICAL and int(cap.get("min_quantity", 1)) == 1:
+            if agent.only_by_hand(cat):
+                del scores[cat]
+            elif cap["kind"] == PHYSICAL and int(cap.get("min_quantity", 1)) == 1:
                 if agent.unsold_units(cat) >= agent.wanted_units(cat) and agent.wished_for(cat) is None:
                     del scores[cat]
             elif agent.has_it_all(cat):

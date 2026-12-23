@@ -16,11 +16,12 @@ from test_reading import Model, verdicts
 
 from agora import clock
 from agora.agents.merchant import Listing
-from agora.crypto import KeyPair
+from agora.crypto import KeyPair, jws_decode_unverified
 from agora.llm import LLMUnavailable
 from agora.mind.reading import Reader
 from agora.node import store as st
-from agora.node.config import parse_config
+from agora.node.config import ConfigError, parse_config
+from agora.node.page import sellers_view
 from agora.node.runtime import Node, build_agent
 from agora.protocol.schema import INFORMATION, PHYSICAL, make_intent, wording
 
@@ -233,6 +234,34 @@ def test_from_the_page_something_new_can_be_put_on_offer_also_for_somebody_who_a
         await n.http.aclose()
         again = json.loads(json.dumps(st.snapshot_seller(seller), default=st._jsonable))
         assert any(x["title"] == "Left-handed grinder" for x in again["listings"].values() if isinstance(x, dict)) or "Left-handed grinder" in json.dumps(again)
+    asyncio.run(scenario())
+
+
+def test_who_sells_by_hand_only_needs_no_product_in_the_settings(tmp_path):
+    """Somebody who has things to sell now and then, and nothing that is made again and again: they put on offer what they have, and the agent makes up nothing."""
+    d = doc()
+    d["sell"]["capability"].append({"category": "old books", "kind": "physical", "unit_cost": 1.0, "base_price": 5.0})
+    with pytest.raises(ConfigError, match="old books.*by hand"):
+        parse_config(d)
+    d["principal"] = {"mode": "human"}
+
+    async def scenario():
+        n = Node(parse_config(d, base_dir=tmp_path), http=httpx.AsyncClient())
+        n.open({"agent_seed": "a" * 64, "principal_seed": "b" * 64}, fake_services())
+        s = n.agent.seller
+        card = jws_decode_unverified(s.capability_card())[1]["categories"]
+        assert (card["old books"]["madeToOrder"], card["coffee"]["madeToOrder"]) == (False, True)
+        s.stock["raw:coffee"] = 100
+        for text, cat, most in (("old books", "old books", 9.0), ("beans", "coffee", 35.0)):
+            s.store.add(make_intent(KeyPair.from_seed("ann"), consumer_url="http://a/a2a", text=text, kind=PHYSICAL, category=cat, max_price=most, quantity=1, region="SG"))
+        s.propose = lambda *a, **kw: asyncio.sleep(0, True)
+        for _ in range(5):
+            await s.step()
+        assert {x.category for x in s.listings.values()} == {"coffee"} and await s.produce("old books") is None
+        got = await s.answer_query({"by": "did:key:x", "need": {"text": "old books", "category": "old books", "kind": "physical", "maxPrice": 9.0}, "region": "SG"})
+        view = sellers_view(s)
+        assert got == [] and view["makes"] == ["coffee"] and [w["text"] for w in view["wanted"]] == ["old books"]
+        await n.close()
     asyncio.run(scenario())
 
 

@@ -441,9 +441,6 @@ def _sell(t: _Table) -> SellConfig:
     for i, p in enumerate(products):
         if p.category not in seen:
             raise ConfigError(f"{t.path}.product[{i}].category", f"{p.category!r} is not a capability category")
-    for c in caps:
-        if not any(p.category == c.category for p in products):
-            raise ConfigError(f"{t.path}.product", f"no [[sell.product]] template for category {c.category!r}")
     s = SellConfig(
         capabilities=caps, products=products, referral_bps=t.num("referral_bps", 300, lo=0, hi=10_000, integer=True),
         regions=t.strlist("regions"), min_margin=t.num("min_margin", 0.15, lo=0), ttl_hours=t.num("ttl_hours", 48.0, lo=0.1),
@@ -664,6 +661,9 @@ def _check_role(cfg: NodeConfig) -> None:
         if not sv.escrows:
             raise ConfigError("services.escrows", "a buy drive needs at least one escrow")
     if cfg.sell is not None:
+        for c in cfg.sell.capabilities:
+            if cfg.principal.mode != "human" and not any(p.category == c.category for p in cfg.sell.products):
+                raise ConfigError("sell.product", f"no [[sell.product]] template for category {c.category!r} (only a human principal can put things on offer by hand)")
         if not sv.escrows:
             raise ConfigError("services.escrows", "a sell drive needs at least one escrow")
         if sv.logistics is None and any(c.kind == PHYSICAL for c in cfg.sell.capabilities):

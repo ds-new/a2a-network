@@ -135,6 +135,8 @@ def listing_factory(sell: SellConfig, seller: MerchantAgent) -> Callable[[str, b
 
     def make(category: str, paid: bool, price: float) -> Listing | None:
         temps = [p for p in sell.products if p.category == category]
+        if not temps:
+            return None   # (sold by hand only: see ``MerchantAgent.only_by_hand``)
         shelf = {p["title"] for _, p in seller.active_offer_tokens() if p["category"] == category}
         if caps[category].kind == INFORMATION and all(p.title in shelf for p in temps):
             return None   # all there is to read is on offer already: the same text again is no news

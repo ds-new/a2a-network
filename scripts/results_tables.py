@@ -39,6 +39,7 @@ ARMS = {
     "no-publishing": ("卖方只上门，消息不传开", "sellers only go from door to door, word does not travel"),
     "only-answers": ("卖方不主动，有人问才答", "sellers take no initiative, they only answer"),
     "no-buyer-pull": ("买方不主动，只看送来的", "buyers take no initiative, they only look at what comes"),
+    "old-doors-no-buyer-pull": ("买方不主动，卖方照 v0.4 的做法上门", "buyers take no initiative, and sellers come to the door as in v0.4"),
     "no-browse": ("买方只找提过的", "buyers look only for what was asked for"),
     "only-needs": ("买方只找提过的，卖方也不上门", "buyers look only for what was asked for, and sellers approach nobody"),
     "no-push-no-pull": ("卖方不上门，买方也不找", "sellers approach nobody and buyers do not look"),
@@ -69,7 +70,8 @@ MEASURES: dict[str, tuple[str, str, int]] = {
     "proposals_sent": ("提议数", "proposals sent", 0),
     "words.share_met": ("要的东西得到了", "got what they asked for", 3),
     "words.share_met_of_those_somebody_had": ("　有人有的那些里", "&emsp;of those somebody had", 3),
-    "words.sent_back": ("买错了退回去的（件）", "wrong things sent back", 1),
+    "words.sent_back": ("买错了，退回去的（件）", "wrong things bought and sent back", 1),
+    "words.in_vain": ("买错了，退不掉的文章（篇）", "wrong articles paid for, which cannot go back", 1),
     "words.asked_about": ("拿不准，拿来问人的（次）", "brought before the person, in doubt", 0),
     "words.answers_right": ("卖方上门答复求购，拿的正是要的", "sellers' answers to requests that were what was asked for", 3),
     "words.questions": ("问大模型的次数（全体，一周）", "questions to the model (all agents, a week)", 0),
@@ -174,7 +176,7 @@ class Page:
         return self.table([self.t("和平台 C 的差", "less platform C"), *map(self.head, keys)],
                           [[self.arm(a), *(self.diff("platform-free", a, k) for k in keys)] for a in arms])
 
-    PARTS = ("no-seller-push", "old-doors", "no-private-prices", "no-publishing", "only-answers", "no-browse", "only-needs", "no-buyer-pull")
+    PARTS = ("no-seller-push", "old-doors", "no-private-prices", "no-publishing", "only-answers", "no-browse", "only-needs", "no-buyer-pull", "old-doors-no-buyer-pull")
 
     def principle(self) -> list[str]:
         """One row for each way of taking (part of) the initiative away from one side."""
@@ -191,7 +193,7 @@ class Page:
 
     WORDS = {"category": ("看品类和价格", "goes by category and price"), "exact-words": ("最像的拿来问人（没有模型的节点）", "brings what is most like it before the person (a node without a model)"),
              "reads": ("有大模型读（替身，按实测的错误率）", "has a model that reads (a stand-in that errs as often as measured)")}
-    WORDS_KEYS = ("words.share_met", "words.share_met_of_those_somebody_had", "words.sent_back", "words.asked_about", "words.answers_right", "words.questions", "welfare.value_created", "welfare.to_persons", "welfare.to_sellers")
+    WORDS_KEYS = ("words.share_met", "words.share_met_of_those_somebody_had", "words.sent_back", "words.in_vain", "words.asked_about", "words.answers_right", "words.questions", "welfare.value_created", "welfare.to_persons", "welfare.to_sellers")
 
     def words(self) -> list[str]:
         """The economy in which words matter (``words/<how agents read>``), one row for each measure."""
@@ -211,7 +213,7 @@ class Page:
             right, wrong = a.get("what was asked for", 0), a.get("something else", 0)
             out[int(f.parent.name[4:])] = {
                 "words.share_met": w["share_met"], "words.share_met_of_those_somebody_had": w["share_met_of_those_somebody_had"],
-                "words.sent_back": w.get("sent_back_not_what_was_asked_for", 0), "words.asked_about": w["asked_about"],
+                "words.sent_back": w.get("sent_back_not_what_was_asked_for", 0), "words.in_vain": w.get("read_and_paid_for_not_what_was_asked_for", 0), "words.asked_about": w["asked_about"],
                 "words.answers_right": right / (right + wrong) if right + wrong else None,
                 "words.questions": w["questions_to_the_model"] + w["sellers_questions"], **{f"welfare.{k}": r["welfare"][k] for k in ("value_created", "to_persons", "to_sellers")}}
         return out
