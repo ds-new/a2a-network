@@ -1343,8 +1343,8 @@ class ConsumerAgent(AgoraAgent):
                         or (n.only_producer and it.producer != n.only_producer)
                         or it.offer.get("minQuantity", 1) > n.quantity):
                     continue
-                if need_fit(self, it, n) < NEED_FIT_MIN and (d.by != "llm" or self.memory.reading(n.need_id, it.offer) is not None or words_found(n, it.offer) < ENOUGH_WORDS):
-                    veto(d, "not-what-was-asked-for")     # (a model that decides has read it: then a third of the words will do, but whatever the seller's text says, no less)
+                if need_fit(self, it, n) < NEED_FIT_MIN and (self.memory.reading(n.need_id, it.offer) is not None or words_found(n, it.offer) < ENOUGH_WORDS):
+                    veto(d, "not-what-was-asked-for")     # (the model has read it: then a third of the words will do; but no less, whatever the seller's text says)
                     continue
                 d.args["reservation"] = n.max_price
                 d.args.pop("alternatives", None)  # which other sellers to ask is decided in code, not by the model
