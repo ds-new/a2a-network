@@ -189,6 +189,7 @@ class MerchantAgent(AgoraAgent):
         self.listings: dict[str, Listing] = {}
         self.offer_of_sku: dict[str, tuple[str, dict]] = {}
         self.sku_of_offer: dict[str, str] = {}
+        self.sku_alone: dict[str, str] = {}        # the same for prices given to one agent, the last few thousand (what comes back about them)
         self.negotiations: dict[str, dict] = {}
         self.answered_intents: set[str] = set()
         self.text_reader = None                        # a model that reads what is asked for and what we have (agora/mind/reading.py)
@@ -289,7 +290,10 @@ class MerchantAgent(AgoraAgent):
         token, mine = make_offer(
             self.key, producer_url=self.rpc_url, kind=lst.kind, title=lst.title, description=lst.description, category=lst.category, tags=lst.tags, price=price,
             referral_bps=0, ttl_hours=48.0, sku=lst.sku, min_quantity=lst.min_quantity, about=lst.about, trade=bool(offer.get("trade")), for_agent=to, instead_of=offer["offerId"], **more)
-        self.sku_of_offer[mine["offerId"]] = lst.sku
+        self.sku_alone[mine["offerId"]] = lst.sku
+        if len(self.sku_alone) > 4_000:
+            for old in list(self.sku_alone)[:1_000]:
+                del self.sku_alone[old]
         if self.on_publish:
             self.on_publish(mine["offerId"], mine, lst)
         return token, mine
@@ -1272,7 +1276,7 @@ class MerchantAgent(AgoraAgent):
             fb = verify_feedback(token, to=self.did)
         except Exception:  # noqa: BLE001
             return
-        sku = self.sku_of_offer.get(fb["offerId"])
+        sku = self.sku_of_offer.get(fb["offerId"]) or self.sku_alone.get(fb["offerId"])
         if sku is None:
             return
         # only an agent we put this offer in front of can tell us what it made of it, and once per kind of
