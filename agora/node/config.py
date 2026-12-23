@@ -17,6 +17,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from ..agents.social import SocialPrefs
+from ..llm import CLAUDE
 from ..protocol.schema import INFORMATION, PHYSICAL
 from ..protocol.social import SEEKING
 
@@ -177,10 +178,13 @@ class LimitsConfig:
 @dataclass
 class ModelConfig:
     """A language model that decides, within what the code allows; without this table the built-in rules do."""
-    base_url: str                    # any OpenAI-compatible server, e.g. vLLM: http://127.0.0.1:8000/v1
+    base_url: str                    # Claude: https://api.anthropic.com. Or any OpenAI-compatible server, e.g. vLLM: http://127.0.0.1:8000/v1
     name: str
+    provider: str = "openai"         # which API the server speaks: anthropic, or openai (most others do)
     api_key_env: str | None = None   # the name of the environment variable that holds the key (never the key itself)
     json: str = "off"                # have the server enforce the reply format: schema, object, or off
+    effort: str = "medium"           # Claude: how much it thinks before it answers
+    looks_on: bool = False           # it is asked, and what it would do is recorded; what is done is what the rules say
     calls_per_day: int = 200
     concurrency: int = 4
     max_items: int = 24              # how much it is given to read at a time; the rest goes to the rules
@@ -362,12 +366,18 @@ def _on_this_machine(host: str | None) -> bool:
 
 
 def _model(t: _Table) -> ModelConfig:
+    provider = t.str("provider", "openai", choices=("anthropic", "openai"))
+    known = CLAUDE if provider == "anthropic" else {}       # (what need not be said about Claude)
     m = ModelConfig(
-        base_url=_url(f"{t.path}.base_url", t.str("base_url")), name=t.str("name"), api_key_env=t.str("api_key_env", None),
-        json=t.str("json", "off", choices=("off", "object", "schema")),
+        provider=provider, base_url=_url(f"{t.path}.base_url", t.str("base_url", *[known["base_url"]] if known else ())),
+        name=t.str("name", *[known["model"]] if known else ()), api_key_env=t.str("api_key_env", known.get("key")),
+        json=t.str("json", known.get("json", "off"), choices=("off", "schema") if known else ("off", "object", "schema")),
+        effort=t.str("effort", CLAUDE["effort"], choices=("low", "medium", "high", "xhigh", "max")), looks_on=t.bool("looks_on", False),
         calls_per_day=t.num("calls_per_day", 200, lo=0, integer=True), concurrency=t.num("concurrency", 4, lo=1, integer=True),
-        max_items=t.num("max_items", 24, lo=1, integer=True), timeout_s=t.num("timeout_s", 60.0, lo=1.0),
+        max_items=t.num("max_items", 24, lo=1, integer=True), timeout_s=t.num("timeout_s", known.get("timeout_s", 60.0), lo=1.0),
         record=t.bool("record", False))
+    if m.looks_on and not m.record:
+        raise ConfigError(f"{t.path}.looks_on", "what a model would do is found in the record: set record = true as well")
     if m.base_url.startswith("http://") and not _on_this_machine(urlsplit(m.base_url).hostname) and not t.bool("allow_plain_http", False):
         raise ConfigError(f"{t.path}.base_url", "the model is told what the principal likes and is looking for, and this would "
                                                 "go over the network in the clear. Use https, a model on this machine, or set "

@@ -251,7 +251,8 @@ def main() -> int:
     ap.add_argument("--seeds", type=int, default=1, help="repeat with seeds seed, seed+1, ...")
     ap.add_argument("--no-scammers", action="store_true")
     ap.add_argument("--llm", type=float, nargs="?", const=1.0, default=0.0, metavar="SHARE",
-                    help="share of persons and makers whose agent decides with a model (needs AGORA_LLM_BASE_URL)")
+                    help="share of persons and makers whose agent decides with a model (see agora/llm.py for which)")
+    ap.add_argument("--llm-looks-on", action="store_true", help="with --llm: the model is asked, and the rules decide")
     ap.add_argument("--trajectories", default="", metavar="FILE",
                     help="with --llm: write what the models saw, decided and got for it, one JSON line per decision")
     ap.add_argument("--no-producer-learning", action="store_true", help="comparison: producers ignore feedback")
@@ -275,16 +276,17 @@ def main() -> int:
     ap.add_argument("--out", default="runs/latest")
     args = ap.parse_args()
     if args.llm and llm_config() is None:
-        ap.error("--llm needs a model: set AGORA_LLM_BASE_URL (and AGORA_LLM_MODEL), or start python -m agora.sim.mock_llm")
+        ap.error("--llm needs a model: set AGORA_LLM_PROVIDER=anthropic (and ANTHROPIC_API_KEY), or AGORA_LLM_BASE_URL (and "
+                 "AGORA_LLM_MODEL), or start python -m agora.sim.mock_llm")
     if (args.platform_bargain or args.platform_commission != 15.0) and not args.platform:
         ap.error("--platform-bargain and --platform-commission are about the --platform baseline")
-    if args.trajectories and not args.llm:
-        ap.error("--trajectories records what models do: it needs --llm")
+    if (args.trajectories or args.llm_looks_on) and not args.llm:
+        ap.error("--trajectories and --llm-looks-on are about models: they need --llm")
     reports = []
     for i in range(args.seeds):
         kw = dict(transport=args.transport, seed=args.seed + i, platform=args.platform, wash=args.wash,
                   platform_bargain=args.platform_bargain, platform_commission_bps=round(100 * args.platform_commission),
-                  scammers=not args.no_scammers, llm=args.llm, trajectories=args.trajectories,
+                  scammers=not args.no_scammers, llm=args.llm, llm_looks_on=args.llm_looks_on, trajectories=args.trajectories,
                   producer_learning=not args.no_producer_learning, seller_push=not args.no_seller_push, publish=not args.no_publishing,
                   buyer_pull=not args.no_buyer_pull, evidence=not args.no_evidence,
                   compare_quotes=not args.no_compare, browse=not args.no_browse, x_fraction=args.x_share,

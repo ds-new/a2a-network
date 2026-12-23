@@ -178,6 +178,7 @@ class SimConfig:
     starting_balance: float = 500.0   # what a person starts with when ``budgets`` is off
     llm: float = 0.0              # share of persons and of makers whose agent decides with a model (needs AGORA_LLM_BASE_URL)
     llm_client: object = None     # ... asked through this client (default: the one for that address)
+    llm_looks_on: bool = False    # ... or is only asked: what is done is what the rules say
     trajectories: str = ""        # file for what the models saw, decided and got for it (agora/mind/trajectory.py)
     producer_learning: bool = True  # False: producers target from interest cards only, ignoring feedback
     seller_push: bool = True      # False: nobody approaches anybody; sellers publish and answer only
@@ -551,7 +552,7 @@ class World:
             return {"llm": False}
         if self.llm_log is None:
             self.llm_log = Trajectories(path=Path(cfg.trajectories) if cfg.trajectories else None)
-        return {"llm": True, "llm_kw": {"client": cfg.llm_client, "log": self.llm_log}}
+        return {"llm": True, "llm_kw": {"client": cfg.llm_client, "log": self.llm_log, "shadow": cfg.llm_looks_on}}
 
     def _producer_brain(self, name: str = "", **kw):
         brain = make_producer_brain(**(self._thinks(name) if name else {"llm": False}), learn=self.cfg.producer_learning, **kw)

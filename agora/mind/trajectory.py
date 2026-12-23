@@ -4,7 +4,7 @@ One JSON line per time an agent's model was asked for decisions:
 
     {"id", "agent", "drive": "buy" | "sell", "phase", "t", "messages": [...],
      "decisions": [{"action", "target", "to"?, "args", "kept", "rewards": [["reaction", 0.4], ...], "reward"}],
-     "calls", "fallback", "reward"}
+     "calls", "fallback", "reward", "instead"?}
 
 ``messages`` is the conversation as the model had it (system, observation, skill calls and results, answer), so it
 can be used for supervised fine-tuning as it is. ``kept`` says whether the decision passed the checks in code.
@@ -19,6 +19,9 @@ Rewards arrive later, when the market has answered, and are added to the decisio
 
 A decision without a reward line has not been answered (yet): treat it as missing, not as zero. What an agent
 as a whole made of its week is in the simulation's report.
+
+``instead`` is there when the model only looked on: what the rules decided about the same, which is what was done. Then no
+decision of the model gets a reward, since none was carried out.
 """
 
 from __future__ import annotations
@@ -28,7 +31,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any
 
-from .. import clock, ids
+from .. import clock
 
 VETOED = -0.2
 
@@ -41,10 +44,10 @@ class Trajectories:
         self.records: deque[dict] = deque()
         self._keys: deque[list[tuple]] = deque()                  # of each record: under which names its decisions wait
         self._waiting: dict[tuple, dict] = {}                     # (agent, action, target, to) -> the decision it is about
-        self.written = 0
+        self.written = self._n = 0
 
     def add(self, *, agent: str, drive: str, phase: str | None, messages: list[dict], decisions: list, kept: set[int],
-            calls: int, fallback: bool) -> dict:
+            calls: int, fallback: bool, instead: list | None = None) -> dict:
         rows, now = [], set()
         for d in decisions:
             row: dict[str, Any] = {"action": d.action, "target": d.target, "args": {k: v for k, v in d.args.items() if k != "url"},
@@ -53,12 +56,15 @@ class Trajectories:
                 row["to"] = d.args["to"]
             if not row["kept"]:
                 row["rewards"].append(["vetoed", VETOED])
-            elif (key := (agent, d.action, d.target, row.get("to"))) not in now:   # said twice, it is done once: the first counts
+            elif instead is None and (key := (agent, d.action, d.target, row.get("to"))) not in now:   # said twice, it is done once: the first counts
                 now.add(key)
                 self._waiting[key] = row
             rows.append(row)
-        rec = {"id": ids.new_id(), "agent": agent, "drive": drive, "phase": phase, "t": clock.now(), "messages": messages,
+        self._n += 1         # (a name of its own: ids are drawn in order, and a record must not shift the ids of everything after it)
+        rec = {"id": f"{int(clock.now())}-{self._n}", "agent": agent, "drive": drive, "phase": phase, "t": clock.now(), "messages": messages,
                "decisions": rows, "calls": calls, "fallback": fallback}
+        if instead is not None:
+            rec["instead"] = [{"action": d.action, "target": d.target, "args": {k: v for k, v in d.args.items() if k != "url"}} for d in instead]
         self.records.append(rec)
         self._keys.append([(key, self._waiting[key]) for key in now])
         while len(self.records) > self.limit:

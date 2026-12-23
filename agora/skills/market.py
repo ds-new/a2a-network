@@ -427,17 +427,17 @@ def consumer_base_skills() -> list[Skill]:
               "principal's interests, or with explore=true in categories the principal never mentioned.",
               {"need": "need id or null", "k": "max results", "explore": "bool"}, search_local),
         Skill("find_sellers", "Ask agents that carry this category what is on offer in it, when hardly any seller of "
-              "it is known here; stores what they hold.", {"need": "need id"}, find_sellers),
+              "it is known here; stores what they hold.", {"need": "need id"}, find_sellers, asks=True),
         Skill("ask_peers", "Ask friends' agents over A2A what they know that satisfies a need.",
-              {"need": "need id"}, ask_peers),
+              {"need": "need id"}, ask_peers, asks=True),
         Skill("query_producers", "Ask producers that make this category over A2A for matching offers; finds them "
               "from offers seen and from capability cards (made-to-order producers with nothing on the shelf).",
-              {"need": "need id"}, query_producers),
+              {"need": "need id"}, query_producers, asks=True),
         Skill("evidence", "Independent test results for each candidate's producer: a quality estimate from "
               "test reports whose authors proved they bought what they rate.", {"items": "candidate item ids"}, evidence),
         Skill("ask_reviewers", "Ask agents that test this category of goods what they found and recommend; "
               "returns the offers they endorse and stores their reports as evidence.", {"need": "need id"},
-              ask_reviewers),
+              ask_reviewers, asks=True),
     ]
 
 

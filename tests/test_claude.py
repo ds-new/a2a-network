@@ -1,0 +1,167 @@
+"""Claude as an agent's mind: what is sent to Anthropic's Messages API is what its documentation says it takes, and what comes
+back is dealt with whatever it is. (agora/sim/claude_api.py turns down what the real service would turn down.)"""
+
+import asyncio
+import json
+from dataclasses import asdict, replace
+
+import pytest
+from starlette.responses import JSONResponse, Response
+
+from agora.llm import CLAUDE, LLMClient, LLMUnavailable, llm_config
+from agora.net import MemoryNetwork
+from agora.node.config import ConfigError, parse_config
+from agora.sim.claude_api import MessagesAPI, Turned, check_schema, misfit
+from agora.sim.mock_llm import MockLLM
+from agora.sim.run import run_world
+from agora.sim.world import SimConfig
+
+ASK = [{"role": "system", "content": "Decide."}, {"role": "user", "content": "Well?"}]
+YES_NO = {"type": "object", "properties": {"yes": {"type": "boolean"}}, "required": ["yes"], "additionalProperties": False}
+
+
+def client(app, **kw) -> LLMClient:
+    net = MemoryNetwork()
+    net.register("http://claude:80", app)
+    cfg = {"provider": "anthropic", "base_url": "http://claude:80", "model": "claude-sonnet-5-5", "api_key": "sk-ant-secret", "json": "schema", "effort": "low"}
+    return LLMClient({**cfg, **kw.pop("cfg", {})}, http=net.client(), backoff_s=0.001, **kw)
+
+
+def test_a_question_to_claude_is_put_the_way_its_documentation_says():
+    api = MessagesAPI(lambda ask: json.dumps({"yes": True}))
+
+    async def scenario():
+        c = client(api.app)
+        assert json.loads(await c.chat(ASK, schema=YES_NO)) == {"yes": True} and api.turned_down == []
+        ask = api.asked[0]
+        assert (ask.model, ask.system, ask.effort, ask.schema, ask.max_tokens) == ("claude-sonnet-5-5", "Decide.", "low", YES_NO, 8000)
+        assert ask.messages == [{"role": "user", "content": "Well?"}]              # the instructions are not one of the messages
+        assert c.stats["prompt_tokens"] == 1 + 1 and c.stats["cache_read_tokens"] == 1 and c.stats["completion_tokens"] > 0
+        # a second turn, and one without a format
+        assert await c.chat([*ASK, {"role": "assistant", "content": "{}"}, {"role": "user", "content": "Again."}])
+        assert api.turned_down == [] and api.asked[1].schema is None and len(api.asked[1].messages) == 3
+        await c.aclose()
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("stop, asked, why", [("refusal", 1, "declined"), ("max_tokens", 3, "still thinking"), ("schema_enforcement_failed", 3, "format")])
+def test_an_answer_that_is_none_is_no_outage(stop, asked, why):
+    """The model declines, or thinks until there is no room left for an answer: the agent goes on by its rules, and asks again next time."""
+    api = MessagesAPI(lambda ask: (None if stop != "schema_enforcement_failed" else '{"maybe": 1}', "end_turn" if stop == "schema_enforcement_failed" else stop))
+
+    async def scenario():
+        c = client(api.app, trip_after=2)
+        for _ in range(4):
+            with pytest.raises(LLMUnavailable, match=why):
+                await c.chat(ASK, schema=YES_NO)
+        assert len(api.asked) == 4 * asked and not c.down and c.stats["declined"] == 4 and c.stats["failed"] == 0
+    asyncio.run(scenario())
+
+
+def test_errors_of_the_service_are_told_apart():
+    said = []
+
+    def error(status, kind, text, **headers):
+        return JSONResponse({"type": "error", "error": {"type": kind, "message": text}}, status_code=status, headers={k.replace("_", "-"): v for k, v in headers.items()})
+
+    async def scenario():
+        api = MessagesAPI(lambda ask: said.pop(0))
+        c = client(api.app, trip_after=99)
+        said[:] = [error(529, "overloaded_error", "Overloaded"), error(429, "rate_limit_error", "slow down", retry_after="0"), '{"yes": false}']
+        assert await c.chat(ASK, schema=YES_NO) == '{"yes": false}' and c.stats["retries"] == 2
+        # the money is used up: a 400, and nothing to do with the format of the answer
+        said[:] = [error(400, "invalid_request_error", "You have reached your specified API usage limits.")]
+        with pytest.raises(LLMUnavailable, match="usage limits"):
+            await c.chat(ASK, schema=YES_NO)
+        assert c.json_mode == "schema" and not said
+        # the service says itself whether it makes sense to try again
+        said[:] = [error(500, "api_error", "Internal", x_should_retry="false")]
+        with pytest.raises(LLMUnavailable, match="HTTP 500"):
+            await c.chat(ASK, schema=YES_NO)
+        # a wrong key is not tried twice, and is not repeated to anybody
+        said[:] = [error(401, "authentication_error", "invalid x-api-key sk-ant-secret")]
+        with pytest.raises(LLMUnavailable, match=r"invalid x-api-key \[key\]"):
+            await c.chat(ASK, schema=YES_NO)
+        # a schema it cannot work out: it is asked without one
+        said[:] = [error(400, "invalid_request_error", "output_config.format.schema: Schema is too complex for compilation."), "yes"]
+        assert await c.chat(ASK, schema=YES_NO) == "yes" and c.json_mode == "off" and not said
+        assert api.asked[-1].schema is None and api.turned_down == []
+    asyncio.run(scenario())
+
+
+def test_something_else_at_the_address_is_an_outage():
+    async def portal(scope, receive, send):
+        await Response("<html>Please sign in to the hotel's network</html>", media_type="text/html")(scope, receive, send)
+
+    async def scenario():
+        c = client(portal, trip_after=2)
+        for _ in range(2):
+            with pytest.raises(LLMUnavailable, match="no message in it"):
+                await c.chat(ASK)
+        assert c.down
+    asyncio.run(scenario())
+
+
+def test_the_rules_for_schemas_are_the_documented_ones():
+    obj = {"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"], "additionalProperties": False}
+    assert check_schema(obj) == (0, 0) and check_schema({**obj, "required": []}) == (1, 0)
+    for bad in ({**obj, "additionalProperties": True}, {k: v for k, v in obj.items() if k != "additionalProperties"}, {"type": "array", "items": obj, "maxItems": 3},
+                {"type": "number", "minimum": 0}, {"type": "array", "items": {"type": "object"}}, {"oneOf": [obj]}, {"type": "array", "minItems": 2, "items": obj},
+                {**obj, "required": ["b"]}):
+        with pytest.raises(Turned):
+            check_schema(bad)
+    assert misfit({"a": "x"}, obj) is None and "lacks a" in misfit({}, obj) and "has b" in misfit({"a": "x", "b": 1}, obj) and "should be string" in misfit({"a": 1}, obj)
+
+
+def week(ep, tmp_path, name, **kw):
+    cfg = SimConfig.scaled(40, seed=5, rounds=6, llm=1.0, trajectories=str(tmp_path / f"{name}.jsonl"), llm_client=client(ep.app, rest_s=0.05), **kw)
+    return asyncio.run(run_world(cfg, tmp_path / name, verbose=False)), [json.loads(x) for x in (tmp_path / f"{name}.jsonl").read_text().splitlines()]
+
+
+def test_a_market_whose_agents_ask_claude(tmp_path):
+    """Everything that persons and makers ask in a week, with and without X's skills, is a request the service takes; a busy and a
+    hostile model do no more harm than they do through the other API."""
+    ep = MockLLM(busy=0.05, garbled=0.05, hostile=0.2, seed=3)
+    rep, recs = week(ep, tmp_path, "claude")
+    m = rep["models"]
+    assert ep.claude.turned_down == [] and len(ep.claude.asked) > 60
+    schemas = {json.dumps(a.schema) for a in ep.claude.asked}
+    assert 2 <= len(schemas) <= 4 and all(a.system and a.schema for a in ep.claude.asked)      # few: the service works out each of them once
+    assert m["decisions"] > 60 and m["vetoed"] > 10 and rep["totals"]["money_conserved"] and rep["first_principle"]["deals"] > 30
+    assert {d["action"] for r in recs for d in r["decisions"] if d["kept"]} >= {"accept", "reject", "buy", "produce", "propose"}
+    assert all("instead" not in r for r in recs)
+
+
+def test_a_model_that_looks_on_changes_nothing_and_is_recorded_next_to_the_rules(tmp_path):
+    ep = MockLLM(hostile=0.3, seed=4)
+    rep, recs = week(ep, tmp_path, "shadow", llm_looks_on=True)
+    cfg = SimConfig.scaled(40, seed=5, rounds=6)
+    alone = asyncio.run(run_world(cfg, tmp_path / "alone", verbose=False))
+    a, b = json.loads(json.dumps(rep, default=str)), json.loads(json.dumps(alone, default=str))
+    assert [k for k in a if a[k] != b.get(k)] == ["config", "models", "wall_seconds"] or [k for k in a if a[k] != b.get(k)] == ["config", "models"]
+    assert rep["models"]["decisions"] == 0 and len(recs) > 60 and all(r["instead"] is not None and (r["reward"] or 0) <= 0 for r in recs)
+    assert any(d["kept"] for r in recs for d in r["decisions"]) and any(d["action"] == "buy" for r in recs for d in r["instead"])
+
+
+def test_settings_for_claude(tmp_path, monkeypatch):
+    base = {"agent": {"name": "a", "role": "consumer", "port": 1, "state_dir": "a"}, "buy": {}, "services": {
+        "bank": "http://127.0.0.1:2", "escrows": ["http://127.0.0.1:3"], "logistics": "http://127.0.0.1:4"}}
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    with pytest.raises(ConfigError, match="ANTHROPIC_API_KEY"):
+        parse_config({**base, "model": {"provider": "anthropic"}}, base_dir=tmp_path)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-x")
+    m = parse_config({**base, "model": {"provider": "anthropic"}}, base_dir=tmp_path).model
+    assert (m.base_url, m.name, m.json, m.effort, m.timeout_s) == (CLAUDE["base_url"], "claude-sonnet-5-5", "schema", "medium", 120.0)
+    m = parse_config({**base, "model": {"provider": "anthropic", "name": "claude-haiku-5-5", "effort": "low", "looks_on": True, "record": True}}, base_dir=tmp_path).model
+    assert (m.name, m.effort, m.looks_on) == ("claude-haiku-5-5", "low", True)
+    for wrong, says in (({"provider": "anthropic", "json": "object"}, "json"), ({"provider": "anthropic", "effort": "most"}, "effort"),
+                        ({"provider": "anthropic", "looks_on": True}, "record"), ({"provider": "openai"}, "base_url"), ({"provider": "claude"}, "provider")):
+        with pytest.raises(ConfigError, match=says):
+            parse_config({**base, "model": wrong}, base_dir=tmp_path)
+    for k in ("AGORA_LLM_BASE_URL", "AGORA_LLM_MODEL", "AGORA_LLM_API_KEY", "AGORA_LLM_JSON", "AGORA_LLM_EFFORT"):
+        monkeypatch.delenv(k, raising=False)
+    assert llm_config() is None
+    monkeypatch.setenv("AGORA_LLM_PROVIDER", "anthropic")
+    cfg = llm_config()
+    assert (cfg["base_url"], cfg["model"], cfg["api_key"], cfg["json"]) == (CLAUDE["base_url"], "claude-sonnet-5-5", "sk-ant-x", "schema")
+    assert asdict(replace(m, name="x"))["name"] == "x"

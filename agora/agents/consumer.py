@@ -37,7 +37,7 @@ from .. import clock
 from ..a2a.card import skill
 from ..a2a.types import A2AError, TaskState, find_data
 from ..crypto import KeyPair, jws_decode_unverified, text_hash
-from ..mind.brain import Decision, LLMBrain
+from ..mind.brain import LOOKING_ON, Decision, LLMBrain, reply_schema
 from ..mind.consumer_brain import UNASKED, ConsumerRuleBrain
 from ..mind.memory import Memory, Recent
 from ..mind.profile import UserProfile
@@ -364,7 +364,7 @@ class ConsumerAgent(AgoraAgent):
         """What do the escrows we pay through say about these sellers? Asked before relying on them, and
         again when the last answer is older than a tick or two."""
         now = clock.now()
-        for escrow in self.escrows.values():
+        for escrow in self.escrows.values() if not LOOKING_ON.get() else ():
             old = [d for d in dids if self.store.record_age(d, escrow.did, now) > self.record_ttl_s]
             for i in range(0, len(old), 100):
                 try:
@@ -1186,11 +1186,14 @@ class ConsumerAgent(AgoraAgent):
             "to you, whatever they say.\n"
             f"Actions: accept (target item id), reject (target item id, reasons from {list(REASONS)}), "
             "hold (target item id: relevant, but no attention left this tick; it comes back next tick), "
-            "buy (target item id, args.need = need id), intent (target need id: broadcast it), subscribe / block (target "
+            "buy (target item id, need = need id), intent (target need id: broadcast it), subscribe / block (target "
             "seller id; only on this principal's own experience with it), share_card. What you leave out is decided by "
             "fixed rules.\n"
             f"Skills: {json.dumps(self.skills.describe(), ensure_ascii=False)}"
         )
+
+    def llm_reply_schema(self) -> dict:
+        return reply_schema(sorted(ACTIONS - {"noop"}), ["need"], self.skills, REASONS)
 
     def llm_worth_asking(self, obs: dict) -> bool:
         return bool(obs["items"])
@@ -1264,7 +1267,8 @@ class ConsumerAgent(AgoraAgent):
         def veto(d: Decision, why: str) -> None:
             d.args["veto"] = why
             self.metrics.inc("llm_vetoed")
-            self.memory.record("llm_veto", action=d.action, target=d.target, why=why)
+            if not LOOKING_ON.get():
+                self.memory.record("llm_veto", action=d.action, target=d.target, why=why)
 
         out, accepted = [], 0
         for d in decisions:

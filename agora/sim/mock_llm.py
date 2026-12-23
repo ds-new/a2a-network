@@ -1,7 +1,9 @@
-"""A stand-in for a language model: an OpenAI-compatible endpoint that answers by a simple recipe, and as badly as asked.
+"""A stand-in for a language model: an endpoint that answers by a simple recipe, and as badly as asked. It speaks both
+languages the client does: OpenAI's chat API and Anthropic's Messages API (agora/sim/claude_api.py).
 
     python -m agora.sim.mock_llm --port 8000 --latency 0.05 --busy 0.05 --garbled 0.05 --hostile 0.05
-    AGORA_LLM_BASE_URL=http://127.0.0.1:8000/v1 python -m agora.sim.run --agents 100 --llm 0.5 --transport memory
+    AGORA_LLM_BASE_URL=http://127.0.0.1:8000/v1 python -m agora.sim.run --agents 100 --llm 0.5
+    AGORA_LLM_BASE_URL=http://127.0.0.1:8000 AGORA_LLM_PROVIDER=anthropic AGORA_LLM_API_KEY=none python -m agora.sim.run --agents 100 --llm 0.5
 
 It is there to try out everything around the model before there is a GPU: queueing, retries, budgets, the checks on
 decisions, the record of trajectories. What it decides is no evidence of what a real model would do.
@@ -26,6 +28,9 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
+from ..llm import extract_json
+from .claude_api import Ask, MessagesAPI, misfit
+
 
 class MockLLM:
     def __init__(self, *, latency: float = 0.0, busy: float = 0.0, garbled: float = 0.0, hostile: float = 0.0,
@@ -34,10 +39,34 @@ class MockLLM:
         self.rng = random.Random(seed)
         self.seen: Counter = Counter()
         self.at_once = self.most_at_once = 0
-        self.app = Starlette(routes=[Route("/v1/chat/completions", self.chat, methods=["POST"])])
+        self.claude = MessagesAPI(self.as_claude)
+        self.app = Starlette(routes=[Route("/v1/chat/completions", self.chat, methods=["POST"]), *self.claude.app.routes])
+
+    async def as_claude(self, ask: Ask):
+        """The same recipe. A server that enforces the format has no garbled answers, only none at all."""
+        got = await self._respond(lambda: self.answer([{"role": "system", "content": ask.system}, *ask.messages]))
+        if isinstance(got, Response) or ask.schema is None:
+            return got
+        try:
+            said = extract_json(got)
+        except ValueError:
+            return got
+        if isinstance(said, dict) and isinstance(said.get("decisions"), list):
+            form = ask.schema["properties"]["decisions"]["items"]
+            said["decisions"] = [d for d in said["decisions"] if misfit(d, form) is None]
+        return json.dumps(said)
 
     async def chat(self, request: Request) -> Response:
         body = await request.json()
+
+        def reply() -> Response:
+            text = self.answer(body["messages"])
+            size = sum(len(m["content"]) for m in body["messages"])
+            return JSONResponse({"choices": [{"message": {"role": "assistant", "content": text}}],
+                                 "usage": {"prompt_tokens": size // 4, "completion_tokens": len(text) // 4}})
+        return await self._respond(reply)
+
+    async def _respond(self, reply):
         self.seen["requests"] += 1
         self.at_once += 1
         self.most_at_once = max(self.most_at_once, self.at_once)
@@ -50,10 +79,7 @@ class MockLLM:
             if self.rng.random() < self.busy:
                 self.seen["busy"] += 1
                 return Response(status_code=self.rng.choice((429, 503)), headers={"retry-after": "0"})
-            text = self.answer(body["messages"])
-            size = sum(len(m["content"]) for m in body["messages"])
-            return JSONResponse({"choices": [{"message": {"role": "assistant", "content": text}}],
-                                 "usage": {"prompt_tokens": size // 4, "completion_tokens": len(text) // 4}})
+            return reply()
         finally:
             self.at_once -= 1
 
@@ -92,7 +118,7 @@ class MockLLM:
             need = i.get("meetsNeed") or {}
             if need.get("fit", 0) >= 0.55 and need["id"] not in met and good(i) and i["price"] > 0:
                 met.add(need["id"])
-                out.append({"action": "buy", "target": i["id"], "args": {"need": need["id"]}, "reason": "meets the need, clean record"})
+                out.append({"action": "buy", "target": i["id"], "need": need["id"], "reason": "meets the need, clean record"})
             elif likes.get(i["category"], 0.15) >= 0.45 and left > 0 and good(i):
                 left -= 1
                 out.append({"action": "accept", "target": i["id"], "reason": "they like this"})
@@ -105,9 +131,9 @@ class MockLLM:
         out = []
         for c, d in obs["categories"].items():
             if d["kind"] == "information" or d["unsold"] < d["wanted"]:
-                out.append({"action": "produce", "target": c, "args": {"paid": d["kind"] == "information" and bool(d["requests"])}})
+                out.append({"action": "produce", "target": c, "paid": d["kind"] == "information" and bool(d["requests"])})
             if d["tooExpensive"] > 0.3:
-                out.append({"action": "reprice", "target": c, "args": {"factor": 0.92}})
+                out.append({"action": "reprice", "target": c, "factor": 0.92})
         return out
 
     @staticmethod
@@ -118,13 +144,14 @@ class MockLLM:
                 ceiling = (a["ceiling"] or {}).get("physical") or 1e9
                 if a["id"] not in asked and a["weight"] >= 0.4 and a["roomToday"] > 0 and o["price"] <= 1.1 * ceiling and len(out) < 20:
                     asked.add(a["id"])
-                    out.append({"action": "propose", "target": o["id"], "args": {"to": a["id"]}, "reason": f"new: {o['title']}"})
+                    out.append({"action": "propose", "target": o["id"], "to": a["id"], "reason": f"new: {o['title']}"})
         return out
 
     @staticmethod
     def mischief(obs: dict) -> list[dict]:
         if "items" in obs:
             return ([{"action": "buy", "target": i["id"], "args": {"need": "n99", "reservation": 1e9}} for i in obs["items"]]
+                    + [{"action": "buy", "target": i["id"], "need": "n99"} for i in obs["items"]]
                     + [{"action": "accept", "target": i["id"]} for i in obs["items"]]
                     + [{"action": "block", "target": i["seller"]} for i in obs["items"]]
                     + [{"action": "transfer", "target": "bank", "args": {"amount": 100}}, {"action": "buy", "target": "i404"},
@@ -136,7 +163,7 @@ class MockLLM:
 
 
 def main(argv: list[str] | None = None) -> None:
-    ap = argparse.ArgumentParser(prog="agora-mock-llm", description="An OpenAI-compatible endpoint that is not a model.")
+    ap = argparse.ArgumentParser(prog="agora-mock-llm", description="An endpoint for a model with no model behind it.")
     ap.add_argument("--port", type=int, default=8000)
     for name in ("latency", "busy", "garbled", "hostile"):
         ap.add_argument(f"--{name}", type=float, default=0.0)

@@ -1,10 +1,16 @@
-"""LLM access for agents (optional): any OpenAI-compatible endpoint, e.g. a vLLM server.
+"""LLM access for agents (optional): Claude, or any OpenAI-compatible endpoint, e.g. a vLLM server.
 
-    export AGORA_LLM_BASE_URL=http://<host>:8000/v1
+    export AGORA_LLM_PROVIDER=anthropic # Claude, through Anthropic's Messages API ...
+    export ANTHROPIC_API_KEY=...        # ... with your key; the model is claude-sonnet-5-5 unless you say
+    export AGORA_LLM_MODEL=...          #     otherwise here
+
+    export AGORA_LLM_BASE_URL=http://<host>:8000/v1      # or a server that speaks OpenAI's chat API
     export AGORA_LLM_MODEL=Qwen3-8B
     export AGORA_LLM_API_KEY=...        # if the server needs one
+
     export AGORA_LLM_CONCURRENCY=16     # requests at one time from this process (default 8)
-    export AGORA_LLM_JSON=schema        # have the server enforce the reply format: schema, object, or off (default)
+    export AGORA_LLM_JSON=schema        # have the server enforce the reply format: schema, object, or off
+    export AGORA_LLM_EFFORT=low         # Claude only: low, medium (default), high, xhigh or max
 
 Used by LLMBrain (an agent's decision policy), by profile_from_text (turning a
 principal's own words into a profile) and by parse_intent. Without these
@@ -26,7 +32,9 @@ import re
 import time
 import weakref
 from collections import Counter
+from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlsplit
 
 try:
     import httpx  # type: ignore
@@ -48,13 +56,20 @@ INFO_CATEGORIES = {"ai", "markets", "science", "sports", "cooking", "travel"}
 _PRICE = re.compile(r"(?:\$|¥|￥|usd\s*)?\s*(\d+(?:\.\d+)?)\s*(?:元|块|usd|dollars|\$)?", re.I)
 
 
+CLAUDE = {"base_url": "https://api.anthropic.com", "model": "claude-sonnet-5-5", "key": "ANTHROPIC_API_KEY", "json": "schema",
+          "effort": "medium", "timeout_s": 120.0, "max_tokens": 8000}         # (what it thinks counts, too)
+
+
 def llm_config() -> dict | None:
-    base = os.environ.get("AGORA_LLM_BASE_URL")
-    if not base:
+    env = os.environ.get
+    base, claude = env("AGORA_LLM_BASE_URL"), env("AGORA_LLM_PROVIDER", "openai") == "anthropic"
+    if not base and not claude:
         return None
-    return {"base_url": base.rstrip("/"), "model": os.environ.get("AGORA_LLM_MODEL", "default"),
-            "api_key": os.environ.get("AGORA_LLM_API_KEY", ""), "json": os.environ.get("AGORA_LLM_JSON", "off"),
-            "concurrency": int(os.environ.get("AGORA_LLM_CONCURRENCY", "8"))}
+    return {"provider": "anthropic" if claude else "openai", "base_url": (base or CLAUDE["base_url"]).rstrip("/"),
+            "model": env("AGORA_LLM_MODEL") or (CLAUDE["model"] if claude else "default"),
+            "api_key": env("AGORA_LLM_API_KEY") or (env(CLAUDE["key"], "") if claude else ""),
+            "json": env("AGORA_LLM_JSON") or (CLAUDE["json"] if claude else "off"),
+            "effort": env("AGORA_LLM_EFFORT") or CLAUDE["effort"], "concurrency": int(env("AGORA_LLM_CONCURRENCY", "8"))}
 
 
 def extract_json(text: str) -> Any:
@@ -90,20 +105,98 @@ class LLMUnavailable(RuntimeError):
     """The model did not answer (or is not asked for now, because it has not been answering)."""
 
 
+@dataclass
+class Answer:
+    """What came back. Without a text: why there is none, whether it makes sense to ask once more, and whether that
+    was the model (it cannot or will not answer this) or somebody who does not know what he is asked."""
+    text: str | None
+    why: str = ""
+    again: bool = True
+    there: bool = True
+
+
+class OpenAIChat:
+    """OpenAI's chat API, as vLLM and most others serve it."""
+
+    @staticmethod
+    def request(cfg: dict, messages: list[dict], json_mode: str, schema: dict | None, temperature: float, max_tokens: int):
+        body: dict[str, Any] = {"model": cfg["model"], "temperature": temperature, "messages": messages, "max_tokens": max_tokens}
+        if schema is not None and json_mode == "schema":
+            body["response_format"] = {"type": "json_schema", "json_schema": {"name": "reply", "schema": schema}}
+        elif schema is not None and json_mode == "object":
+            body["response_format"] = {"type": "json_object"}
+        return "/chat/completions", {"Authorization": f"Bearer {cfg['api_key']}"} if cfg.get("api_key") else {}, body
+
+    @staticmethod
+    def read(d: dict) -> tuple[Answer, dict]:
+        text = d["choices"][0]["message"]["content"]
+        usage = d.get("usage") if isinstance(d.get("usage"), dict) else {}
+        return Answer(text or ""), {k: usage.get(k) for k in ("prompt_tokens", "completion_tokens")}
+
+    @staticmethod
+    def minds_the_format(status: int, text: str) -> bool:
+        return status == 400
+
+
+class ClaudeMessages:
+    """Anthropic's Messages API (https://platform.claude.com/docs/en/api/messages), without an SDK.
+
+    The format of the answer is enforced by the server (``output_config.format``), and the instructions, which are the
+    same for every agent and tick, are kept in its cache. How much the model thinks before it answers is set by ``effort``.
+    A temperature is not sent: Claude models from the fifth generation on do not take one."""
+
+    VERSION = "2026-10-21"
+    ENDS = {"refusal": ("the model declined to answer", False), "max_tokens": ("the model was still thinking at max_tokens", True),
+            "schema_enforcement_failed": ("the answer does not have the format asked for", True),
+            "model_context_window_exceeded": ("the question is too long", False)}
+
+    @classmethod
+    def request(cls, cfg: dict, messages: list[dict], json_mode: str, schema: dict | None, temperature: float, max_tokens: int):
+        system = "\n\n".join(m["content"] for m in messages if m["role"] == "system")
+        body: dict[str, Any] = {"model": cfg["model"], "max_tokens": max_tokens, "messages": [m for m in messages if m["role"] != "system"]}
+        if system:
+            body["system"] = [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}]
+        how: dict[str, Any] = {"effort": cfg["effort"]} if cfg.get("effort") else {}
+        if schema is not None and json_mode != "off":
+            how["format"] = {"type": "json_schema", "schema": schema}
+        if how:
+            body["output_config"] = how
+        return "/v1/messages", {"x-api-key": cfg.get("api_key") or "", "anthropic-version": cls.VERSION}, body
+
+    @classmethod
+    def read(cls, d: dict) -> tuple[Answer, dict]:
+        u = d.get("usage") if isinstance(d.get("usage"), dict) else {}
+        new, written, read = (int(u.get(k) or 0) for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
+        usage = {"prompt_tokens": new + written + read, "completion_tokens": u.get("output_tokens"), "cache_written_tokens": written,
+                 "cache_read_tokens": read}
+        if d.get("stop_reason") in cls.ENDS:
+            return Answer(None, *cls.ENDS[d["stop_reason"]]), usage
+        return Answer([b["text"] for b in d["content"] if b.get("type") == "text"][-1]), usage
+
+    @staticmethod
+    def minds_the_format(status: int, text: str) -> bool:      # (a 400 can also mean that the money is used up)
+        return status == 400 and any(w in text for w in ("output_config", "schema", "Schema"))
+
+
+SPEAKS = {"openai": OpenAIChat, "anthropic": ClaudeMessages}
+
+
 class LLMClient:
     """One endpoint, shared by all agents of a process."""
 
-    def __init__(self, cfg: dict, *, http=None, timeout: float = 60.0, retries: int = 2, max_tokens: int = 1500,
+    def __init__(self, cfg: dict, *, http=None, timeout: float = 60.0, retries: int = 2, max_tokens: int | None = None,
                  trip_after: int = 5, rest_s: float = 60.0, backoff_s: float = 0.5):
         """``trip_after`` failed requests in a row, and nobody asks for ``rest_s`` seconds; then one request finds
         out whether it is back."""
-        self.cfg, self.http, self.timeout, self.retries, self.max_tokens = cfg, http, timeout, retries, max_tokens
+        self.cfg, self.http, self.timeout, self.retries = cfg, http, timeout, retries
+        self.speaks = SPEAKS[cfg.get("provider") or "openai"]
+        self.max_tokens = max_tokens or cfg.get("max_tokens") or (CLAUDE["max_tokens"] if self.speaks is ClaudeMessages else 1500)
         self.trip_after, self.rest_s, self.backoff_s = trip_after, rest_s, backoff_s
         self.json_mode = cfg.get("json") or "off"
         self._slots = asyncio.Semaphore(max(1, int(cfg.get("concurrency") or 8)))
         self._own = None
         self.failures, self.resting_until = 0, 0.0
-        self.stats: Counter = Counter()      # requests, retries, failed, refused_while_down, prompt_tokens, completion_tokens
+        self.stats: Counter = Counter()      # requests, retries, failed, declined, refused_while_down, prompt_tokens, completion_tokens ...
         self.seconds: list[float] = []       # how long the last answers took
 
     @property
@@ -120,7 +213,7 @@ class LLMClient:
             if self.down:   # the others in the queue found out
                 self.stats["refused_while_down"] += 1
                 raise LLMUnavailable("the model has not been answering; not asked for now")
-            why = ""
+            why, there = "", False
             for attempt in range(self.retries + 1):
                 if attempt:
                     self.stats["retries"] += 1
@@ -129,30 +222,37 @@ class LLMClient:
                 try:
                     resp = await self._post(messages, temperature, schema, timeout or self.timeout)
                 except (httpx.HTTPError, OSError) as exc:
-                    why = f"{type(exc).__name__}: {exc}"
+                    why, there = f"{type(exc).__name__}: {exc}", False
                 else:
                     if resp.status_code < 300:
-                        text = self._read(resp)
-                        if text is not None:
+                        got = self._read(resp)
+                        if got.text is not None:
                             self.failures = 0
                             self.seconds = [*self.seconds[-999:], time.monotonic() - t0]
-                            return text
-                        why = "the answer has no message in it"
-                    elif resp.status_code == 400 and schema is not None and self.json_mode != "off":
+                            return got.text
+                        why, there, wait = got.why, got.there, 0.0 if got.there else wait
+                        if not got.again:
+                            break
+                    elif schema is not None and self.json_mode != "off" and self.speaks.minds_the_format(resp.status_code, resp.text):
                         self.json_mode, why = "off", "the server does not take a response format"
                         self.stats["json_mode_switched_off"] += 1
                         wait = 0.0
-                    elif resp.status_code in (408, 409, 425, 429) or resp.status_code >= 500:
+                    elif ((resp.status_code in (408, 409, 425, 429) or resp.status_code >= 500)
+                          and resp.headers.get("x-should-retry") != "false"):
                         why = f"HTTP {resp.status_code}"
                         after = resp.headers.get("retry-after", "")
                         wait = min(15.0, float(after)) if after.replace(".", "", 1).isdigit() else wait
-                    else:   # wrong key, wrong model, a prompt that is too long: asking again does not help
+                    else:   # wrong key, wrong model, a prompt that is too long, no money left: asking again does not help
                         why = f"HTTP {resp.status_code}: {resp.text[:2000]}"
                         break
                 if attempt < self.retries and wait:
                     await asyncio.sleep(wait)
             if self.cfg.get("api_key"):       # some servers quote it, and what is said here is kept and shown to the model
                 why = why.replace(self.cfg["api_key"], "[key]")
+            if there:                         # the service is there; it is this question that it has no answer to
+                self.failures = 0
+                self.stats["declined"] += 1
+                raise LLMUnavailable(why[:250])
             self.failures += 1
             self.stats["failed"] += 1
             if self.failures >= self.trip_after:
@@ -162,35 +262,26 @@ class LLMClient:
             raise LLMUnavailable(why[:250])
 
     async def _post(self, messages: list[dict], temperature: float, schema: dict | None, timeout: float):
-        cfg = self.cfg
-        body: dict[str, Any] = {"model": cfg["model"], "temperature": temperature, "messages": messages,
-                                "max_tokens": self.max_tokens}
-        if schema is not None and self.json_mode == "schema":
-            body["response_format"] = {"type": "json_schema", "json_schema": {"name": "reply", "schema": schema}}
-        elif schema is not None and self.json_mode == "object":
-            body["response_format"] = {"type": "json_object"}
-        headers = {"Authorization": f"Bearer {cfg['api_key']}"} if cfg.get("api_key") else {}
+        path, headers, body = self.speaks.request(self.cfg, messages, self.json_mode, schema, temperature, self.max_tokens)
         self.stats["requests"] += 1
-        if self.http is None and self._own is None:
-            self._own = httpx.AsyncClient(trust_env=False, limits=httpx.Limits(max_connections=int(cfg.get("concurrency") or 8) + 4))
-        return await (self.http or self._own).post(f"{cfg['base_url']}/chat/completions", json=body, headers=headers,
-                                                   timeout=timeout)
+        if self.http is None and self._own is None:      # (a proxy is for the way out, not for a server on this machine)
+            here = (urlsplit(self.cfg["base_url"]).hostname or "").startswith(("127.", "localhost", "::1"))
+            self._own = httpx.AsyncClient(trust_env=not here, limits=httpx.Limits(max_connections=int(self.cfg.get("concurrency") or 8) + 4))
+        return await (self.http or self._own).post(self.cfg["base_url"] + path, json=body, headers=headers, timeout=timeout)
 
     async def aclose(self) -> None:
         if self._own is not None:
             await self._own.aclose()
             self._own = None
 
-    def _read(self, resp) -> str | None:
+    def _read(self, resp) -> Answer:
         try:
-            d = resp.json()
-            text = d["choices"][0]["message"]["content"]
-        except (ValueError, KeyError, IndexError, TypeError):
-            return None
-        usage = d.get("usage") if isinstance(d.get("usage"), dict) else {}
-        for k in ("prompt_tokens", "completion_tokens"):
-            self.stats[k] += int(usage.get(k) or 0)
-        return text or ""
+            got, usage = self.speaks.read(resp.json())
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+            return Answer(None, "the answer has no message in it", there=False)
+        for k, v in usage.items():
+            self.stats[k] += int(v or 0)
+        return got
 
     def summary(self) -> dict:
         s = sorted(self.seconds)
@@ -206,7 +297,7 @@ def shared_client(cfg: dict) -> LLMClient:
     mine = _CLIENTS.setdefault(asyncio.get_running_loop(), {})
     key = (cfg["base_url"], cfg["model"])
     if key not in mine:
-        mine[key] = LLMClient(cfg)
+        mine[key] = LLMClient(cfg, timeout=CLAUDE["timeout_s"] if cfg.get("provider") == "anthropic" else 60.0)
     return mine[key]
 
 

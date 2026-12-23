@@ -23,6 +23,7 @@ class Skill:
     params: dict[str, str]
     fn: Callable[..., Awaitable[Any]]
     origin: str = "local"   # "local" | "x-algorithm" | "remote:<url>"
+    asks: bool = False      # it asks other agents, and what they answer is kept: who only looks on does without
 
 
 class SkillRegistry:
@@ -39,6 +40,9 @@ class SkillRegistry:
 
     def has(self, name: str) -> bool:
         return name in self._skills
+
+    def asks_others(self, name: str) -> bool:
+        return self.has(name) and (self._skills[name].asks or self._skills[name].origin.startswith("remote:"))
 
     def names(self) -> list[str]:
         return sorted(self._skills)

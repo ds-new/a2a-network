@@ -205,15 +205,15 @@ class Model:
         m = cfg.model
         if m is None:
             return None
-        client = LLMClient({"base_url": m.base_url, "model": m.name, "json": m.json, "concurrency": m.concurrency,
-                            "api_key": os.environ.get(m.api_key_env, "") if m.api_key_env else ""}, timeout=m.timeout_s)
+        client = LLMClient({"provider": m.provider, "base_url": m.base_url, "model": m.name, "json": m.json, "effort": m.effort,
+                            "concurrency": m.concurrency, "api_key": os.environ.get(m.api_key_env, "") if m.api_key_env else ""}, timeout=m.timeout_s)
         # the last ones are held back: what comes of a decision is known later
         return cls(client, Trajectories(limit=200, path=st.private_file(cfg.state_dir / st.TRAJECTORIES)) if m.record else None)
 
     def mind(self, rules: Brain, cfg: NodeConfig) -> LLMBrain:
         m = cfg.model
         return LLMBrain(rules, cfg=self.client.cfg, client=self.client, timeout=m.timeout_s, max_items=m.max_items,
-                        calls_per_day=m.calls_per_day, log=self.log)
+                        calls_per_day=m.calls_per_day, log=self.log, shadow=m.looks_on)
 
 
 def build_agent(cfg: NodeConfig, *, identity: dict, services: Services, http=None, model: Model | None = None) -> AgoraAgent:

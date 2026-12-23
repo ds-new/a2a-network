@@ -1,12 +1,15 @@
 """Brains: the policy that turns what an agent observes into what it does.
 
-``LLMBrain`` runs a JSON ReAct loop against any OpenAI-compatible model: on each
-step the model either calls one of the agent's skills,
+``LLMBrain`` runs a JSON ReAct loop against a language model (Claude, or any
+OpenAI-compatible one): on each step the model either calls one of the agent's skills,
 ``{"call": {"skill": "x_rank", "args": {...}}}``, or returns decisions,
 ``{"decisions": [{"action": "reject", "target": "<id>", "reasons": ["too-expensive"], "reason": "..."}]}``.
 Decisions are validated against what the agent actually observed and is allowed
 to do. Anything the model leaves undecided, or any failure, goes to the rule
 brain, so an LLM outage degrades quality, never safety.
+
+With ``shadow`` the model looks on: it is asked the same and its decisions are checked and recorded in the same way, next to
+what the rules did, and the rules are what is carried out. That is how to find out what a model is good for before it is let loose.
 
 What the model is given has a size (``max_items``: the rest goes to the rules), and what it may use has one too
 (``max_steps`` calls for one decision, ``calls_per_day`` in all). With ``log`` set, every such conversation is
@@ -17,11 +20,13 @@ from __future__ import annotations
 
 import json
 import re
+from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import Any, Iterable, Protocol
 
 from .. import clock
 from ..llm import LLMClient, extract_json, llm_config, shared_client
+from .skills import SkillRegistry
 
 
 @dataclass
@@ -44,20 +49,29 @@ class Brain(Protocol):
 DECISION_SCHEMA = (
     'Reply with ONE JSON object and nothing else. Either call a skill: '
     '{"call": {"skill": "<name>", "args": {...}}} '
-    'or finish with decisions: {"decisions": [{"action": "<action>", "target": "<id>", '
-    '"reasons": ["<reason code>"], "args": {...}, "reason": "<one sentence>"}]}.'
+    'or finish with decisions: {"decisions": [{"action": "<action>", "target": "<id>", <what else the action takes>, '
+    '"reason": "<one short sentence>"}]}.'
 )
+KINDS = {"items": {"type": "array", "items": {"type": "string"}}, "dids": {"type": "array", "items": {"type": "string"}},
+         "k": {"type": "integer"}, "explore": {"type": "boolean"}, "paid": {"type": "boolean"}, "factor": {"type": "number"},
+         "price": {"type": "number"}}
 
 
-REPLY_SCHEMA = {   # the same, for servers that can hold a model to it (AGORA_LLM_JSON=schema)
-    "type": "object",
-    "properties": {
-        "call": {"type": "object", "properties": {"skill": {"type": "string"}, "args": {"type": "object"}}, "required": ["skill"]},
-        "decisions": {"type": "array", "maxItems": 60, "items": {
-            "type": "object", "properties": {"action": {"type": "string"}, "target": {"type": "string"}, "args": {"type": "object"},
-                                             "reasons": {"type": "array", "items": {"type": "string"}}, "reason": {"type": "string"}},
-            "required": ["action", "target"]}}},
-}
+def reply_schema(actions: Iterable[str], takes: Iterable[str], skills: SkillRegistry, reasons: Iterable[str] = ()) -> dict:
+    """What a reply looks like, for servers that hold a model to it. It is the same for all agents of a kind and at every tick
+    (servers work a schema out once and keep it), and uses only what all of them understand: every key by name, what has
+    to be there first, no limits on numbers or lengths."""
+    def record(keys: dict, required: list[str]) -> dict:
+        return {"type": "object", "properties": keys, "required": required, "additionalProperties": False}
+    params = sorted({p for s in skills.describe() for p in s["params"]})
+    more = {k: KINDS.get(k, {"type": "string"}) for k in takes}
+    if reasons:
+        more["reasons"] = {"type": "array", "items": {"type": "string", "enum": list(reasons)}}
+    call = record({"skill": {"type": "string", "enum": skills.names()}, "args": record({p: KINDS.get(p, {"type": "string"}) for p in params}, [])},
+                  ["skill", "args"])
+    decision = record({"action": {"type": "string", "enum": list(actions)}, "target": {"type": "string"}, **more, "reason": {"type": "string"}},
+                      ["action", "target"])
+    return record({**({"call": call} if skills.names() else {}), "decisions": {"type": "array", "items": decision}}, [])
 
 
 class ShortNames:
@@ -99,15 +113,16 @@ class ShortNames:
         return name
 
 
+LOOKING_ON: ContextVar[bool] = ContextVar("looking_on", default=False)       # nothing that is done now may leave a trace in the agent
 AGAIN = "That was not one JSON object of the form described. Reply with that JSON object and nothing else."
 MAX_DECISIONS = 100
 
 
 class LLMBrain:
-    def __init__(self, fallback: Brain, *, cfg: dict | None = None, max_steps: int = 4, timeout: float = 60.0,
+    def __init__(self, fallback: Brain, *, cfg: dict | None = None, max_steps: int = 4, timeout: float | None = None,
                  http=None, client: LLMClient | None = None, max_items: int = 24, calls_per_day: int | None = None,
-                 log=None):
-        self.fallback = fallback
+                 log=None, shadow: bool = False):
+        self.fallback, self.shadow = fallback, shadow
         self.cfg = cfg or llm_config() or (client.cfg if client is not None else None)
         self.max_steps, self.timeout, self.http = max_steps, timeout, http
         self.max_items, self.calls_per_day, self.log = max_items, calls_per_day, log
@@ -135,7 +150,7 @@ class LLMBrain:
             raise ValueError("today's calls to the model are used up")
         self._calls = (self._calls[0], self._calls[1] + 1)
         agent.metrics.inc("llm_calls")
-        content = await self.client.chat(messages, schema=REPLY_SCHEMA, timeout=self.timeout)
+        content = await self.client.chat(messages, schema=agent.llm_reply_schema(), timeout=self.timeout)
         messages.append({"role": "assistant", "content": content})
         return content
 
@@ -147,6 +162,29 @@ class LLMBrain:
         early = await self.fallback.gather(agent, obs) if hasattr(self.fallback, "gather") else []
         if not agent.llm_worth_asking(obs):
             return early + await self.fallback.decide(agent, obs)
+        if self.shadow:
+            looks_at = {k: list(v) if isinstance(v, list) else v for k, v in obs.items()}     # (what it finds is not for the rules)
+            done = early + await self.fallback.decide(agent, obs)
+            since = LOOKING_ON.set(True)
+            try:
+                self._keep(agent, looks_at, *await self._consult(agent, looks_at), instead=done)
+            finally:
+                LOOKING_ON.reset(since)
+            return done
+        messages, parsed, decisions = await self._consult(agent, obs)
+        self._keep(agent, obs, messages, parsed, decisions)
+        if decisions is None:
+            return early + await self.fallback.decide(agent, obs)
+        for d in decisions:
+            d.by = "llm"
+        agent.metrics.inc("llm_decisions", len(decisions))
+        covered = {d.target for d in decisions if d.target} | {d.args["need"] for d in decisions if d.args.get("need")}
+        used = sum(d.action == "accept" for d in decisions)
+        rest = await self.fallback.decide(agent, {**obs, "exclude": covered, "attention_used": used, "model": True})
+        return early + decisions + [d for d in rest if d.target not in covered]
+
+    async def _consult(self, agent, obs: dict) -> tuple[list[dict], list[Decision], list[Decision] | None]:
+        """The conversation, what the model decided, and what is left of it after the checks (None: it came to no decision)."""
         names = ShortNames()
         messages = [{"role": "system", "content": agent.llm_system_prompt() + "\n\n" + DECISION_SCHEMA},
                     {"role": "user", "content": json.dumps(names.shorten(agent.llm_observation(obs, self.max_items)),
@@ -179,44 +217,37 @@ class LLMBrain:
         except Exception as exc:  # noqa: BLE001  whatever went wrong with the model, the agent goes on by its rules
             agent.metrics.inc("llm_fallbacks")
             agent.memory.record("llm_fallback", error=str(exc)[:120])
-        self._keep(agent, obs, messages, parsed, decisions)
-        if decisions is None:
-            return early + await self.fallback.decide(agent, obs)
-        for d in decisions:
-            d.by = "llm"
-        agent.metrics.inc("llm_decisions", len(decisions))
-        covered = {d.target for d in decisions if d.target} | {d.args["need"] for d in decisions if d.args.get("need")}
-        used = sum(d.action == "accept" for d in decisions)
-        rest = await self.fallback.decide(agent, {**obs, "exclude": covered, "attention_used": used, "model": True})
-        return early + decisions + [d for d in rest if d.target not in covered]
+        return messages, parsed, decisions
 
-    @staticmethod
-    async def _skill(agent, call: dict, obs: dict) -> Any:
+    async def _skill(self, agent, call: dict, obs: dict) -> Any:
         """What a skill said. A call that makes no sense gets an answer too: that it made none."""
         args = call.get("args")
+        if self.shadow and agent.skills.asks_others(str(call.get("skill", ""))):
+            return {"error": "you are only looking on: decide by what is known already"}
         try:
             return await agent.llm_skill_call(str(call.get("skill", "")), dict(args) if isinstance(args, dict) else {}, obs)
         except Exception as exc:  # noqa: BLE001
             return {"error": f"{type(exc).__name__}: {exc}"[:200]}
 
-    def _keep(self, agent, obs: dict, messages: list[dict], parsed: list[Decision], decisions: list[Decision] | None) -> None:
+    def _keep(self, agent, obs: dict, messages: list[dict], parsed: list[Decision], decisions: list[Decision] | None,
+              instead: list[Decision] | None = None) -> None:
         if self.log is not None:
             self.log.add(agent=agent.did, drive=agent.llm_drive, phase=obs.get("phase"), messages=messages, decisions=parsed,
                          kept={id(d) for d in decisions or ()}, calls=sum(m["role"] == "assistant" for m in messages),
-                         fallback=decisions is None)
+                         fallback=decisions is None, instead=instead)
 
     def outcome(self, agent, action: str, target: str, what: str, value: float, to: str | None = None) -> None:
         """What came of a decision, for the record."""
         if self.log is not None:
             self.log.outcome(agent.did, action, target, what, value, to)
 
-    ARGS = {"need": str, "to": str, "factor": (int, float), "paid": bool}     # all that a model has a say in
+    ARGS = {"need": str, "to": str, "factor": (int, float), "price": (int, float), "paid": bool}     # all that a model has a say in
 
     @classmethod
     def _parse(cls, d: dict[str, Any]) -> Decision:
         """A decision as the model wrote it, reduced to what a decision consists of. (The code that carries decisions
         out should not have to expect a list where a name belongs, nor settings the model was never offered.)"""
-        given = d["args"] if isinstance(d.get("args"), dict) else {}
+        given = {**d, **d["args"]} if isinstance(d.get("args"), dict) else d
         args = {k: given[k] for k, kind in cls.ARGS.items() if isinstance(given.get(k), kind)}
         reasons = d.get("reasons", given.get("reasons"))
         if isinstance(reasons, (list, tuple)):
