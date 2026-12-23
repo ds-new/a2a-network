@@ -448,9 +448,13 @@ def test_localnet_subprocesses_trade(tmp_path):
     assert len(nodes) == 6
     bank_cfg = load_config(tmp_path / "bank.toml")
     assert len(bank_cfg.bank_accounts) == 3 and "seed" not in (tmp_path / "bank.toml").read_text()
-    net = LocalNet(tmp_path, nodes, ticks=5, timeout=50)
+    net = LocalNet(tmp_path, nodes, ticks=150, timeout=50)
+
+    def traded(states: dict) -> bool:       # (on a busy machine five ticks can be over before anything has been delivered)
+        s = summarize(nodes, states)
+        return bool(states["roaster"]["ticks"] >= 5 and s["retail"] and s["supply"])
     try:
-        states = net.run()
+        states = net.run(until=traded)
     finally:
         codes = net.stop()
     s = summarize(nodes, states)
