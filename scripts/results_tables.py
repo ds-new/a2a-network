@@ -341,6 +341,8 @@ class Page:
             ("全网的签名对象", "signed objects in the network", lambda r, _: r["network"]["distinct_objects"], "d"),
             ("一个智能体存的（均值）", "&emsp;held by an agent (mean)", lambda r, _: r["network"]["objects_held"]["mean"], ".0f"),
             ("　占全网", "&emsp;share of all", lambda r, _: r["network"]["objects_held"]["mean"] / r["network"]["distinct_objects"], ".0%"),
+            ("　太热闹、只带一部分卖家的话题（全体合计）", "&emsp;topics of which only a share of the sellers is carried (all agents)", lambda r, _: sum(n for k, n in r["network"].get("shares_taken", {}).items() if k.startswith("sellers")), "d"),
+            ("　一周里去问别人「有没有这个」的次数（每个智能体）", "&emsp;times an agent asked others for something in the week", lambda r, _: r["network"].get("asked_around_per_agent", 0.0), ".1f"),
             ("一个智能体认识的其他智能体（均值）", "other agents an agent knows (mean)", lambda r, _: r["network"]["peers"]["mean"], ".0f"),
             ("仿真用时（分钟，一个核）", "time for the week (minutes, one core)", lambda r, _: r["wall_seconds"] / 60, ".1f"),
             ("　内存峰值（MB，全体合计）", "&emsp;peak memory (MB, all of them together)", lambda _, x: x["peak_memory_mb"], "d")]
@@ -360,7 +362,7 @@ class Page:
         ("aids", "取证、比价、刷单、工具、信息走多快", "Evidence, comparing, staged customers, tools, and how fast news travels"),
         ("x-skills", "X 的推荐技能（同一网络里，一半人带、一半人不带）", "X's ranking skills (within one network, half of the persons each)"),
         ("facts", "其他", "Also"),
-        ("scale", "规模：同一套代码，每种大小一次（种子 7）", "Size: the same code, one run of each size (seed 7)"),
+        ("scale", "规模：同一套代码，每种大小一次（种子 27）", "Size: the same code, one run of each size (seed 27)"),
     ]
 
     def render(self) -> tuple[str, dict[str, str]]:
