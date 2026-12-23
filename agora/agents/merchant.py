@@ -1166,9 +1166,10 @@ class MerchantAgent(AgoraAgent):
         return ({"type": "card", "id": entry[1]["cardId"]}, entry[0]) if entry else (None, None)
 
     async def propose(self, did: str, url: str, token: str, offer: dict, *, intent_id: str | None = None,
-                      pitch: str = "", anyway: bool = False) -> bool:
+                      pitch: str = "", anyway: bool = False, public: str | None = None) -> bool:
         """Put one offer in front of one agent. Without grounds to approach it nothing is sent (it would be
-        turned away unread, and three such attempts end with being ignored); ``anyway`` is what a spammer does."""
+        turned away unread, and three such attempts end with being ignored); ``anyway`` is what a spammer does.
+        ``public``: with a price for this agent alone, the offer that everybody can have. It goes along, so that they see both."""
         grounds, evidence = self.grounds_for(did, intent_id)
         if grounds is None and not anyway:
             self.metrics.inc("not_approached_no_grounds")
@@ -1180,6 +1181,8 @@ class MerchantAgent(AgoraAgent):
         sig = {"type": "agora.proposal", "target": did, "offerId": offer["offerId"], "pitch": pitch[:240],
                "grounds": grounds}
         data = {"type": "agora.proposal", "offer": token, "proposal": sign_instruction(self.key, sig)}
+        if public is not None:
+            data["public"] = public
         if evidence is not None:
             data["grounds"] = evidence
         try:
@@ -1372,12 +1375,13 @@ class MerchantAgent(AgoraAgent):
             if d.action != "propose" or d.target not in by_id or not d.args.get("url"):
                 continue
             tok, p = by_id[d.target]
-            less = d.args.get("price")
+            less, public = d.args.get("price"), None
             if isinstance(less, (int, float)) and less < p["price"]["amount"]:
-                tok, p = self.private_offer(p, d.args["to"], float(less))
+                self.proposed.add((d.args["to"], p["offerId"]))            # (once for each price that everybody pays)
+                public, (tok, p) = tok, self.private_offer(p, d.args["to"], float(less))
                 self.metrics.inc("private_prices")
             jobs.append(self.propose(d.args["to"], d.args["url"], tok, p, intent_id=d.args.get("intentId"),
-                                     pitch=d.reason, anyway=bool(d.args.get("anyway"))))
+                                     pitch=d.reason, anyway=bool(d.args.get("anyway")), public=public))
             if d.args.get("intentId"):
                 self.answered_intents.add(d.args["intentId"])
         await asyncio.gather(*jobs)

@@ -98,6 +98,7 @@ def test_a_price_that_was_cut_while_the_first_offer_waited():
     """Both offers were sent; the person sees the one that holds, and the other does not count against the seller."""
     async def scenario(w):
         shop, alice = shop_of(w), w.person("alice", ["coffee"], funds=300.0)
+        shop.brain.news_only = False
         await w.up()
         await alice.share_card()
         await w.gossip()

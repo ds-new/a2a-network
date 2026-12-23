@@ -564,6 +564,7 @@ def test_a_seller_with_unsold_stock_marks_it_down_and_offers_it_again_instead_of
         assert shop.unsold_units("coffee") == 25
         await shop.ingest([await alice.share_card()])
         shop.brain.rng = Dice()                            # the brain would add a product line whenever it may
+        shop.brain.news_only = False
         assert not shop.overstocked("coffee")              # on sale since this minute: too early to say
         clock.get_clock().advance(24 * 3600)
         await shop.ingest([await alice.share_card()])

@@ -55,6 +55,7 @@ from ..protocol.schema import (
     PHYSICAL,
     REASONS,
     ProtocolError,
+    article,
     card_is_for,
     card_price_cap,
     checkout_hash,
@@ -492,8 +493,13 @@ class ConsumerAgent(AgoraAgent):
         producer, oid = offer["producer"], offer["offerId"]
         if producer == self.did:
             raise ProtocolError("an agent does not take proposals for its own offers")
-        if offer.get("for") not in (None, self.did):
-            raise ProtocolError("this price is for somebody else")
+        alone = "for" in offer
+        if alone:
+            public = verify_offer(data.get("public") or "")
+            if offer["for"] != self.did:
+                raise ProtocolError("this price is for somebody else")
+            if "for" in public or (public["producer"], public["offerId"]) != (producer, offer.get("insteadOf")) or article(public) != article(offer):
+                raise ProtocolError("a price for one comes with the offer that everybody can have")
         sig = self._addressed(data["proposal"], "agora.proposal", signer=producer)
         if sig.get("offerId") != oid:
             raise ProtocolError("proposal signed for a different offer")
@@ -515,7 +521,8 @@ class ConsumerAgent(AgoraAgent):
         turn = (producer, sig["grounds"]["id"] if source == "intent" else day)
         if self.daily[turn] >= self.profile.max_per_producer_per_day:
             return self._feedback_now(producer, oid, "rate-limit")
-        if oid in self.memory.decided or any(c.offer_id == oid for c in self.queue) or (source != "intent" and not self.memory.is_news(offer)):
+        if oid in self.memory.decided or any(c.offer_id == oid for c in self.queue) or (source != "intent" and not self.memory.is_news(offer)) \
+                or (alone and (public["price"]["amount"] <= offer["price"]["amount"] or self.store.current(offer) is not None)):       # ("for you alone", and nobody pays more)
             return self._feedback_now(producer, oid, "duplicate")
         if len(self.queue) >= self.max_queue or (
                 source == "cold" and len(self.queue) >= self.max_queue // 2 and self.is_stranger(producer, offer["price"]["amount"])):
@@ -526,7 +533,7 @@ class ConsumerAgent(AgoraAgent):
         self.daily[turn] += 1
         self.memory.no_deal.pop(oid, None)        # (it says it has it)
         self.memory.producers[producer]["proposed"] += 1
-        await self.ingest([data["offer"]])
+        await self.ingest([data["public"] if alone else data["offer"]])
         token, offer = self.store.offers.get(oid) or (data["offer"], offer)      # (the copy that is kept anyway, not one more)
         c = Candidate(oid, token, offer, source, in_network=producer in self.subscriptions,
                       meta={"from": producer, "pitch": str(sig.get("pitch", ""))[:240]})
@@ -813,8 +820,6 @@ class ConsumerAgent(AgoraAgent):
         """What was sent or recommended is an article, not a price: if its seller has put it on sale anew since, that
         is what our principal gets to see. (Whoever recommended it is still to be thanked for it.)"""
         cur = self.store.current(c.offer)
-        if cur is not None and c.offer.get("for") and cur[1]["price"]["amount"] >= c.offer["price"]["amount"]:
-            cur = None            # (what everybody can have now costs more than what we have been promised)
         return c if cur is None else replace(c, offer_id=cur[1]["offerId"], token=cur[0], offer=cur[1],
                                              meta={**c.meta, "sent_as": c.meta.get("sent_as", c.offer_id)})
 

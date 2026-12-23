@@ -116,10 +116,13 @@ def run(coro_fn):
 def test_producer_targets_by_interest_card_and_learns_from_feedback():
     async def scenario(w):
         shop, spam, alice, bob = w["shop"], w["spam"], w["alice"], w["bob"]
+        shop.capabilities["coffee"]["base_price"] = 45.0
         await shop.ingest([await alice.share_card()])   # alice's public card reaches the shop (as by gossip)
         assert await bob.share_card() is None            # bob is private: no card at all
         await shop.step()                                # decide what to make, then whom to approach
-        assert [c.offer["category"] for c in alice.queue] == ["coffee"] and bob.queue == []
+        (c,), (_, public) = alice.queue, shop.active_offer_tokens()[0]
+        assert public["price"]["amount"] == 45.0         # more than she wants to pay (40): so there is something to tell her
+        assert c.offer["for"] == alice.did and 17.25 < c.offer["price"]["amount"] < 40.0 and bob.queue == []
         await spam.step()                                # the spammer blasts everyone it can reach
         for c in (alice, bob):                           # nobody asked it for anything: it gets no further than the door
             assert c.metrics.counters["rejected_on_arrival_unsolicited"] == 1
@@ -168,10 +171,13 @@ def test_friend_forwarding_carries_referral_to_the_friend():
         bank, shop, alice, carol = w["bank"], w["shop"], w["alice"], w["carol"]
         assert await carol.accept_invite(alice.invite()) and carol.did in alice.friends and alice.did in carol.friends
         await carol.share_card()                     # carol's card goes to her friends, alice included
+        shop.capabilities["coffee"]["base_price"] = 45.0
         await shop.ingest([await alice.share_card()])
         await shop.step()
+        assert alice.queue[0].offer["for"] == alice.did          # a price for her alone ...
         report = await alice.step()                  # alice's principal likes and reposts the coffee
         assert report["forwards"] == 1 and [c.source for c in carol.queue] == ["friend"]
+        assert "for" not in carol.queue[0].offer and carol.queue[0].offer["price"]["amount"] == 45.0      # ... is not what is passed on
         carol.profile.add_need(text="need coffee", kind=PHYSICAL, category="coffee", max_price=40.0)
         report = await carol.step()
         (deal,) = [p for p in report["purchases"] if p["why"] == "need"]

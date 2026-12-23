@@ -619,9 +619,13 @@ class ObjectStore:
         return out
 
     def current(self, offer: dict) -> tuple[str, dict] | None:
-        """The offer its seller has put in the place of this one since (at another price, most of the time), if any."""
+        """The offer its seller has put in the place of this one since (at another price, most of the time), if any. A price for one
+        agent alone holds against that, as long as everybody else pays more."""
         cur = self._article.get(article(offer) or "")
-        return (cur.token, cur.payload) if cur is not None and (cur.issued, cur.key) > (offer["createdAt"], offer["offerId"]) else None
+        if cur is None:
+            return None
+        holds = cur.payload["price"]["amount"] > offer["price"]["amount"] if "for" in offer else (cur.issued, cur.key) <= (offer["createdAt"], offer["offerId"])
+        return None if holds else cur.entry
 
     def on_sale(self, offer_id: str) -> tuple[str, dict] | None:
         """The offer of this name; if it has been replaced, what is in its place."""

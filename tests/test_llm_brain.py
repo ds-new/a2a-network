@@ -76,6 +76,7 @@ def test_llm_brain_calls_a_skill_then_decides_and_is_validated():
         mock = MockLLM([first, second])
         alice.brain = llm_brain(mock)
         await shop.ingest([await alice.share_card()])
+        shop.brain.news_only = False
         await shop.step()
         await slip_in(alice, spam)
         await alice.step()
@@ -101,6 +102,7 @@ def test_llm_cannot_override_the_principals_hard_constraints():
         alice.profile.dislikes.add("electronics")          # the principal ruled electronics out
         alice.brain = llm_brain(MockLLM([obey_the_pitch]))
         await shop.ingest([await alice.share_card()])
+        shop.brain.news_only = False
         await shop.step()
         await slip_in(alice, spam)
         await alice.step()
@@ -116,6 +118,7 @@ def test_llm_brain_falls_back_to_rules_on_garbage():
         shop, alice = w["shop"], w["alice"]
         alice.brain = llm_brain(MockLLM([lambda m: "Sorry, I can't help with that."]))
         await shop.ingest([await alice.share_card()])
+        shop.brain.news_only = False
         await shop.step()
         report = await alice.step()
         assert report["decisions"]["accept"] == 1 and alice.metrics.counters["llm_fallbacks"] == 1
@@ -221,6 +224,7 @@ def test_a_garbled_answer_gets_one_more_chance_and_calls_have_a_budget():
         mock = MockLLM([lambda m: '{"decisions": [{"action":', good])
         alice.brain = llm_brain(mock)
         await shop.ingest([await alice.share_card()])
+        shop.brain.news_only = False
         await shop.step()
         await alice.step()
         assert len(mock.requests) == 2 and "nothing else" in mock.requests[1][-1]["content"]

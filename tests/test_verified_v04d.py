@@ -465,6 +465,7 @@ def test_once_a_day_is_once_a_day_after_a_restart_too():
         await w.gossip()
         for i in range(4):                                                  # marked down every hour, and restarted every hour
             await shop.publish(thing("beans", round(30.0 * 0.97 ** i, 2), title="beans"))
+            shop.brain.news_only = False
             await shop.step()
             again = type(shop)("roaster", port=shop.port, **w._sell(shop.capabilities), **w.kw)
             st.restore_seller(again, json.loads(json.dumps(st.snapshot_seller(shop), default=st._jsonable)))

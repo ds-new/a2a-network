@@ -1,0 +1,234 @@
+"""v0.5: a seller comes to somebody's door with something they do not know yet, or not at all.
+
+What everybody can have spreads by itself, and the agents of those who might want it look for it. What only the seller knows is how far
+it would go down for this one person, and that is what it comes with: a price for them alone, lower than what everybody pays, and never told to
+anybody else. (With what everybody can have it came before v0.5, and 60% of that was known already.)"""
+
+import json
+
+import pytest
+from test_hardening import shop_of
+from test_prosumer import run
+
+from agora import clock
+from agora.agents.merchant import Listing
+from agora.crypto import SignatureError
+from agora.mind.producer_brain import ProducerRuleBrain
+from agora.protocol.schema import INFORMATION, PHYSICAL, ProtocolError, make_offer, verify_offer
+from agora.protocol.store import ObjectStore
+from agora.ranking.pipeline import Candidate
+
+DAY = 86400.0
+
+
+@pytest.fixture(autouse=True)
+def virtual_time():
+    clock.set_clock(clock.VirtualClock())
+    yield
+    clock.set_clock(clock.Clock())
+
+
+def beans(price=45.0, cost=15.0, n=10, sku="b1", title="beans", **kw):
+    return Listing(sku=sku, kind=PHYSICAL, title=title, description=title, category="coffee", tags=["coffee"], list_price=price, cost=cost, inventory=n, ship_regions=["SG", "US"], **kw)
+
+
+def essay(price=6.0, sku="e1", category="travel"):
+    return Listing(sku=sku, kind=INFORMATION, title="three days in Lisbon", description="where to go", category=category, tags=[category], list_price=price, content="First, the tram. " * 5,
+                   teaser="where to go")
+
+
+async def at_the_door(w, *, most=40.0, price=45.0, cost=15.0, like="coffee", listing=None, **kw):
+    """A shop, and somebody whose card says what is the most they would pay. Neither finds the other by itself."""
+    shop, alice = shop_of(w), w.person("alice", [like], funds=300.0, browse=False)
+    alice.profile.price_max, alice.profile.info_price_max = {"coffee": most}, most
+    shop.capabilities.setdefault(like, {"kind": INFORMATION, "unit_cost": 0.0, "base_price": price})
+    await w.up()
+    await shop.ingest([await alice.share_card()])
+    await shop.publish(listing or beans(price, cost))
+    shop.make_listing = None
+    return shop, alice
+
+
+# ------------------------------------------------------------------------------------------------ when, and at what price
+
+
+@pytest.mark.parametrize("most, price, cost, asks", [
+    (40.0, 45.0, 15.0, 28.62),            # too dear for them, and there is room: halfway between 17.25 and 40
+    (40.0, 30.0, 15.0, None),             # everybody can have it for less than they would pay: nothing to tell
+    (16.0, 45.0, 15.0, None),             # not at a price that leaves something for the seller
+    (44.0, 45.0, 40.0, None),             # hardly cheaper than what everybody pays (and under cost plus margin)
+])
+def test_a_price_for_one_is_halfway_between_what_both_can_live_with(most, price, cost, asks):
+    async def scenario(w):
+        shop, alice = await at_the_door(w, most=most, price=price, cost=cost)
+        await shop.step()
+        got = [c.offer for c in alice.queue]
+        assert [o["price"]["amount"] for o in got] == ([] if asks is None else [asks])
+        assert shop.count("private_prices") == shop.count("proposals") == len(got)
+        for o in got:
+            assert o["for"] == alice.did and o["insteadOf"] == shop.active_offer_tokens()[0][1]["offerId"] and o["referral"]["bps"] == 0
+            assert o["expiresAt"] - o["createdAt"] <= 2 * DAY
+    run(scenario)
+
+
+def test_nobody_is_asked_twice_for_the_same_price_and_a_new_one_is_a_reason_to_come_back():
+    async def scenario(w):
+        shop, alice = await at_the_door(w)
+        for _ in range(5):
+            await shop.step()
+            clock.get_clock().advance(DAY / 2)
+            await shop.ingest([await alice.share_card()])
+        assert shop.count("proposals") == 1
+        await shop.publish(beans(42.0, 12.0))                    # it costs less now, everybody
+        await shop.step()
+        assert shop.count("proposals") == 2 and len(alice.queue) == 2
+    run(scenario)
+
+
+def test_information_is_cheaper_for_who_would_not_have_bought_it():
+    async def scenario(w):
+        shop, alice = await at_the_door(w, most=4.0, price=6.0, like="travel", listing=essay(6.0))
+        need = alice.profile.add_need(text="travel", kind=INFORMATION, category="travel", max_price=4.0)
+        await shop.step()
+        (c,) = alice.queue
+        assert c.offer["price"]["amount"] == 3.5 and "content" not in c.offer          # between half its price and what is the most for her
+        rep = await alice.step()
+        assert need.status == "satisfied" and rep["purchases"][0]["unitPrice"] == 3.5
+        assert shop.active_offer_tokens()[0][1]["price"]["amount"] == 6.0
+    run(scenario)
+
+
+def test_too_much_on_the_shelf_is_a_reason_to_go_lower_for_those_who_may_want_it():
+    async def scenario(w):
+        shop, alice = await at_the_door(w, most=60.0, price=30.0)
+        shop.brain.rng.seed(3)
+        await shop.step()
+        assert not alice.queue
+        shop.selling_since["coffee"] = clock.now()
+        clock.get_clock().advance(1.5 * DAY)
+        await shop.ingest([await alice.share_card()])
+        assert shop.overstocked("coffee")
+        shop.last_markdown["coffee"] = clock.now()               # (the price for everybody stays for now)
+        await shop.step()
+        (c,) = alice.queue
+        assert c.offer["price"]["amount"] == 27.0 and c.offer["for"] == alice.did
+    run(scenario)
+
+
+# ------------------------------------------------------------------------------------------------ it stays between the two
+
+
+def test_a_price_for_one_is_not_passed_on_and_not_kept_by_anybody():
+    async def scenario(w):
+        shop, alice = await at_the_door(w)
+        await shop.step()
+        token, public = alice.queue[0].token, shop.active_offer_tokens()[0][0]
+        for s in (ObjectStore(), alice.store, shop.store):
+            assert s.add(token) is None and all("for" not in p for _, p in s.offers.values())
+        assert not any(token in str(a.store.tokens()) for a in w.agents)
+        assert alice.store.offers[verify_offer(public)["offerId"]][1]["price"]["amount"] == 45.0         # what everybody pays came along
+    run(scenario)
+
+
+def test_nobody_else_can_use_it():
+    async def scenario(w):
+        shop, alice = await at_the_door(w)
+        bob = w.person("bob", ["coffee"], funds=300.0)
+        await bob.bootstrap([a.base_url for a in w.agents if a is not bob])
+        w.net.register(bob.base_url, bob.app)
+        await shop.step()
+        c = alice.queue[0]
+        bob.producer_urls[shop.did] = shop.rpc_url
+        deal = await bob.buy(Candidate(c.offer_id, c.token, c.offer, "search"), reservation=60.0)
+        assert deal["status"] == "rejected" and bob.count("bought") == 0
+        deal = await alice.buy(c, reservation=60.0)
+        assert deal["status"] == "completed" and deal["unitPrice"] <= c.offer["price"]["amount"] == 28.62
+        # it is not taken from somebody it is not for, either: bob gets it handed on as if it were for him
+        shop.proposed.clear()
+        with pytest.raises(Exception, match="somebody else"):
+            await shop_sends(shop, bob, c.token, c.offer, shop.active_offer_tokens()[0][0])
+    run(scenario)
+
+
+async def shop_sends(shop, to, token, offer, public=None):
+    """What a seller sends that does not keep to the rules: whatever comes back, as it is."""
+    from agora.protocol.records import sign_instruction  # noqa: PLC0415
+    sig = {"type": "agora.proposal", "target": to.did, "offerId": offer["offerId"], "pitch": "", "grounds": {"type": "follow"}}
+    data = {"type": "agora.proposal", "offer": token, "proposal": sign_instruction(shop.key, sig), **({"public": public} if public else {})}
+    return await to.on_proposal(None, data, None)
+
+
+def private(shop, to, price, public, **kw):
+    lst = shop.listings[public["sku"]]
+    return make_offer(shop.key, producer_url=shop.rpc_url, kind=PHYSICAL, title=kw.pop("title", lst.title), description=lst.description, category="coffee", tags=lst.tags, price=price, inventory=5,
+                      ship_regions=lst.ship_regions, ship_days=3, sku=lst.sku, for_agent=to.did, instead_of=public["offerId"], **kw)
+
+
+def test_a_price_for_one_comes_with_what_everybody_pays_and_is_lower():
+    async def scenario(w):
+        shop, alice = await at_the_door(w)
+        alice.subscriptions[shop.did] = shop.rpc_url
+        public_token, public = shop.active_offer_tokens()[0]
+        cheap, o = private(shop, alice, 30.0, public)
+        for wrong in (None, "x.y.z", cheap):
+            with pytest.raises((ProtocolError, SignatureError)):
+                await shop_sends(shop, alice, cheap, o, wrong)
+        other, _ = make_offer(shop.key, producer_url=shop.rpc_url, kind=PHYSICAL, title="tea", description="tea", category="coffee", price=99.0, inventory=1, ship_regions=["SG"], sku="t")
+        with pytest.raises(ProtocolError, match="everybody can have"):
+            await shop_sends(shop, alice, cheap, o, other)
+        with pytest.raises(ProtocolError, match="everybody can have"):
+            await shop_sends(shop, alice, *private(shop, alice, 30.0, public, title="other beans"), public_token)
+        dear, d = private(shop, alice, 45.0, public)                     # "only for you": what everybody pays
+        await shop_sends(shop, alice, dear, d, public_token)
+        assert alice.queue == [] and alice.count("rejected_on_arrival_duplicate") == 1
+        await shop_sends(shop, alice, cheap, o, public_token)
+        assert [c.offer["price"]["amount"] for c in alice.queue] == [30.0]
+        await shop.publish(beans(29.0, 12.0))                            # everybody can have it for less now
+        await alice.ingest([shop.active_offer_tokens()[0][0]])
+        now = alice.as_on_sale_now(alice.queue[0])
+        assert now.offer["price"]["amount"] == 29.0 and "for" not in now.offer
+        await shop.publish(beans(50.0, 12.0))                            # ... and now for more: what was said to her holds
+        await alice.ingest([shop.active_offer_tokens()[0][0]])
+        assert alice.as_on_sale_now(alice.queue[0]).offer["price"]["amount"] == 30.0
+    run(scenario)
+
+
+def test_what_was_promised_to_one_holds_for_two_days_and_across_a_restart():
+    async def scenario(w):
+        from agora.node import store as st  # noqa: PLC0415
+        shop, alice = await at_the_door(w)
+        await shop.step()
+        c = alice.queue[0]
+        again = type(shop)(shop.name, port=shop.port, **w._sell(shop.capabilities), **w.kw)
+        st.restore_seller(again, json.loads(json.dumps(st.snapshot_seller(shop), default=st._jsonable)))
+        w.net.register(again.base_url, again.app)
+        clock.get_clock().advance(1.9 * DAY)
+        deal = await alice.buy(c, reservation=60.0)
+        assert deal["status"] == "completed" and deal["unitPrice"] <= 28.62
+        clock.get_clock().advance(0.2 * DAY)
+        deal = await alice.buy(c, reservation=60.0)
+        assert deal["status"] != "completed"
+    run(scenario)
+
+
+# ------------------------------------------------------------------------------------------------ and everything else
+
+
+def test_an_answer_to_a_request_is_news_at_any_price():
+    async def scenario(w):
+        shop, alice = await at_the_door(w, most=40.0, price=30.0)
+        need = alice.profile.add_need(text="coffee beans", kind=PHYSICAL, category="coffee", max_price=40.0)
+        await shop.ingest([await alice.publish_intent(need)])
+        await shop.step()
+        assert [(c.source, c.offer["price"]["amount"], "for" in c.offer) for c in alice.queue] == [("intent", 30.0, False)]
+    run(scenario)
+
+
+def test_a_seller_can_still_be_told_to_come_with_everything():
+    async def scenario(w):
+        shop, alice = await at_the_door(w, most=60.0, price=30.0)
+        shop.brain = ProducerRuleBrain(seed=1)
+        shop.brain.news_only = False
+        await shop.step()
+        assert [c.offer["price"]["amount"] for c in alice.queue] == [30.0] and "for" not in alice.queue[0].offer
+    run(scenario)

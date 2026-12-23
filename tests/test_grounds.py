@@ -219,6 +219,7 @@ def test_the_seller_reads_no_attention_left_as_come_back_later():
         alice.profile.attention_per_tick, alice.brain.hold_ticks = 1, 0     # nothing waits for a better moment
         await w.up()
         for s in (shop, rival):
+            s.brain.news_only = False                        # (they come with what everybody can have)
             await s.ingest([await alice.share_card()])
             s.tick_no = 1
             tok = await s.produce("coffee")

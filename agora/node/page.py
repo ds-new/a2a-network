@@ -256,6 +256,7 @@ def buyers_view(b: ConsumerAgent, node) -> dict:
                "producer": o["producer"], "producerName": names.get(o["producer"], ""), "source": w["source"], "pitch": w["pitch"],
                "from": w.get("from"), "why": why(o, w), "caution": w["visibility"] != "ALLOW", "at": w["at"],
                "quantity": wanted.get(w.get("need"), 1),             # how many the button buys
+               **({"forYouAlone": True, "othersPay": (b.store.on_sale(o.get("insteadOf", "")) or (None, {"price": {"amount": None}}))[1]["price"]["amount"]} if o.get("for") else {}),
                "expired": o["expiresAt"] < now, "trust": b.trust_view(o["producer"])}
         if o["kind"] == INFORMATION and not o["price"]["amount"]:
             out["content"] = o.get("content")
