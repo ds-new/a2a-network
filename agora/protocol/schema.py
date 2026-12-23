@@ -159,6 +159,7 @@ def check_offer(p: dict) -> dict:
                or not _validity_ok(p, "createdAt", "expiresAt", "offer")
                or not is_text(p.get("producerUrl"), 500) or not is_text(p.get("category"), 80)
                or not is_text(p.get("title"), 300) or not is_text(p.get("description"), 20_000, empty=True)
+               or ("for" in p and not is_text(p["for"], 200)) or ("insteadOf" in p and not is_text(p["insteadOf"], 100))
                or not is_texts(p.get("tags"), 30, 80) or ("sku" in p and not is_text(p["sku"], 200))
                or (p["kind"] == PHYSICAL and not is_texts(p["shipping"]["regions"], 300, 80))
                or (p["kind"] == INFORMATION and price["amount"] > 0 and not is_text(p.get("contentHash"), 100))
@@ -261,6 +262,8 @@ def make_offer(
     min_quantity: int = 1,
     about: dict | None = None,
     trade: bool = False,
+    for_agent: str | None = None,
+    instead_of: str | None = None,
 ) -> tuple[str, dict]:
     if kind not in (PHYSICAL, INFORMATION):
         raise ProtocolError(f"unknown kind {kind!r}")
@@ -301,6 +304,10 @@ def make_offer(
             payload["content"] = content if content is not None else description
     if reply_to:
         payload["replyTo"] = reply_to
+    if for_agent:        # a price for one agent: nobody else can use it, so it is not passed on
+        payload["for"] = for_agent
+        if instead_of:
+            payload["insteadOf"] = instead_of        # (the offer everybody can have)
     token = make_signed("offer", payload, key, "offerId")
     return token, verify_offer(token)
 
@@ -310,7 +317,7 @@ def verify_offer(token: str) -> dict:
 
 
 # what may change about an article while it stays the same article: its price, how much there is, for how long, on what terms
-TERMS = frozenset({"offerId", "price", "inventory", "createdAt", "expiresAt", "referral", "producerUrl"})
+TERMS = frozenset({"offerId", "price", "inventory", "createdAt", "expiresAt", "referral", "producerUrl", "for", "insteadOf"})
 _articles: dict[str, str | None] = {}
 
 

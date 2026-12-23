@@ -251,6 +251,34 @@ class MerchantAgent(AgoraAgent):
         old = self.input_cost.get(category)     # a moving average, so one cheap or dear lot does not make the price of the goods jump
         self.input_cost[category] = price if old is None else round(0.5 * old + 0.5 * price, 2)
 
+    def private_price(self, offer: dict, buyer: dict) -> float:
+        """At what price would this be news for a buyer (as its card or its request describes it)? What everybody can have for less than
+        they are willing to pay, their agent knows already. But if it costs more than that, and we can do it for what they are willing to pay;
+        or if there is more of it on our shelf than there should be: then there is something to tell them. Never more than everybody pays."""
+        price, most = offer["price"]["amount"], (buyer.get("priceMax") or {}).get(offer["kind"])
+        listing = self.listings.get(self.sku_of_offer.get(offer["offerId"], ""))
+        if listing is None or listing.kind != PHYSICAL or most is None or listing.min_quantity > 1:
+            return price
+        if price > most:
+            less = round(0.97 * most, 2)
+        elif self.overstocked(listing.category):
+            less = round(max(0.9 * price, self.floor_price(listing)), 2)
+        else:
+            return price
+        return less if self.floor_price(listing) <= less <= CHEAPER * price else price
+
+    def private_offer(self, offer: dict, to: str, price: float) -> tuple[str, dict]:
+        """The same article at a price that is for one agent and two days, and stays between the two."""
+        lst = self.listings[self.sku_of_offer[offer["offerId"]]]
+        token, mine = make_offer(
+            self.key, producer_url=self.rpc_url, kind=lst.kind, title=lst.title, description=lst.description, category=lst.category, tags=lst.tags, price=price,
+            inventory=lst.inventory, ship_regions=lst.ship_regions or None, ship_days=3, referral_bps=0, ttl_hours=48.0, sku=lst.sku, min_quantity=lst.min_quantity,
+            trade=bool(offer.get("trade")), for_agent=to, instead_of=offer["offerId"])
+        self.sku_of_offer[mine["offerId"]] = lst.sku
+        if self.on_publish:
+            self.on_publish(mine["offerId"], mine, lst)
+        return token, mine
+
     async def renew_offers(self, before_s: float = 12 * 3600.0) -> int:
         """Goods still on the shelf when their offer is about to run out are offered again, at today's price.
         (An offer is valid for a week; before v0.4 stock that had not sold by then could not be bought any more.)"""
@@ -573,6 +601,8 @@ class MerchantAgent(AgoraAgent):
             # who sold it all the same could not deliver, and every such order would be a refund on its record
             raise ProtocolError("this offer has been replaced by one that says something else")
         listing = self.listings[sku]
+        if offer.get("for") not in (None, buyer):
+            raise ProtocolError("this price is for somebody else")
         if listing.kind == INFORMATION and listing.list_price <= 0:
             await handle.reject(reply({"type": "agora.error", "error": "free: the content is in the offer"}))
             return None
@@ -622,8 +652,9 @@ class MerchantAgent(AgoraAgent):
             return None
         # the last price is the floor plus a margin only this agent knows: a buyer (or a competitor posing
         # as one) that bargains to the end does not learn the seller's cost
-        floor = min(listing.list_price, round(self.floor_price(listing) * (1 + self.rng.uniform(0.0, 0.04)), 2))
-        policy = SellerPolicy(list_price=listing.list_price, floor_price=floor,
+        asks = min(listing.list_price, offer["price"]["amount"]) if offer.get("for") else listing.list_price
+        floor = min(asks, round(self.floor_price(listing) * (1 + self.rng.uniform(0.0, 0.04)), 2))
+        policy = SellerPolicy(list_price=asks, floor_price=floor,
                               max_rounds=4, beta=0.8 if listing.inventory < 10 else 1.3)
         neg = {"offer": offer, "listing": listing, "buyer": buyer, "qty": qty, "region": region,
                "chain": chain, "escrow": escrow, "policy": policy, "round": 0, "at": clock.now(), "accepted": None}
@@ -1009,9 +1040,8 @@ class MerchantAgent(AgoraAgent):
                 for o in orders:
                     try:
                         claimed += await self._follow_up(escrow, o, silent)
-                    except Exception as exc:  # noqa: BLE001  this one next tick, and the others now
-                        if NO_WORD in str(exc):
-                            silent.add(self._carrier_of(o.get("escrowId")))
+                    except Exception:  # noqa: BLE001  this one next tick, and the others now
+                        continue
         return claimed
 
     def _carrier_of(self, eid: str | None) -> str | None:
@@ -1034,9 +1064,10 @@ class MerchantAgent(AgoraAgent):
             u["claimableAt"] = o["claimableAt"]      # the buyer is sending it back: the escrow waits for the parcel
         elif status == "funded" and clock.now() >= u["claimableAt"] and (not silent or self._carrier_of(eid) not in silent):
             instr = sign_instruction(self.key, {"type": "agora.claim", "escrowId": eid})
-            st = self.status_data(await self.send(escrow.rpc_url, {"type": "agora.escrow.claim", "instruction": instr}),
-                                  "agora.settlement")
-            if st:   # (refused, it is asked about again next tick: the reason may pass, or it is settled by then)
+            st = self.status_data(await self.send(escrow.rpc_url, {"type": "agora.escrow.claim", "instruction": instr})) or {}
+            if NO_WORD in str(st.get("error")):
+                silent.add(self._carrier_of(eid))
+            if st.get("type") == "agora.settlement":   # (refused, it is asked about again next tick: the reason may pass, or it is settled by then)
                 await self._close_order(eid, st["settlement"])
                 if jws_decode_unverified(st["settlement"])[1].get("status") != "released":
                     return 0                 # (the parcel had come back: there is nothing to claim)
@@ -1106,11 +1137,11 @@ class MerchantAgent(AgoraAgent):
         come back tomorrow, not to come back three times today."""
         return clock.now() - self.approached.get((did, str(offer.get("sku"))), (-math.inf, 0.0))[0] < 86400.0
 
-    def too_much_for(self, did: str, offer: dict) -> bool:
+    def too_much_for(self, did: str, offer: dict, price: float | None = None) -> bool:
         """It has told us in the last week that this much is more than its principal wants to pay for such a thing. Something
         clearly cheaper is a reason to come back, and so is a card of theirs from after that which allows for more; the same
         again is not, and it is held against us."""
-        return offer["price"]["amount"] > CHEAPER * self._too_dear(did, offer["kind"], offer["category"])
+        return (offer["price"]["amount"] if price is None else price) > CHEAPER * self._too_dear(did, offer["kind"], offer["category"])
 
     def _too_dear(self, did: str, kind: str, category: str) -> float:
         """The lowest price that they have said is too much, as far as that still stands."""
@@ -1338,6 +1369,10 @@ class MerchantAgent(AgoraAgent):
             if d.action != "propose" or d.target not in by_id or not d.args.get("url"):
                 continue
             tok, p = by_id[d.target]
+            less = d.args.get("price")
+            if isinstance(less, (int, float)) and less < p["price"]["amount"]:
+                tok, p = self.private_offer(p, d.args["to"], float(less))
+                self.metrics.inc("private_prices")
             jobs.append(self.propose(d.args["to"], d.args["url"], tok, p, intent_id=d.args.get("intentId"),
                                      pitch=d.reason, anyway=bool(d.args.get("anyway"))))
             if d.args.get("intentId"):

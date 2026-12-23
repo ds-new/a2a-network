@@ -185,6 +185,7 @@ class SimConfig:
     trajectories: str = ""        # file for what the models saw, decided and got for it (agora/mind/trajectory.py)
     producer_learning: bool = True  # False: producers target from interest cards only, ignoring feedback
     seller_push: bool = True      # False: nobody approaches anybody; sellers publish and answer only
+    news_only: bool = True        # False: they also come with what everybody can have (as before v0.5)
     publish: bool = True          # False: offers and supply cards are not passed on: a seller shows them to who asks, and whom it approaches
     buyer_pull: bool = True       # False: nobody goes looking; buyers only react to what reaches them
     browse: bool = True           # False: they look only for what was asked for, and not for what might please
@@ -576,7 +577,8 @@ class World:
 
     def _producer_brain(self, name: str = "", **kw):
         brain = make_producer_brain(**(self._thinks(name) if name else {"llm": False}), learn=self.cfg.producer_learning, **kw)
-        getattr(brain, "fallback", brain).push = self.cfg.seller_push
+        rules = getattr(brain, "fallback", brain)
+        rules.push, rules.news_only = self.cfg.seller_push, self.cfg.news_only
         return brain
 
     def _add_seller(self, agent: AgoraAgent, face: MerchantAgent, meta: dict) -> None:
@@ -953,9 +955,9 @@ class World:
 
     def _register_truth(self, offer_id: str, offer: dict, listing: Listing) -> None:
         self.truth[offer_id] = listing
-        if self.cfg.words and listing.spec is not None and listing.honest:
+        if self.cfg.words and listing.spec is not None and listing.honest and "for" not in offer:
             self.on_offer.append((clock.now(), offer["price"]["amount"], offer, listing.spec))
-        if getattr(self, "platform", None) is not None and not offer.get("trade"):   # listed the moment it exists
+        if getattr(self, "platform", None) is not None and not offer.get("trade") and "for" not in offer:   # listed the moment it exists
             for m in self.sellers:
                 if m.did == offer["producer"]:
                     self.platform.store.add(m.offer_of_sku[listing.sku][0])
@@ -1481,7 +1483,8 @@ class World:
             "objects_held_by_role": {r: round(statistics.fmean(sum(a.store._count.values()) for a in xs), 1)
                                      for r, xs in sorted(per_role.items())},
             "peers": spread([len(a.peers) for a in here]),
-            "gossip_objects_received_per_agent": round(sum(a.count("gossip_objects_received") for a in self.agents) / self.cfg.agents, 1),
+            "topics_shared": {k: sum(1 for a in self.agents for x in a.store.shares.values() if x == k) for k in sorted({x for a in self.agents for x in a.store.shares.values()})},
+                "gossip_objects_received_per_agent": round(sum(a.count("gossip_objects_received") for a in self.agents) / self.cfg.agents, 1),
         }
 
     # ---- sections added in v0.3 ------------------------------------------------

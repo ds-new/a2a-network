@@ -299,7 +299,7 @@ class ObjectStore:
 
     def _insert(self, o: Parsed) -> bool:
         now = clock.now()
-        if o.issued > now + 300 or o.name in self._objects:
+        if o.issued > now + 300 or o.name in self._objects or "for" in o.payload:      # (a price for one agent is between two)
             return False
         what = article(o.payload) if o.kind == "offer" else None
         if what is not None:

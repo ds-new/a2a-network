@@ -6,7 +6,9 @@ ProducerRuleBrain decides from demand, not from a broadcast list:
                    how many open intents exist) and how much of it: what sold lately and
                    what is asked for, not what might sell; how to reprice from feedback;
                    and, when goods do not sell, to mark them down and offer them again;
-  phase "target":  which consumer agents to approach with each live offer,
+  phase "target":  which consumer agents to approach with which offer, if there is something
+                   to tell them that they do not know yet: an answer to their request, a price
+                   for them alone, anything new to those who follow this seller (``news_only``);
                    sampling P(accept) per (consumer, category) from a Beta posterior
                    seeded by the weight on their interest card and updated by their
                    signed accept/reject feedback. SimClusters (x_audience) can add
@@ -30,6 +32,7 @@ class ProducerRuleBrain:
         self.send_budget, self.min_p, self.learn = send_budget, min_p, learn  # learn=False: ablation, cards only
         self.make = make  # False: never decides to produce (a reviewer writes when a sample arrives, not on a cadence)
         self.push = True  # False: ablation "no active selling": publishes and answers, never approaches anyone
+        self.news_only = True      # False: also with what everybody can have (as before v0.5)
         self.rng = random.Random(seed)
 
     async def decide(self, agent, obs: dict) -> list[Decision]:
@@ -112,27 +115,31 @@ class ProducerRuleBrain:
                     continue
                 if offer.get("about") and offer["about"]["producer"] == did:
                     continue  # a test report is not pitched to the producer it rates
-                if a["source"] != "intent" and (agent.leave_alone(did) or agent.sent_lately(did, offer) or agent.too_much_for(did, offer)):
+                price = agent.private_price(offer, a) if self.news_only else offer["price"]["amount"]
+                if self.news_only and a["source"] == "card" and price == offer["price"]["amount"]:
+                    continue           # their agent has it from the network, or can look it up: that is no reason to ring the bell
+                if a["source"] != "intent" and (agent.leave_alone(did) or agent.sent_lately(did, offer) or agent.too_much_for(did, offer, price)):
                     continue
                 st = agent.consumer_stats[(did, cat)] if self.learn else {"accept": 0, "reject": 0}
                 w = float(a["weight"])
                 p = self.rng.betavariate(1 + 2 * w + st["accept"], 1 + 2 * (1 - w) + st["reject"])
                 ceiling = (a.get("priceMax") or {}).get(offer["kind"])
-                if ceiling is not None and offer["price"]["amount"] > 1.1 * ceiling:
+                if ceiling is not None and price > 1.1 * ceiling:
                     p *= 0.3
                 if a["source"] == "intent":
                     p += 0.5
                 p += 0.2 * boost.get(did, 0.0)
-                scored.append((p, did, a, offer))
+                scored.append((p, did, a, offer, price))
         scored.sort(key=lambda x: -x[0])
         out, this_tick = [], set()
-        for p, did, a, offer in scored:
+        for p, did, a, offer, price in scored:
             if len(out) >= self.send_budget or p < self.min_p:
                 break
             if did in this_tick:
                 continue
             this_tick.add(did)
-            out.append(Decision("propose", offer["offerId"], {"to": did, "url": a["url"], "intentId": a.get("intentId")},
+            less = {"price": price} if price < offer["price"]["amount"] else {}
+            out.append(Decision("propose", offer["offerId"], {"to": did, "url": a["url"], "intentId": a.get("intentId"), **less},
                                 reason=f"est. P(accept) {p:.2f} (card weight {a['weight']}, source {a['source']})"))
         return out
 

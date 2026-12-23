@@ -48,7 +48,7 @@ Handler = Callable[[RequestContext, dict, TaskHandle], Awaitable[dict | None]]
 EVERYTHING = None          # as a set of topics: all of them
 MAX_OBJECTS = 400          # objects taken from one gossip message
 MAX_HINTS = 2_000          # agents heard of and not contacted yet
-ENOUGH_HINTS = 60          # with so many of them, nobody need tell us of more
+KNOWS_ENOUGH = 60          # agents known or heard of: with so many, others need not tell us of more with every exchange
 
 
 @dataclass(slots=True)
@@ -61,6 +61,7 @@ class Peer:
     topics: frozenset | None = frozenset()   # what it said it carries (None: everything)
     pinned: bool = False                     # a service or someone the principal named: never dropped
     fails: int = 0                           # times in a row it could not be reached
+    meets: bool = False                      # it has said that it would like to be told of other agents
     machine: str = ""                        # where its card was when we read it (it stays that: later answers can come from anywhere)
 
     def overlap(self, topics: set[str] | None) -> int:
@@ -453,8 +454,9 @@ class AgoraAgent:
 
     def _gossip(self, type_: str, theirs: frozenset | None, introduce: bool = True) -> dict:
         have = self.store.holdings(self.topics(), self.own_kinds())
+        enough = len(self.peers) + len(self.hints) >= KNOWS_ENOUGH and self.net_rng.random() < 0.9      # (now and then all the same: there are new ones)
         return {"type": type_, "from": self.did, "base": self.base_url, "want": self._want(), "sieve": sieve(have, self.net_rng.getrandbits(32)), "packs": 1,
-                **({"peers": self.introductions(theirs)} if introduce else {}), **({"meets": False} if len(self.hints) >= ENOUGH_HINTS else {})}
+                **({"peers": self.introductions(theirs)} if introduce else {}), **({"meets": False} if enough else {})}
 
     @staticmethod
     def _objects(tokens: list[str], said: dict) -> dict:
@@ -659,12 +661,12 @@ class AgoraAgent:
             return 0
 
     async def _compare_notes(self, peer: Peer) -> int:
-        d = self.status_data(await self.send(peer.rpc_url, self._gossip("agora.gossip", peer.topics)), "agora.gossip.reply")
+        d = self.status_data(await self.send(peer.rpc_url, self._gossip("agora.gossip", peer.topics, introduce=peer.meets)), "agora.gossip.reply")
         if d is None:
             raise ProtocolError("no gossip reply")
         want = d.get("want")
         topics, kinds = read_want(want)
-        peer.topics, peer.fails = topics, 0
+        peer.topics, peer.fails, peer.meets = topics, 0, d.get("meets") is not False
         for t in topics or ():
             self._hear_of_topic(t)
         refused = self.store.refused

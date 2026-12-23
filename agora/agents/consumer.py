@@ -492,6 +492,8 @@ class ConsumerAgent(AgoraAgent):
         producer, oid = offer["producer"], offer["offerId"]
         if producer == self.did:
             raise ProtocolError("an agent does not take proposals for its own offers")
+        if offer.get("for") not in (None, self.did):
+            raise ProtocolError("this price is for somebody else")
         sig = self._addressed(data["proposal"], "agora.proposal", signer=producer)
         if sig.get("offerId") != oid:
             raise ProtocolError("proposal signed for a different offer")
@@ -733,7 +735,13 @@ class ConsumerAgent(AgoraAgent):
             self.metrics.inc("forwards_at_depth_limit")
             return 0
         # (a chain is about the offer it began with, also when the article has got another price since)
-        token = make_endorsement(self.key, offer_token=endorsement_chain(parent)["offerToken"] if parent else it.token, parent=parent)
+        what = it.token
+        if it.offer.get("for"):            # (a price for us alone is of no use to them: they get to see what everybody can have)
+            public = self.store.on_sale(str(it.offer.get("insteadOf")))
+            if public is None:
+                return 0
+            what = public[0]
+        token = make_endorsement(self.key, offer_token=endorsement_chain(parent)["offerToken"] if parent else what, parent=parent)
         eid = verify_endorsement(token)["endorsementId"]
         await self.ingest([token])
         note = f"you list {cat} among your interests"
@@ -805,6 +813,8 @@ class ConsumerAgent(AgoraAgent):
         """What was sent or recommended is an article, not a price: if its seller has put it on sale anew since, that
         is what our principal gets to see. (Whoever recommended it is still to be thanked for it.)"""
         cur = self.store.current(c.offer)
+        if cur is not None and c.offer.get("for") and cur[1]["price"]["amount"] >= c.offer["price"]["amount"]:
+            cur = None            # (what everybody can have now costs more than what we have been promised)
         return c if cur is None else replace(c, offer_id=cur[1]["offerId"], token=cur[0], offer=cur[1],
                                              meta={**c.meta, "sent_as": c.meta.get("sent_as", c.offer_id)})
 
