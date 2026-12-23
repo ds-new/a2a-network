@@ -362,12 +362,12 @@ def test_what_an_agent_asks_for_it_keeps_whoevers_it_is_and_however_full_the_she
     ours = [n for n in (f"x{i}" for i in range(2000)) if not lot_of(KeyPair.from_seed(n).did) & 7]
     wish = offer(strange[0], title="the one", ttl=24 * 9)
     assert s.add(wish) is None and s.count("offer") == 0                                             # it comes by: not in our share
-    assert s.add(wish, asked=True) is not None and s.count("offer") == 1                             # it was asked for (and had been turned away before)
+    assert s.add(wish, asked="coffee") is not None and s.count("offer") == 1                             # it was asked for (and had been turned away before)
     clock.get_clock().advance(10)
     s.add_many([offer(n) for n in ours[:200]])
     assert s.count("offer") == 41 and s.floors                                                      # the shelf is full, and it is still there
     mine = offer(ours[0], title="asked for, and ours anyway", ttl=24 * 9)
-    assert s.add(mine, asked=True) is not None
+    assert s.add(mine, asked="coffee") is not None
     clock.get_clock().advance(KEEPS_ASKED_S + 1)
     s.gc()
     assert s._asked == {} and s.offers_by_producer.keys() == {KeyPair.from_seed(ours[0]).did}          # two days later there is no more reason for the one, and still one for the other
@@ -380,7 +380,7 @@ def test_what_was_asked_for_has_its_limit():
     s = ObjectStore()
     s.per_topic["offer"], s.shares[COFFEE] = 40, SMALLEST_SHARE
     for i in range(MOST_ASKED + 150):
-        s.add(offer(f"n{i}"), asked=True)
+        s.add(offer(f"n{i}"), asked="coffee")
     assert len(s._asked) == MOST_ASKED and s.count("offer") <= MOST_ASKED + 40
 
 
@@ -433,7 +433,7 @@ def test_what_is_brought_to_the_door_is_taken_whoever_brings_it_but_crowds_nothi
         shop, alice = shop_of(w), w.person("alice", ["coffee"], funds=300.0, browse=False)
         await w.up()
         wish = offer("somebody", title="the one", ttl=24 * 9)
-        await alice.ingest([wish], asked=True)
+        await alice.ingest([wish], asked="coffee")
         s = shop.store
         s.lot, s.shares["coffee", "buyers"] = lot_of(alice.did) + 1, 1
         ask = make_intent(alice.key, consumer_url=alice.rpc_url, text="beans", kind="physical", category="coffee", max_price=20.0, region="SG")
@@ -483,7 +483,7 @@ def test_whatever_happens_to_a_store_its_counts_are_right(seed, monkeypatch):
                         else make_intent(KeyPair.from_seed(who), consumer_url="http://x/a2a", text="x", kind="physical", category=cat, max_price=9.0, region="SG", ttl_hours=r.choice([2, 48])) if what == 2
                         else offer(who, cat, title=f"x{r.randrange(3)}", ttl=r.choice([1, 24, 200]), **thing))
         token, how = r.choice(made[-1:] + made[-30:]), r.random()
-        s.add(token, whoever=how < 0.4, asked=how < 0.2)
+        s.add(token, whoever=how < 0.4, asked="coffee" if how < 0.2 else None)
         if r.random() < 0.1:
             known ^= {KeyPair.from_seed(r.choice(names_)).did}
         if r.random() < 0.15:
@@ -505,12 +505,12 @@ def test_something_that_was_here_before_is_counted_once():
     wish = offer(other, ttl=24 * 30)
     s.add(offer(ours[-1], ttl=24 * 30))
     for _ in range(2):                                    # asked for, let go again after two days, asked for once more
-        assert s.add(wish, asked=True) is not None
+        assert s.add(wish, asked="coffee") is not None
         recount(s)
         clock.get_clock().advance(KEEPS_ASKED_S + 1)
         s.gc()
         recount(s)
-    s.add(wish, asked=True)
+    s.add(wish, asked="coffee")
     for n in ours[:12]:                                   # the shelf fills up
         clock.get_clock().advance(1)
         s.add(offer(n, ttl=24 * 30))
@@ -524,7 +524,7 @@ def test_what_is_let_go_finds_its_place_on_a_full_shelf_or_none():
         s.per_topic["offer"] = 5
         for i in range(2):
             clock.get_clock().advance(1)
-            s.add(offer(f"asked{i}", ttl=24 * 30), asked=True)
+            s.add(offer(f"asked{i}", ttl=24 * 30), asked="coffee")
         for i in range(new):
             clock.get_clock().advance(1)
             s.add(offer(f"new{i}", ttl=24 * 30))

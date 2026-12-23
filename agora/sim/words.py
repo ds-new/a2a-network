@@ -360,7 +360,7 @@ def table(results: dict[str, list[dict]]) -> str:
 
 
 async def compare(cases: int, client: LLMClient | None = None, decides: bool = False, **kw) -> dict[str, list[dict]]:
-    out = {"rules: category and price": await run(cases, **kw), "rules: only with every word, else ask": await run(cases, exact_words=True, **kw)}
+    out = {"rules: category and price": await run(cases, **kw), "rules: what is called just that, else ask": await run(cases, exact_words=True, **kw)}
     if client is not None:
         out[f"{client.cfg['model']} {'decides' if decides else 'reads'}"] = await run(cases, client=client, decides=decides, **kw)
     return out

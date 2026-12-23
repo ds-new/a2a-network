@@ -6,7 +6,7 @@ are those of agora/sim/words.py), and a person who gets something else sends it 
 money and time, and it costs the sellers their record, though they did nothing wrong.
 
     python -m agora.sim.run --words                      # agents that go by category and price
-    python -m agora.sim.run --words --exact-words        # ... that buy only what has the words, and ask about the rest (what a node does)
+    python -m agora.sim.run --words --exact-words        # ... that buy only what is called just that, and ask about what comes closest (what a node does)
     python -m agora.sim.run --words --llm                # ... that have a model that reads (agora/mind/reading.py)
     python -m agora.sim.run --words --stand-in           # ... the same with a stand-in for it, which errs as often as a real one was measured to
 """

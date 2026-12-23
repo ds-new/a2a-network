@@ -4,7 +4,7 @@
 # Run:  python -m agora.node --config examples/localnet/alice.toml
 # Add a need while it runs (token is in state/alice/local_token, URL in state/alice/local.json):
 #   curl -H "Authorization: Bearer $(cat state/alice/local_token)" -X POST \
-#        -d '{"text":"need oolong tea","kind":"physical","category":"tea","max_price":22}' <local>/local/need
+#        -d '{"text":"oolong tea leaves","kind":"physical","category":"tea","max_price":22}' <local>/local/need
 
 [agent]
 name = "alice"
@@ -30,7 +30,7 @@ info_price_max = 6.0         # most for one piece of paid information when brows
 attention_per_tick = 4       # items the principal is willing to look at per tick
 
 [[buy.need]]                 # needs from the config are added at the first start only
-text = "need single-origin espresso beans"
+text = "single-origin espresso beans"   # what is called exactly that is bought; anything else that comes close is shown to her
 kind = "physical"
 category = "coffee"
 max_price = 35.0             # per unit

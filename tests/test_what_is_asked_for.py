@@ -225,7 +225,7 @@ def test_from_the_page_something_new_can_be_put_on_offer_also_for_somebody_who_a
             assert s["wanted"] == [] and "Left-handed grinder" in [o["title"] for o in s["offers"]]
             assert seller.count("proposals") == 1
             lst = next(x for x in seller.listings.values() if x.title == "Left-handed grinder")
-            assert seller.floor_price(lst) == 30.0 and lst.ship_regions
+            assert lst.least == 30.0 < seller.lowest_price(lst) <= 31.8 and lst.ship_regions
             for wrong, what in (({"title": ""}, "title"), ({"title": "x" * 300}, "title"), ({"price": 0}, "price"), ({"price": "many"}, "price"), ({"pieces": 0}, "pieces"), ({"pieces": 1.5}, "pieces"),
                                 ({"least": 99}, "least"), ({"description": "x" * 3000}, "description"), ({"category": "cars"}, "category")):
                 r = await c.post("/local/offer", json={"category": "coffee", "title": "Mug", "price": 9, "pieces": 1, **wrong})

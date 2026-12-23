@@ -88,6 +88,7 @@ class Listing:
     tags: list[str]
     list_price: float
     cost: float = 0.0
+    least: float | None = None       # what our principal has said it goes for at the least (else that is worked out from the cost)
     inventory: int = 0
     ship_regions: list[str] = field(default_factory=list)
     content: str | None = None       # free post text, or the paid report the producer promises
@@ -185,7 +186,7 @@ class MerchantAgent(AgoraAgent):
         self.min_margin = min_margin
         self._secret = hashlib.blake2b(self.key.sign(b"agora/margins"), digest_size=32).digest()      # (for what nobody else is to work out)
         self.private_prices = True       # goes lower for one agent alone, where that makes a sale (False: comparison)
-        self.margin_nobody_knows = 0.06  # see lowest_price
+        self.margin_nobody_knows = 0.06  # see nobody_knows
         self.info_floor = 0.5            # a copy more costs nothing: how far below the list price one may go for somebody for whom that is too much
         self.ttl_hours = ttl_hours
         self.listings: dict[str, Listing] = {}
@@ -592,13 +593,27 @@ class MerchantAgent(AgoraAgent):
         return out
 
     def lowest_price(self, listing: Listing) -> float:
-        """The least we take for it, from anybody: what is the least for us, and a little more. How much more nobody else can work out,
-        and it is the same for all we have of a category, however often they ask and under however many names. So asking does not tell them."""
-        least = self.floor_price(listing) if listing.kind == PHYSICAL else self.info_floor * listing.list_price
-        return min(listing.list_price, round(least * (1 + self.nobody_knows(listing.category)), 2))
+        """The least we take for it, from anybody. Whoever asks often enough finds it out, and that is all he finds out: it is worked out from a cost that is a little
+        higher than ours (see ``nobody_knows``)."""
+        if listing.kind == INFORMATION:          # (half of what stands on it: that is no secret)
+            least = self.info_floor * listing.list_price
+        elif listing.least is not None:
+            least = listing.least * (1 + self._a_little(f"{listing.sku}"))
+        else:
+            least = (listing.cost + self.nobody_knows(listing.category)) * (1 + self.min_margin)
+        return min(listing.list_price, round(max(least, 0.01), 2))
 
-    def nobody_knows(self, what: str) -> float:
-        """A little that is added to (or taken off) a number before anybody else hears it: no more than ``margin_nobody_knows``, and always the same for the same thing."""
+    def nobody_knows(self, category: str) -> float:
+        """What it costs us to make something is our own business. But the prices that we ask, the least that we take, and the most that we pay for what we make it from
+        are all worked out from it, by rules that everybody can read; and whoever hears two or three of these numbers can solve for the cost, however each of them is blurred.
+        So the cost itself is: every number that others hear is worked out from one that is a little higher, by no more than ``margin_nobody_knows`` of what such a
+        thing usually costs, and always by the same. What they can put together is that number, and never the real one."""
+        cap = self.capabilities.get(category) or {}
+        usual = cap.get("unit_cost", 0.0) + sum(per * (cap.get("input_price") or {}).get(ic, 0.0) for ic, per in (cap.get("inputs") or {}).items())
+        return usual * self._a_little(category)
+
+    def _a_little(self, what: str) -> float:
+        """A share that nobody else can work out, and that is always the same for the same thing."""
         return self.margin_nobody_knows * int.from_bytes(hashlib.blake2b(what.encode(), key=self._secret, digest_size=4).digest(), "big") / 2 ** 32
 
     async def read_requests(self) -> None:
@@ -617,7 +632,7 @@ class MerchantAgent(AgoraAgent):
         (and enough, if there is a choice of what to have: then the right thing can be got for them)."""
         mine, reader, asks = self.could_answer(request), self.text_reader, (request["text"], request["category"])
         limits = request["maxPrice"], int(request.get("quantity") or 1)
-        if reader is not None and reader.counts and asks_more(*asks, *limits):
+        if reader is not None and reader.counts and asks_more(*asks):
             said = {p["offerId"]: self.answers.get((request["intentId"], wording(p))) for _, p in mine}
             return next((x for what in ("fits", "open") for x in mine if said[x[1]["offerId"]] == what), None)       # (what has not been read yet will be)
         share = {p["offerId"]: share_of_words(*asks, p, *limits) for _, p in mine}
@@ -641,11 +656,6 @@ class MerchantAgent(AgoraAgent):
             self.answered_intents.add(request["intentId"])
             told = await self.propose(request["consumer"], request["consumerUrl"], token, offer, intent_id=request["intentId"], pitch=f"for what you ask: {request['text']}")
         return offer, told
-
-    def floor_price(self, listing: Listing) -> float:
-        if listing.kind == INFORMATION:
-            return listing.list_price  # information is sold at its posted price
-        return round(max(listing.cost * (1 + self.min_margin), 0.01), 2)
 
     def _quote(self, neg: dict, price: float, *, final: bool, accepted: bool = False) -> dict:
         offer = neg["offer"]
@@ -1187,7 +1197,7 @@ class MerchantAgent(AgoraAgent):
     # ------------------------------------------------------------ the producer decides
     def price_for(self, category: str) -> float:
         cap = self.capabilities[category]
-        floor = self.unit_cost(category) * (1 + self.min_margin) * (1 + self.nobody_knows(category))        # (as in lowest_price: our card says it, too)
+        floor = (self.unit_cost(category) + self.nobody_knows(category)) * (1 + self.min_margin)       # (as in lowest_price: our card says it, too)
         return round(max(floor, cap["base_price"] * self.price_factor[category]), 2)
 
     def active_offer_tokens(self) -> list[tuple[str, dict]]:

@@ -265,10 +265,10 @@ def jws_sign(payload: dict, key: KeyPair, typ: str = "JWT", extra_header: dict |
 def loads(raw: bytes | str) -> Any:
     """JSON from somebody else. ValueError if it is none, or if there is half a character in it: ``"\\ud83d"`` is valid JSON and no text. It could be passed
     around for a while, until something wants to write it down or send it on, and fails; so it is turned away where it comes in."""
-    text = raw if isinstance(raw, str) else bytes(raw).decode("utf-8")
+    text = raw.removeprefix("\ufeff") if isinstance(raw, str) else bytes(raw).decode("utf-8-sig")      # (some write a mark in front that says which way round the bytes are)
     try:
         x = json.loads(text)
-        if "\\ud" in text or "\\uD" in text:
+        if isinstance(raw, str) or "\\ud" in text or "\\uD" in text:
             json.dumps(x, ensure_ascii=False).encode("utf-8")
     except RecursionError:
         raise ValueError("nested too deeply") from None

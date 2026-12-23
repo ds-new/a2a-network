@@ -34,6 +34,7 @@ from typing import Any
 
 from .. import clock
 from ..mind.profile import Need
+from ..protocol.store import parse
 
 try:
     import fcntl
@@ -226,8 +227,9 @@ class ObjectJournal:
         self._f = None
         self.lines = self.chars = 0
 
-    def replay(self, store) -> tuple[int, int]:
-        """Re-add every saved token through ``store.add`` (signatures are verified again).
+    def replay(self, store, asked: dict[str, list] | None = None) -> tuple[int, int]:
+        """Re-add every saved token through ``store.add`` (signatures are verified again). ``asked``: which of them are kept because the
+        agent had asked for them, as the store said when the node was last written down (``ObjectStore.asked_for``).
 
         Returns (accepted, dropped). The file is then rewritten with the accepted tokens only, so it
         does not keep garbage that would be rejected at every start."""
@@ -246,7 +248,8 @@ class ObjectJournal:
                     dropped += 1
                     continue
                 try:
-                    res = store.add(tok)
+                    was = (asked or {}).get(obj.gid.hex()) if isinstance(tok, str) and (obj := parse(tok)) is not None else None
+                    res = store.add(tok) if was is None else store.add(tok, asked=str(was[1]), until=float(was[0]))
                 except Exception:  # noqa: BLE001  an object that no longer verifies is dropped
                     res = None
                 if res is not None:

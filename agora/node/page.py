@@ -246,7 +246,7 @@ class Page:
         common = dict(sku=f"{cat}-{os.urandom(4).hex()}", kind=kind, title=title, description=text or title, category=cat, tags=[cat], list_price=round(price, 2))
         if kind == PHYSICAL:
             least = t.num("least", round(price / 1.1, 2), lo=0.01, hi=price)
-            listing = Listing(cost=least / (1 + s.min_margin), inventory=t.num("pieces", 1, lo=1, hi=1_000_000, integer=True),
+            listing = Listing(cost=least / (1 + s.min_margin), least=least, inventory=t.num("pieces", 1, lo=1, hi=1_000_000, integer=True),
                               ship_regions=list(self.node.cfg.sell.regions), **common)
         else:
             content = t.str("content")

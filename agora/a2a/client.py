@@ -195,6 +195,7 @@ class A2AClient:
             if not resp.headers.get("content-type", "").startswith("text/event-stream"):
                 body = loads(await resp.aread())
                 raise A2AError.from_json(body.get("error", {"code": -32603, "message": "not a stream"}))
+            resp.encoding = "utf-8"          # (as every stream of events is: not what the other side says that it is)
             async for line in resp.aiter_lines():
                 if not line.startswith("data:"):
                     continue

@@ -159,7 +159,7 @@ def test_the_client_limits_how_many_ask_at_once_and_tries_again_when_the_server_
 
 def test_an_outage_costs_the_agents_their_model_and_not_their_time():
     async def scenario():
-        dead = Endpoint(down=(0, 9))                              # nine requests without an answer, then it is back
+        dead = Endpoint(down=(0, 7))                              # seven requests without an answer, then it is back
         c = client_for(dead, retries=1, trip_after=3, rest_s=0.2)
         for _ in range(3):
             with pytest.raises(LLMUnavailable, match="HTTP 502"):
@@ -173,9 +173,9 @@ def test_an_outage_costs_the_agents_their_model_and_not_their_time():
         await asyncio.sleep(0.25)
         with pytest.raises(LLMUnavailable):                       # one try to find out: still down, and it rests again
             await c.chat(ASK)
-        assert c.down and c.stats["requests"] == asked + 2
+        assert c.down and c.stats["requests"] == asked + 1
         await asyncio.sleep(0.25)
-        assert await c.chat(ASK) and not c.down                   # the second try of this one gets an answer
+        assert await c.chat(ASK) and not c.down and c.stats["requests"] == asked + 2
     asyncio.run(scenario())
 
 

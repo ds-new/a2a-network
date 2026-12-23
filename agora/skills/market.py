@@ -18,7 +18,7 @@ from ..protocol.schema import INFORMATION, PHYSICAL, card_price_cap, endorsement
 from ..protocol.store import topic
 from ..ranking.pipeline import Candidate
 from ..ranking.retrieval import text_vector
-from .wording import asks_more, same_name, says_it_all, share_of_words
+from .wording import asks_more, same_name, share_of_words
 
 # ------------------------------------------------------------------ consumer
 
@@ -27,16 +27,19 @@ def words_found(need, offer: dict) -> float:
 
 
 def says_more(need) -> bool:
-    """Does it say more than which category it is about, and is it for somebody's own use? (What an agent orders for its own production goes
-    by its trade name.)"""
-    return need.purpose == "use" and asks_more(need.text, need.category, need.max_price, need.quantity)
+    """Does it say more than which category it is about?"""
+    return asks_more(need.text, need.category)
+
+
+def to_read(need) -> bool:
+    """Is it something for a model, if the agent has one that reads? (A sample to be tested was picked out already, and goes by its name.)"""
+    return need.purpose != "sample" and says_more(need)
 
 
 def is_it(need, offer: dict) -> bool:
-    """By its words alone, is an offer of the right category so surely what was asked for that it can be bought? See agora/skills/wording.py."""
-    if need.purpose == "use":
-        return not says_more(need) or same_name(need.text, offer["title"], need.max_price, need.quantity)
-    return says_it_all(need.text, need.category, offer, need.max_price, need.quantity)
+    """By its words alone, is an offer of the right category so surely what was asked for that it can be bought? If it is called just that, or if
+    nothing but the category was named: see agora/skills/wording.py."""
+    return not says_more(need) or same_name(need.text, offer["title"])
 
 
 def could_be(agent, item: Candidate, need) -> bool:
@@ -63,7 +66,7 @@ def need_fit(agent, item: Candidate, need) -> float:
     if o.get("minQuantity", 1) > need.quantity:   # a wholesale lot does not meet a need for one
         return 0.0
     said = agent.memory.reading(need.need_id, o)
-    if said == NO or (said is None and agent.text_reader is not None and agent.text_reader.counts and says_more(need)):
+    if said == NO or (said is None and agent.text_reader is not None and agent.text_reader.counts and to_read(need)):
         return 0.0                      # read, and it is something else; or it has not been read yet
     if said == OPEN:
         fit = 0.5
@@ -267,7 +270,7 @@ async def ask_peers(agent, need, limit: int = 3) -> list[Candidate]:
     out: list[Candidate] = []
     for did, res in await _all_answers(agent, {did: (url, signed_query(agent, did, need)) for did, url in friends}):
         out += _items_from_reply(_entries(agent, res), "friend", did, True)
-    await agent.ingest([c.endorsement_token or c.token for c in out], asked=True)  # keep what we were told, verified
+    await agent.ingest([c.endorsement_token or c.token for c in out], asked=need.category)  # keep what we were told, verified
     return out
 
 
@@ -303,7 +306,7 @@ async def query_producers(agent, need, limit: int = 4) -> list[Candidate]:
             if c.producer == did:       # it says itself that it has it (again)
                 agent.memory.no_deal.pop(c.offer_id, None)
         out += got
-    await agent.ingest([c.token for c in out], asked=True)
+    await agent.ingest([c.token for c in out], asked=need.category)
     return out
 
 
@@ -422,7 +425,7 @@ async def ask_reviewers(agent, need, limit: int = 2) -> list[Candidate]:
         reports += [e["offer"] for e in entries[:8] if isinstance(e.get("offer"), str)]
         out += [c for c in _items_from_reply([e for e in entries if e.get("endorsement")], "review", did, False)
                 if c.endorsers == [did]]  # the reviewer's own endorsement, not a chain it relays
-    await agent.ingest(reports + [c.endorsement_token for c in out], asked=True)
+    await agent.ingest(reports + [c.endorsement_token for c in out], asked=need.category)
     agent.metrics.inc("evidence_asked")
     return out
 

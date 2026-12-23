@@ -77,8 +77,7 @@ def cast(*, small: bool = False) -> list[dict]:
                      "description": "medium roast house blend for filter coffee, 1 kg", "inventory": 20}]},
         "buy": {"region": "SG", "disclosure": "public", "budget": 5000.0, "max_item_price": 20.0,
                 "max_order_amount": 800.0, "use_evidence": False},
-        "input": [{"category": "raw:coffee", "kind": "physical", "lot": 40, "reorder_point": 10,
-                   "text": "green coffee beans wholesale", "opening_stock": 15}]}
+        "input": [{"category": "raw:coffee", "kind": "physical", "lot": 40, "reorder_point": 10, "opening_stock": 15}]}
     teahouse = {"name": "teahouse", "role": "prosumer", "funds": 2000.0, "sell": {
         "referral_bps": 300, "regions": ["SG"],
         "capability": [{"category": "tea", "kind": "physical", "unit_cost": 4.0, "base_price": 18.0,
@@ -87,8 +86,7 @@ def cast(*, small: bool = False) -> list[dict]:
                      "description": "roasted oolong loose leaf tea, 250 g", "inventory": 20}]},
         "buy": {"region": "SG", "disclosure": "public", "budget": 5000.0, "max_item_price": 12.0,
                 "max_order_amount": 500.0, "use_evidence": False},
-        "input": [{"category": "raw:tea", "kind": "physical", "lot": 40, "reorder_point": 10,
-                   "text": "dried tea leaves wholesale", "opening_stock": 12}]}
+        "input": [{"category": "raw:tea", "kind": "physical", "lot": 40, "reorder_point": 10, "opening_stock": 12}]}
     media = {"name": "beanwire", "role": "producer", "funds": 50.0, "sell": {
         "referral_bps": 1000, "regions": ["SG"],
         "capability": [{"category": "coffee-news", "kind": "information", "unit_cost": 0.0, "base_price": 4.0,
@@ -104,12 +102,12 @@ def cast(*, small: bool = False) -> list[dict]:
                         "likes": likes, "dislikes": ["sports"], "info_price_max": 6.0, "use_evidence": False,
                         "need": needs}}
     alice = person("alice", {"coffee": 0.8}, [
-        {"text": "need single-origin espresso beans", "kind": "physical", "category": "coffee", "max_price": 35.0}])
+        {"text": "single-origin espresso beans", "kind": "physical", "category": "coffee", "max_price": 35.0}])
     bob = person("bob", {"tea": 0.8, "coffee-news": 0.6}, [
-        {"text": "need oolong tea leaves", "kind": "physical", "category": "tea", "max_price": 22.0},
-        {"text": "want this week's coffee harvest report", "kind": "information", "category": "coffee-news", "max_price": 6.0}])
+        {"text": "oolong tea leaves", "kind": "physical", "category": "tea", "max_price": 22.0},
+        {"text": "this week's coffee harvest report", "kind": "information", "category": "coffee-news", "max_price": 6.0}])
     carol = person("carol", {"coffee": 0.7, "coffee-news": 0.7}, [
-        {"text": "need house blend coffee beans", "kind": "physical", "category": "coffee", "max_price": 36.0},
+        {"text": "house blend coffee beans", "kind": "physical", "category": "coffee", "max_price": 36.0},
         {"text": "this week's coffee harvest report", "kind": "information", "category": "coffee-news", "max_price": 6.0}])
     if small:
         return [supplier, roaster, alice]
@@ -140,43 +138,39 @@ def sociable(specs: list[dict]) -> None:
 # --------------------------------------------------------------------------- a larger cast, generated
 
 # category: (raw input, what the input is called, supplier's unit cost and list price for it,
-#            maker's processing cost and list price, [(title, description, tags, what a buyer would ask for)])
-# (They ask for things by their name: none of these agents has a model that reads, and there is nobody to ask whether something else would do.)
+#            maker's processing cost and list price, [(title, description, tags)])
+# (People ask for things by their title, character by character: none of these agents has a model that reads, and there is nobody to ask whether something else would do.)
 GOODS = {
     "coffee": ("raw:coffee", "green coffee beans", 4.8, 8.0, 7.0, 30.0, [
-        ("single-origin espresso beans", "freshly roasted single-origin espresso beans, 1 kg", ["arabica", "espresso"],
-         "need single-origin espresso beans"),
-        ("house blend coffee beans", "medium roast house blend for filter coffee, 1 kg", ["blend", "filter"],
-         "need house blend coffee beans")]),
+        ("single-origin espresso beans", "freshly roasted single-origin espresso beans, 1 kg", ["arabica", "espresso"]),
+        ("house blend coffee beans", "medium roast house blend for filter coffee, 1 kg", ["blend", "filter"])]),
     "tea": ("raw:tea", "dried tea leaves", 3.0, 5.0, 4.0, 18.0, [
-        ("oolong tea leaves", "roasted oolong loose leaf tea, 250 g", ["oolong", "loose-leaf"], "need oolong tea leaves"),
-        ("jasmine green tea", "jasmine scented green tea, 250 g", ["jasmine", "green"], "need jasmine green tea")]),
+        ("oolong tea leaves", "roasted oolong loose leaf tea, 250 g", ["oolong", "loose-leaf"]),
+        ("jasmine green tea", "jasmine scented green tea, 250 g", ["jasmine", "green"])]),
     "books": ("raw:paper", "paper stock", 2.0, 3.5, 3.0, 16.0, [
-        ("paperback mystery novel", "a paperback mystery novel, 320 pages", ["novel", "mystery"],
-         "need a paperback mystery novel"),
-        ("illustrated cookbook", "an illustrated cookbook of weeknight recipes", ["cookbook", "recipes"],
-         "need an illustrated cookbook")]),
+        ("paperback mystery novel", "a paperback mystery novel, 320 pages", ["novel", "mystery"]),
+        ("illustrated cookbook", "an illustrated cookbook of weeknight recipes", ["cookbook", "recipes"])]),
     "apparel": ("raw:yarn", "merino yarn", 6.0, 10.0, 9.0, 42.0, [
-        ("merino t-shirt", "a soft merino wool t-shirt", ["merino", "t-shirt"], "need a merino t-shirt"),
-        ("wool socks three-pack", "three pairs of warm wool socks", ["wool", "socks"], "need a wool socks three-pack")]),
+        ("merino t-shirt", "a soft merino wool t-shirt", ["merino", "t-shirt"]),
+        ("wool socks three-pack", "three pairs of warm wool socks", ["wool", "socks"])]),
     "home": ("raw:clay", "stoneware clay", 3.5, 6.0, 6.0, 28.0, [
-        ("ceramic mug set", "a set of four hand-glazed ceramic mugs", ["ceramic", "mugs"], "need a ceramic mug set"),
-        ("stoneware bowl", "a large stoneware serving bowl", ["stoneware", "bowl"], "need a stoneware bowl")]),
+        ("ceramic mug set", "a set of four hand-glazed ceramic mugs", ["ceramic", "mugs"]),
+        ("stoneware bowl", "a large stoneware serving bowl", ["stoneware", "bowl"])]),
     "electronics": ("raw:parts", "electronic components", 9.0, 15.0, 12.0, 55.0, [
-        ("usb-c charger", "a 65 W usb-c wall charger", ["usb-c", "charger"], "need a usb-c charger"),
-        ("bluetooth speaker", "a small portable bluetooth speaker", ["bluetooth", "speaker"], "need a bluetooth speaker")]),
+        ("usb-c charger", "a 65 W usb-c wall charger", ["usb-c", "charger"]),
+        ("bluetooth speaker", "a small portable bluetooth speaker", ["bluetooth", "speaker"])]),
 }
-# category: (list price, title, description, content, teaser, tags, what a buyer would ask for)
+# category: (list price, title, description, content, teaser, tags)
 REPORTS = {
     "coffee-news": (4.0, "this week's coffee harvest report", "prices and quality of the new harvest, by origin",
                     "Harvest report: yields up in Minas Gerais, Yirgacheffe lots scarce, prices firm.",
-                    "which origins will be scarce this year", ["coffee", "market"], "want this week's coffee harvest report"),
+                    "which origins will be scarce this year", ["coffee", "market"]),
     "market-notes": (5.0, "weekly rates and currencies note", "what moved in rates and currencies this week",
                      "Rates note: front end steady, long end heavier; the dollar gave back last week's gains.",
-                     "where the long end goes next", ["rates", "fx"], "want weekly rates and currencies note"),
+                     "where the long end goes next", ["rates", "fx"]),
     "tech-notes": (4.5, "notes on running language models cheaply", "practical notes on inference cost",
                    "Inference notes: batch small requests, cache prefixes, and measure cost per answer, not per token.",
-                   "the three settings that matter most", ["llm", "inference"], "want notes on running language models cheaply"),
+                   "the three settings that matter most", ["llm", "inference"]),
 }
 
 
@@ -218,22 +212,21 @@ def cast_scaled(agents: int, seed: int = 1) -> list[dict]:
                          "description": f"{GOODS[c][1]} for makers, lots of 30 or more",
                          "tags": [c, "wholesale"], "inventory": 400} for c in mine]}})
     for k, c in enumerate(made):
-        raw, raw_name, _, raw_price, cost, price, products = GOODS[c]
+        raw, _, _, raw_price, cost, price, products = GOODS[c]
         specs.append({"name": f"mk{k:02d}-{c}", "role": "prosumer", "funds": 2000.0, "sell": {
             "referral_bps": 300, "regions": ["SG"],
             "capability": [{"category": c, "kind": "physical", "unit_cost": cost,
                             "base_price": round(price * rng.uniform(0.92, 1.1), 2),
                             "inputs": {raw: 1}, "input_price": {raw: raw_price}}],
             "product": [{"category": c, "title": t, "description": d, "tags": tags, "inventory": 10}
-                        for t, d, tags, _ in products]},
+                        for t, d, tags in products]},
             "buy": {"region": "SG", "disclosure": "public", "budget": 5000.0, "max_item_price": round(raw_price * 2.5, 2),
                     "max_order_amount": round(raw_price * 2.5 * 40, 2), "use_evidence": False},
-            "input": [{"category": raw, "kind": "physical", "lot": 40, "reorder_point": 10,
-                       "text": f"{raw_name} wholesale", "opening_stock": 12}]})
+            "input": [{"category": raw, "kind": "physical", "lot": 40, "reorder_point": 10, "opening_stock": 12}]})
     topics = list(REPORTS)
     for j in range(n_med):
         t = topics[j % len(topics)]
-        price, title, desc, content, teaser, tags, _ = REPORTS[t]
+        price, title, desc, content, teaser, tags = REPORTS[t]
         specs.append({"name": f"med{j:02d}", "role": "producer", "funds": 50.0, "sell": {
             "referral_bps": 1000, "regions": ["SG"],
             "capability": [{"category": t, "kind": "information", "unit_cost": 0.0,
@@ -246,12 +239,12 @@ def cast_scaled(agents: int, seed: int = 1) -> list[dict]:
         wants = rng.sample(on_offer, k=min(len(on_offer), 1 + (rng.random() < 0.5)))
         needs, likes = [], {}
         for c in wants:
-            title, _, _, ask = rng.choice(GOODS[c][6])
-            needs.append({"text": ask, "kind": "physical", "category": c, "max_price": round(GOODS[c][5] * 1.25, 2)})
+            title, _, _ = rng.choice(GOODS[c][6])
+            needs.append({"text": title, "kind": "physical", "category": c, "max_price": round(GOODS[c][5] * 1.25, 2)})
             likes[c] = 0.8
         if rng.random() < 0.6:
             t = rng.choice(told)
-            needs.append({"text": REPORTS[t][6], "kind": "information", "category": t, "max_price": 6.5})
+            needs.append({"text": REPORTS[t][1], "kind": "information", "category": t, "max_price": 6.5})
             likes[t] = 0.6
         specs.append({"name": f"p{i:02d}", "role": "consumer", "funds": 400.0,
                       "buy": {"region": "SG", "disclosure": "public", "budget": 300.0, "max_item_price": 150.0,

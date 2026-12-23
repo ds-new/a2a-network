@@ -206,7 +206,7 @@ class SimConfig:
     split_tests: bool = True      # reviewers do not test what a colleague they respect has tested already
     social: float = 0.6           # share of persons (who do not keep everything private) open to meeting people
     words: bool = False           # what people ask for and what is made has properties, said in words (agora/sim/worded.py) ...
-    exact_words: bool = False     # ... and their agents buy only what has the words of the request, and ask about the rest
+    exact_words: bool = False     # ... and their agents have nothing that reads: they buy what is called just what was asked for, and bring them what comes closest else
     stand_in: dict | None = None  # ... or have a reader, or rather a stand-in for one that errs so often: see worded.StandIn
     platform: bool = False        # persons and sellers meet on a central platform instead (the baseline) ...
     platform_bargain: bool = False           # ... that lets agents ask several sellers and bargain, as the network does
@@ -1072,7 +1072,8 @@ class World:
                 self._sku += 1
                 await node.seller.publish(Listing(
                     sku=f"openbox{self._sku}", kind=PHYSICAL, title=f"[open box] {cand.offer['title']}",
-                    description=f"bought and tested by us, scored {score:.2f} of 1", category=cand.offer["category"],
+                    description=f"bought and tested by us, scored {score:.2f} of 1" + (f". {cand.offer['description']}" if lst.spec is not None else ""),
+                    category=cand.offer["category"], spec=lst.spec,             # (where words matter, it is still what it was)
                     tags=["open-box", cand.offer["category"]], list_price=round(0.75 * outcome["amount"], 2),
                     cost=round(0.45 * outcome["amount"], 2), inventory=1, ship_regions=node.seller.regions,
                     quality=0.97 * lst.quality))

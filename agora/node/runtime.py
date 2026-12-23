@@ -57,7 +57,7 @@ from ..mind.trajectory import Trajectories
 from ..protocol.records import sign_instruction
 from ..protocol.schema import INFORMATION, PHYSICAL
 from ..protocol.store import GOSSIP_KINDS
-from ..skills.wording import ENOUGH_WORDS, share_of_words
+from ..skills.wording import ENOUGH_WORDS, asks_more, share_of_words
 from . import store as st
 from .config import Capability, ConfigError, NodeConfig, SellConfig
 from .page import Page, buyers_view, sellers_view
@@ -433,6 +433,9 @@ class Node:
         # the key, in its own object, to read the balance and to sign fresh mandates at the next start
         # (docs/NODE.md, limits): whoever runs the node is the principal.
         self.principal_key = KeyPair.from_seed(identity["principal_seed"]) if identity.get("principal_seed") else None
+        for inp in cfg.inputs:
+            if inp.text and cfg.model is None and asks_more(inp.text, inp.category):
+                log.warning("%s: without a model that reads, %s is ordered only from who calls it exactly %r (leave text out, and anything of the category will do)", cfg.name, inp.category, inp.text)
         agent.client.max_response = cfg.limits.response_kb * 1024
         agent.client.deadline_s = cfg.limits.answer_seconds
         if self.http_own is not None:
@@ -444,16 +447,16 @@ class Node:
         for p in self.services.all():
             p.pinned = True
             agent.peers.setdefault(p.did, p)
-        kept, dropped = self.journal.replay(agent.store)
         state_path = self.state_dir / st.STATE
         fresh = not state_path.exists()
         # who keeps other people's money waits for the disk before it says that money has moved
         self.ahead.durable = isinstance(agent, (BankAgent, EscrowAgent))
         saved = {} if fresh else st.read_json(state_path)
+        if not fresh:
+            self._restore(saved)        # (first whom it knows and what it has asked for: that is what the store keeps more of)
+        kept, dropped = self.journal.replay(agent.store, saved.get("asked_for"))
         if fresh:
             self._first_start()
-        else:
-            self._restore(saved)
         self._apply_genesis()
         since = self.ahead.entries(int(saved.get("ahead", 0)))
         st.catch_up(agent, since, self._purchase_ended)
@@ -511,7 +514,7 @@ class Node:
         data: dict[str, Any] = {"version": 1, "ticks": self.ticks, "saved_at": time.time(),
                                 "ledgers": st.snapshot_ledgers(a), "nonces": st.snapshot_replay_guard(a),
                                 "deals": list(self.deals), "ahead": self.ahead.seq,
-                                "genesis": sorted(self.genesis), "tick_errors": self.tick_errors}
+                                "genesis": sorted(self.genesis), "tick_errors": self.tick_errors, "asked_for": a.store.asked_for()}
         if (b := buy_face(a)) is not None:
             data["buy"] = st.snapshot_buyer(b)
         if (s := sell_face(a)) is not None:

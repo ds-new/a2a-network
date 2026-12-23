@@ -92,7 +92,7 @@ def test_the_last_price_of_a_bargain_and_of_a_sale_tell_no_more_than_that():
     async def scenario(w):
         shop, alice = await at_the_door(w)
         (lst,), (tok, _) = shop.listings.values(), shop.active_offer_tokens()[0]
-        least, floor = shop.lowest_price(lst), shop.floor_price(lst)
+        least, floor = shop.lowest_price(lst), round(1.15 * lst.cost, 2)
         assert floor < least <= 1.06 * floor + 0.01
         for _ in range(3):
             task, _quote = await rfq_as(alice, alice.key, shop, tok, escrows=[e.did for e in shop.escrows.values()])

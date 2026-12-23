@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from functools import lru_cache
+from collections import OrderedDict
 
 import numpy as np
 
@@ -23,22 +23,41 @@ ACTION_STRENGTH = {"purchase": 3.0, "repost": 2.0, "favorite": 1.5, "follow_auth
 _bucket_cache: dict[str, int] = {}
 
 
+class Remembered:
+    """A function of a text, and what it said about the texts that it was asked about last. Texts are anybody's, and what is made of a long one can take
+    a hundred times the room of a short one: so there is a limit to the room (``room``, in bytes, about), not to how many there are."""
+
+    def __init__(self, look, takes, room: int):
+        """``takes(result)``: how much room a result takes."""
+        self.look, self.takes, self.room, self.used = look, takes, room, 0
+        self._known: OrderedDict[str, tuple] = OrderedDict()
+
+    def __call__(self, text: str):
+        got = self._known.get(text)
+        if got is not None:
+            self._known.move_to_end(text)
+            return got[0]
+        said = self.look(text)
+        size = 200 + 2 * len(text) + self.takes(said)
+        self._known[text] = (said, size)
+        self.used += size
+        while self.used > self.room:
+            self.used -= self._known.popitem(last=False)[1][1]
+        return said
+
+    def __len__(self) -> int:
+        return len(self._known)
+
+
 def _bucket(word: str) -> int:
     b = _bucket_cache.get(word)
     if b is None:
-        if len(_bucket_cache) > 100_000:        # (words are anybody's)
-            _bucket_cache.clear()
         b = int.from_bytes(hashlib.blake2b(word.encode(), digest_size=4).digest(), "little") % TEXT_DIM
-        _bucket_cache[word] = b
+        if len(word) <= 40:                         # (words are anybody's, and can be as long as a text)
+            if len(_bucket_cache) > 100_000:
+                _bucket_cache.clear()
+            _bucket_cache[word] = b
     return b
-
-
-@lru_cache(maxsize=20_000)
-def text_vector(text: str) -> np.ndarray:
-    """Read-only: the result is shared by everyone who asks for the same text."""
-    v = _text_vector(text)
-    v.setflags(write=False)
-    return v
 
 
 def _text_vector(text: str) -> np.ndarray:
@@ -50,13 +69,17 @@ def _text_vector(text: str) -> np.ndarray:
         v[_bucket(a + "_" + b)] += 0.5
     np.log1p(v, out=v)
     n = np.linalg.norm(v)
-    return v / n if n else v
+    v = v / n if n else v
+    v.setflags(write=False)              # (it is shared by everyone who asks for the same text)
+    return v
+
+
+text_vector = Remembered(_text_vector, lambda v: v.nbytes, 48_000_000)
 
 
 def offer_text(offer: dict, most: int = 2000) -> str:
-    """What an offer says about the thing, as far as anybody reads (a description can be ten times as long)."""
-    return " ".join([offer.get("title", ""), offer.get("description", "")[:most], offer.get("category", ""),
-                     " ".join(offer.get("tags", []))])
+    """What an offer says about the thing, as far as anybody reads: so many characters, however long its description or its tags are."""
+    return " ".join([offer.get("title", ""), offer.get("category", ""), " ".join(offer.get("tags", [])), offer.get("description", "")[:most]])[:most]
 
 
 def _unit(v: np.ndarray) -> np.ndarray:

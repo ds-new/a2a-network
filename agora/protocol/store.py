@@ -234,14 +234,14 @@ class ObjectStore:
         self.shares: dict[tuple[str, str], int] = {}         # (topic, side) on which there is too much -> k: one seller (buyer) in 2**k is carried ...
         self.lot = 0                             # ... those whose number ends like this one
         self._shared_at: dict[tuple[str, str], float] = {}   # when that was last changed
-        self._asked: dict[bytes, tuple[float, Parsed]] = {}  # what this agent has asked for -> until when it is kept for that
+        self._asked: dict[bytes, tuple[float, str, Parsed]] = {}  # what this agent has asked for -> (until when it is kept for that, on which topic it asked)
         self._by_author: dict[tuple[str, str], int] = defaultdict(int)     # (kind, author) -> how many (cards: one)
         self._crowds: dict[tuple[str, str], list] = {}     # ... which ones, oldest first, for those who have sent more than their share
         self._nth = 1 << 40
         self._article: dict[str, Parsed] = {}     # article (see schema.article) -> the newest offer of it
         self._latest: dict[str, tuple[float, str]] = {}   # ... and which one was the newest, when that is not here (any more)
         self._was: dict[str, str] = {}            # offer that was replaced -> the article it was for
-        self._turned: dict[bytes, tuple[float, str, tuple[str, ...]]] = {}   # what is out there and not kept here (see _turn_down)
+        self._turned: dict[bytes, tuple[float, str, tuple[str, ...], bool]] = {}   # what is out there and not kept here (see _turn_down)
         self._uncounted: dict[tuple[str, str], set[bytes]] = defaultdict(set)   # on a topic past its limit: from those we deal with
         self._count: dict[str, int] = defaultdict(int)
         self._expiry: list[tuple[float, str, str]] = []
@@ -252,18 +252,22 @@ class ObjectStore:
         self._max_seen = 60_000
 
     # ------------------------------------------------------------------ intake
-    def add(self, token: str, wanted: Callable[[str, tuple[str, ...]], bool] | None = None, *, whoever: bool = False, asked: bool = False) -> tuple[str, dict] | None:
+    def add(self, token: str, wanted: Callable[[str, tuple[str, ...]], bool] | None = None, *, whoever: bool = False, asked: str | None = None,
+            until: float | None = None) -> tuple[str, dict] | None:
         """Verify and insert; returns (kind, payload) if it was new, else None. ``wanted(kind, topics)``: take
         it only if this says so (used for what other agents send along without being asked). ``whoever``: also if it is of somebody who does not
-        fall to us (it was brought to our door). ``asked``: this agent has asked for it, and keeps it for a while however full the shelf is."""
+        fall to us (it was brought to our door). ``asked``: this agent has asked for it, on this topic, and keeps it for a while (``until``), however full the shelf is."""
         if not isinstance(token, str) or len(token) > MAX_TOKEN:
             return None
         digest = SeenGood.digest(token)
-        if not (asked or whoever) and (digest in self._seen or digest in self._seen_before):        # (it can have been turned away for whose it is)
+        if not (asked is not None or whoever) and (digest in self._seen or digest in self._seen_before):        # (it can have been turned away for whose it is)
             return None
         obj = parse(token, digest)
         if obj is not None and self._objects.get(obj.name) is obj:
-            self._keep_asked(obj, asked)
+            if asked is not None:
+                self._keep_asked(obj, asked, until)
+                for inside in obj.embedded:         # (the offer that it speaks for: that is what we want)
+                    self.add(inside, whoever=whoever, asked=asked, until=until)
             return None
         if obj is None:
             self.refused += 1
@@ -279,7 +283,7 @@ class ObjectStore:
             self.refused += 1
             self._remember(digest)
             return None
-        if self._insert(obj, whoever, asked):
+        if self._insert(obj, whoever, asked, until):
             return obj.kind, obj.payload
         self._remember(digest)
         return None
@@ -292,14 +296,15 @@ class ObjectStore:
             self._seen_before, self._seen, self._seen_since = frozenset(self._seen), set(), clock.now()
         self._seen.add(digest)
 
-    def _turn_down(self, o: Parsed) -> None:
+    def _turn_down(self, o: Parsed, no_room: bool = False) -> None:
         """Another agent has this and we do not want it, for a reason of our own (we know something newer, its author has more
         than enough here). Our list of what we have names it as well, for a day: else whoever has it sends it with every
-        exchange, and enough of that keeps everything else from getting through."""
+        exchange, and enough of that keeps everything else from getting through. ``no_room``: there was nothing else against it, and when we look
+        for something it may be just that (see ``holdings``)."""
         if len(self._turned) >= 4000:
             for k in list(self._turned)[:1000]:
                 del self._turned[k]
-        self._turned[o.gid] = (min(o.expires, clock.now() + 86400.0), o.kind, o.topics)
+        self._turned[o.gid] = (min(o.expires, clock.now() + 86400.0), o.kind, o.topics, no_room)
 
     def _replaced(self, o: Parsed, what: str) -> None:
         self._turn_down(o)
@@ -308,7 +313,7 @@ class ObjectStore:
                 del self._was[k]
         self._was[o.key] = what
 
-    def _insert(self, o: Parsed, whoever: bool = False, asked: bool = False) -> bool:
+    def _insert(self, o: Parsed, whoever: bool = False, asked: str | None = None, until: float | None = None) -> bool:
         now = clock.now()
         if o.issued > now + 300 or o.name in self._objects or "for" in o.payload:      # (a price for one agent is between two)
             return False
@@ -338,7 +343,7 @@ class ObjectStore:
                 if cur.issued >= o.issued:
                     return False
                 self._remove(cur)
-        mine = asked or self.known(o.author)
+        mine = asked is not None or self.known(o.author)
         cls = o.cls
         topics = [t for t in o.topics if mine or o.issued > self.floors.get((t, cls), 0.0) and (whoever or not self.shares or self._falls_to_us(o, t))]
         if not topics:   # older than anything still kept on its topics, or of somebody else's share
@@ -385,24 +390,28 @@ class ObjectStore:
         if math.isfinite(o.expires):
             heapq.heappush(self._expiry, o.end)
         self.version += 1
-        self._keep_asked(o, asked)
+        self._keep_asked(o, asked, until)
         for token in o.embedded:
-            self.add(token, whoever=whoever, asked=asked)
+            self.add(token, whoever=whoever, asked=asked, until=until)
         self._keep_within_limits(o)
         return o.name in self._objects   # (older than everything kept on a full topic, it went straight out again)
 
     # ------------------------------------------------------------- what this agent has asked for
-    def _keep_asked(self, o: Parsed, asked: bool) -> None:
-        if asked and o.author != self.owner:
+    def _keep_asked(self, o: Parsed, asked: str | None, until: float | None = None) -> None:
+        if asked is not None and o.author != self.owner:
             self._asked.pop(o.gid, None)
-            self._asked[o.gid] = (clock.now() + KEEPS_ASKED_S, o)
-            while len(self._asked) > MOST_ASKED:        # (the oldest on the topic of which there is most: answers to one question do not push out those to another)
-                most = Counter(x.topics[0] for _, x in self._asked.values()).most_common(1)[0][0]
-                self._let_go(next(gid for gid, (_, x) in self._asked.items() if x.topics[0] == most))
+            self._asked[o.gid] = (clock.now() + KEEPS_ASKED_S if until is None else until, asked, o)
+            while len(self._asked) > MOST_ASKED:        # (the oldest of what we asked for on the topic of which there is most: the answers to one question do not push out those to another)
+                most = Counter(on for _, on, _ in self._asked.values()).most_common(1)[0][0]
+                self._let_go(next(gid for gid, (_, on, _) in self._asked.items() if on == most))
+
+    def asked_for(self) -> dict[str, list]:
+        """What is kept because this agent has asked for it: name -> [until when, on which topic]. A node writes it down: see ``add``."""
+        return {gid.hex(): [until, on] for gid, (until, on, _) in self._asked.items()}
 
     def _let_go(self, gid: bytes) -> None:
         """It is no longer kept because it was asked for. It stays if it would have been taken anyway."""
-        _, o = self._asked.pop(gid)
+        _, _, o = self._asked.pop(gid)
         if self._objects.get(o.name) is not o or self.known(o.author):
             return
         for t in o.topics:
@@ -465,10 +474,10 @@ class ObjectStore:
         n, most = self._by_author[newest.by], self.per_author[newest.kind]
         if n > most and newest.author != self.owner and n > (most := 10 * most if self.known(newest.author) else most):
             # (what was asked for does not count, and has a limit of its own: a shop that has forty things can have the one we want)
-            for _ in range(n - most - sum(1 for _, o in self._asked.values() if o.by == newest.by)):
+            for _ in range(n - most - sum(1 for _, _, o in self._asked.values() if o.by == newest.by)):
                 oldest = (min((o for k in self.offers_by_producer[newest.author] if (o := self._objects[("offer", k)]).gid not in self._asked), key=lambda o: o.issued)
                           if newest.kind == "offer" else self._oldest_of(newest.by))
-                self._turn_down(oldest)
+                self._turn_down(oldest, no_room=True)
                 self._remove(oldest)
         for t in newest.topics:
             self._keep_shelf(t, newest.cls)
@@ -479,7 +488,7 @@ class ObjectStore:
             drop = max(1, len(of_kind) // 20)     # some room at once, so this is not done for every object
             strangers = [o for o in of_kind if not self._stays(o)]
             for o in (strangers or of_kind)[:drop]:
-                self._turn_down(o)
+                self._turn_down(o, no_room=True)
                 self._remove(o)
 
     def _keep_shelf(self, t: str, cls: str) -> None:
@@ -593,7 +602,7 @@ class ObjectStore:
             if o is not None and o.expires < now:
                 self._remove(o)
                 gone += 1
-        for gid in [g for g, (until, o) in self._asked.items() if until < now or self._objects.get(o.name) is not o]:
+        for gid in [g for g, (until, _, o) in self._asked.items() if until < now or self._objects.get(o.name) is not o]:
             self._let_go(gid)
         self.share_out(now)
         for did in [d for d, by in self.records.items() if all(r["at"] < now - KEEP_EVIDENCE_S for r in by.values())]:
@@ -603,7 +612,7 @@ class ObjectStore:
             self._held.pop(at, None)
         for at in [k for k, gids in self._uncounted.items() if not gids]:
             del self._uncounted[at]
-        for gid in [g for g, (until, _, _) in self._turned.items() if until < now]:
+        for gid in [g for g, (until, *_) in self._turned.items() if until < now]:
             del self._turned[gid]
         for at, heap in self._ages.items():
             if len(heap) > 2 * self._held[at] + 30:   # mostly entries of objects that are gone
@@ -630,12 +639,12 @@ class ObjectStore:
                     seen.add(gid)
                     yield o
 
-    def holdings(self, topics: Iterable[str] | None, kinds: Iterable[str], limit: int = 20_000) -> bytes:
+    def holdings(self, topics: Iterable[str] | None, kinds: Iterable[str], limit: int = 20_000, *, asking: bool = False) -> bytes:
         """Names (8 bytes each) of the objects held on these topics, for the other side to leave out; and of those that were
-        turned down here lately, which it need not send either."""
+        turned down here lately, which it need not send either. ``asking``: we look for something, and then what there was no room for is welcome."""
         now, kinds, about = clock.now(), set(kinds), None if topics is None else set(topics)
-        names = [g for g, (until, kind, on) in self._turned.items()
-                 if until >= now and kind in kinds and (about is None or not about.isdisjoint(on))]
+        names = [g for g, (until, kind, on, no_room) in self._turned.items()
+                 if until >= now and kind in kinds and not (asking and no_room) and (about is None or not about.isdisjoint(on))]
         return b"".join((names + [o.gid for o in self._of(topics, kinds)])[-limit:])
 
     def missing_from(self, theirs: Known | bytes, topics: Iterable[str] | None, kinds: Iterable[str], *,

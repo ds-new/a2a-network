@@ -177,7 +177,8 @@ class ProsumerAgent(AgoraAgent):
 
     # ------------------------------------------------------------ the drives feed each other
     def _input_price_limit(self, input_cat: str) -> float:
-        """The most a unit of this input may cost for the goods made from it to keep their minimum margin."""
+        """The most a unit of this input may cost for the goods made from it to keep their minimum margin. (Others hear it, and what the goods are to
+        fetch, and could subtract the one from the other: so it is worked out from the cost that others may know, see MerchantAgent.nobody_knows.)"""
         cfg, s = self.inputs_cfg.get(input_cat, {}), self.seller
         limits = []
         for cat, cap in s.capabilities.items():
@@ -185,7 +186,7 @@ class ProsumerAgent(AgoraAgent):
             if per:
                 other = sum(p * s.input_cost.get(ic, (cap.get("input_price") or {}).get(ic, 0.0))
                             for ic, p in cap["inputs"].items() if ic != input_cat)
-                limits.append((s.price_for(cat) / (1 + s.min_margin) - cap["unit_cost"] - other) / per)
+                limits.append((s.price_for(cat) / (1 + s.min_margin) - cap["unit_cost"] - s.nobody_knows(cat) - other) / per)
         limit = min(limits) if limits else float(cfg.get("max_price", 0.0))
         if cfg.get("max_price"):
             limit = min(limit, float(cfg["max_price"]))
@@ -207,8 +208,6 @@ class ProsumerAgent(AgoraAgent):
         need = self.buyer.profile.add_need(
             text=cfg.get("text", input_cat), kind=kind, category=input_cat, max_price=self._input_price_limit(input_cat),
             quantity=qty, purpose="input", ttl_s=cfg.get("ttl_s", 48 * 3600))
-        # (whoever sees what we ask for, and what we take for our goods, could subtract the one from the other, and know what our work costs)
-        need.told = round(need.max_price * (1 - self.seller.nobody_knows(f"inputs: {input_cat}")), 2) if self.seller is not None else None
         self.metrics.inc("input_needs")
         return need
 

@@ -20,6 +20,7 @@ comes to somebody's door with the right thing or not at all, and its principal l
 from __future__ import annotations
 
 import json
+from collections import Counter
 
 from .. import clock
 from ..llm import LLMClient, LLMUnavailable, extract_json
@@ -92,10 +93,10 @@ class Reader:
         """The requests and the offers there is something to find out about: of several that say the same, one, and if there are more than are read at a time, the
         likeliest (what has most of the words). They stand in an order that nobody can do anything about, so that whoever copies the words of a
         request does not come first."""
-        from ..skills.market import could_be, says_more, words_found  # noqa: PLC0415  (which uses this module)
+        from ..skills.market import could_be, to_read, words_found  # noqa: PLC0415  (which uses this module)
         some, best = [], {}
         for n in needs:
-            if not says_more(n):         # "coffee" in the category coffee: any coffee will do
+            if not to_read(n):           # "coffee" in the category coffee: any coffee will do
                 continue
             for it in items:
                 if could_be(agent, it, n) and agent.memory.reading(n.need_id, it.offer) is None and (n.need_id, wording(it.offer)) not in self._looked_at:
@@ -105,7 +106,12 @@ class Reader:
                     some += [n] if n not in some else []
         likeliest = sorted(best.values(), key=lambda x: -x[0])
         if len(likeliest) > self.max_items:       # (a third of the places is for those who have sold before, whatever words they use: it costs nothing to copy the words of a request a hundred times)
-            first = [x for x in likeliest if x[1]][: max(1, self.max_items // 3)]
+            nth, proven = Counter(), []
+            for x in likeliest:
+                if x[1]:                          # (and one for each of them before anybody has a second: it costs little to have sold once)
+                    proven.append((nth[x[2].producer], x))
+                    nth[x[2].producer] += 1
+            first = [x for _, x in sorted(proven, key=lambda p: p[0])][: max(1, self.max_items // 3)]
             likeliest = (first + [x for x in likeliest if x not in first])[: self.max_items]
         return some, sorted((it for _, _, it in likeliest), key=lambda it: wording(it.offer))
 
@@ -140,7 +146,7 @@ class Reader:
 
         def new(r: dict, o: dict) -> bool:
             return self._may_answer(r, o) and (r["intentId"], wording(o)) not in agent.answers and (r["intentId"], wording(o)) not in self._looked_at
-        some = [r for r in requests if asks_more(r["text"], r["category"], r["maxPrice"], int(r.get("quantity") or 1)) and any(new(r, o) for _, o in agent.could_answer(r))]
+        some = [r for r in requests if asks_more(r["text"], r["category"]) and any(new(r, o) for _, o in agent.could_answer(r))]
         if len(some) > 12:              # (more than are read at a time: customers first, and of the others any. If it were the newest, whoever asks most often would always be it)
             agent.rng.shuffle(some)
             some = sorted(some, key=lambda r: not agent.knows(r["consumer"]))[:12]

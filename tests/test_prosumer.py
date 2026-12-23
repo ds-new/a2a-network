@@ -253,8 +253,8 @@ def test_a_shortage_becomes_a_need_and_the_purchase_restocks_production():
         assert len(needs) == 1 and needs[0].category == RAW and needs[0].quantity == 40
         assert await roaster.seller.produce("coffee") is None and roaster.replenish() == 1
         assert len(roaster.buyer.profile.open_needs()) == 1                     # asked twice, ordered once
-        # the ceiling leaves the coffee its margin: (30 / 1.15 - 7 processing) per unit of beans
-        assert needs[0].max_price == pytest.approx(30 / 1.15 - 7, abs=0.01)
+        # the ceiling leaves the coffee its margin: (30 / 1.15 - 7 processing, and a little more, which is nobody's business) per unit of beans
+        assert needs[0].max_price == pytest.approx(30 / 1.15 - 7 - roaster.seller.nobody_knows("coffee"), abs=0.01)
 
         report = await roaster.buy_step()                                       # the buy drive goes and gets it
         deal = report["purchases"][0]

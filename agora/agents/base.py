@@ -516,9 +516,9 @@ class AgoraAgent:
         elif p.topics is not None and not p.topics:
             p.topics = topics
 
-    async def ingest(self, tokens: list[str], asked: bool = False) -> int:
+    async def ingest(self, tokens: list[str], asked: str | None = None) -> int:
         """Objects this agent made itself or was brought: taken whatever they are about, and whoever's they are. ``asked``: the answer to a
-        question of ours, and kept for two days, however full the shelf is."""
+        question of ours about this topic, and kept for two days, however full the shelf is."""
         return await self._take_in(tokens, None, whoever=True, asked=asked)
 
     async def take_gossip(self, tokens) -> int:
@@ -527,7 +527,7 @@ class AgoraAgent:
         self.metrics.inc("gossip_objects_received", len(tokens))
         return await self._take_in(tokens, self.wanted())
 
-    async def _take_in(self, tokens: list[str], wanted, *, whoever: bool = False, asked: bool = False) -> int:
+    async def _take_in(self, tokens: list[str], wanted, *, whoever: bool = False, asked: str | None = None) -> int:
         new = 0
         for t in tokens:
             res = self.store.add(t, wanted, whoever=whoever, asked=asked)
@@ -616,7 +616,7 @@ class AgoraAgent:
         if isinstance(said, str) and said.strip():
             wish = text_vector(said[:300])
 
-            def first(o) -> float:
+            def first(o) -> float:          # (three hundred characters of each: that takes no longer than its signature did when it came)
                 return round(float(text_vector(offer_text(o.payload, 300)) @ wish), 2) if o.kind == "offer" else 0.0
         found = self.store.missing_from(Known(data), t, ("offer", "capability"), limit=20, max_chars=120_000, first=first)
         return reply({"type": "agora.found", "peers": self.introductions(frozenset(t), 8), **self._objects(found, data)})
@@ -691,7 +691,7 @@ class AgoraAgent:
 
     async def find(self, topics: set[str], ask: int = 3, like: str = "") -> int:
         """Ask a few peers what is on offer on a topic, instead of waiting for it to come round. ``like``: what we are looking for, in words."""
-        have, salt = self.store.holdings(topics, ("offer", "capability")), self.net_rng.getrandbits(32)
+        have, salt = self.store.holdings(topics, ("offer", "capability"), asking=True), self.net_rng.getrandbits(32)
         what = {"type": "agora.find", "topics": sorted(topics), "packs": 1, **({"sieve": sieve(have, salt)} if have else {}), **({"like": like[:300]} if like.strip() else {})}
         close = [p for p in self.peers.values() if p.topics is None or p.topics & topics]
         far = [p for p in self.peers.values() if p not in close and p.topics]
@@ -706,7 +706,7 @@ class AgoraAgent:
                 return {}
         new = 0
         for d in await asyncio.gather(*(one(p) for p in (close + far)[:ask])):      # (at the same time: it takes as long as the slowest)
-            new += await self._take_in(self._received(d)[:20], lambda kind, on: kind in ("offer", "capability") and not topics.isdisjoint(on), asked=True)
+            new += await self._take_in(self._received(d)[:20], lambda kind, on: kind in ("offer", "capability") and not topics.isdisjoint(on), asked=min(topics, default=""))
             self.hear_of(d.get("peers"))
         self.metrics.inc("finds")
         return new

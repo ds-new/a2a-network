@@ -257,7 +257,7 @@ def main() -> int:
                     help="with --llm: write what the models saw, decided and got for it, one JSON line per decision")
     ap.add_argument("--llm-decides", action="store_true", help="with --llm: the model takes the decisions, too, and makers have one as well")
     ap.add_argument("--words", action="store_true", help="an economy in which it matters what a request and an offer say (agora/sim/worded.py)")
-    ap.add_argument("--exact-words", action="store_true", help="with --words: agents buy only what has the words of the request, and ask about the rest")
+    ap.add_argument("--exact-words", action="store_true", help="with --words: agents buy only what is called just what was asked for, and ask about what comes closest")
     ap.add_argument("--stand-in", type=float, nargs="*", metavar="P", help="with --words: agents have a stand-in for a model that reads. It takes a "
                     "wrong thing for the right one, overlooks the right one, asks about it with these probabilities (default: none of the three)")
     ap.add_argument("--no-producer-learning", action="store_true", help="comparison: producers ignore feedback")

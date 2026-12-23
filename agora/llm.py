@@ -34,7 +34,7 @@ import weakref
 from collections import Counter
 from dataclasses import dataclass, replace
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 try:
     import httpx  # type: ignore
@@ -87,12 +87,22 @@ def extract_json(text: str) -> Any:
     start, tried = text.find("{"), 0
     while start != -1 and tried < 100:
         try:
-            return _DECODER.raw_decode(text, start)[0]
+            return json.loads(_writable(json.dumps(_DECODER.raw_decode(text, start)[0], ensure_ascii=False)))      # ("\\ud83d" is valid JSON, and half a character)
         except RecursionError:
             break
         except ValueError:
             start, tried = text.find("{", start + 1), tried + 1
     raise ValueError("no JSON object in model output")
+
+
+def _writable(text: str) -> str:
+    """The same text without halves of characters, which can be written nowhere: not into a file, and not into the next question."""
+    return text.encode("utf-8", "replace").decode("utf-8")
+
+
+def _bare(x: str) -> str:
+    """Letters and digits only, however else it is written: %2F for /, a dash or a line end after every fourth character."""
+    return re.sub(r"[^a-z0-9]", "", unquote(x).casefold())
 
 
 def tidy_key(key: str) -> str:
@@ -198,8 +208,12 @@ class LLMClient:
         self.trip_after, self.rest_s, self.backoff_s = trip_after, rest_s, backoff_s
         self.json_mode = cfg.get("json") or "off"
         self._slots = asyncio.Semaphore(max(1, int(cfg.get("concurrency") or 8)))
+        self._alone = asyncio.Lock()
         self._own = None
-        self.failures, self.resting_until = 0, 0.0
+        self.failures, self.resting_until, self.unsure = 0, 0.0, False       # (unsure: it had stopped answering, and since then nobody has had an answer)
+        key = _bare(self.cfg["api_key"])         # what gives it away: eight characters of it with a letter and a digit among them, which no word has; or any twelve
+        self._mixed = {p for i in range(len(key) - 7) if re.search("[a-z]", p := key[i:i + 8]) and re.search("[0-9]", p)}
+        self._long = {key[i:i + 12] for i in range(len(key) - 11)}
         self.stats: Counter = Counter()      # requests, retries, failed, declined, refused_while_down, prompt_tokens, completion_tokens ...
         self.seconds: list[float] = []       # how long the last answers took
 
@@ -210,42 +224,52 @@ class LLMClient:
     async def chat(self, messages: list[dict], *, temperature: float = 0.2, schema: dict | None = None,
                    timeout: float | None = None) -> str:
         """The text of the model's answer. Raises LLMUnavailable when there is none to be had."""
+        self._refuse_while_down()
+        async with self._slots:
+            if not self.unsure:
+                return await self._chat(messages, temperature, schema, timeout or self.timeout, self.retries)
+            async with self._alone:             # one finds out, once, and the others wait for what he says
+                if self.unsure:
+                    return await self._chat(messages, temperature, schema, timeout or self.timeout, 0)
+            return await self._chat(messages, temperature, schema, timeout or self.timeout, self.retries)
+
+    def _refuse_while_down(self) -> None:
         if self.down:
             self.stats["refused_while_down"] += 1
             raise LLMUnavailable("the model has not been answering; not asked for now")
-        async with self._slots:
-            if self.down:   # the others in the queue found out
-                self.stats["refused_while_down"] += 1
-                raise LLMUnavailable("the model has not been answering; not asked for now")
-            got = Answer(None)
-            for attempt in range(self.retries + 1):
-                if attempt:
-                    self.stats["retries"] += 1
-                t0 = time.monotonic()
-                try:
-                    got = await self._once(messages, temperature, schema, timeout or self.timeout)
-                except Exception as exc:  # noqa: BLE001  (the way there, the server, what it says: whatever is broken, there is no answer, and the agent goes on without)
-                    got = Answer(None, self._without_key(f"{type(exc).__name__}: {exc}"), there=False)
-                if got.text is not None:
-                    self.failures = 0
-                    self.seconds = [*self.seconds[-999:], time.monotonic() - t0]
-                    return got.text
-                if not got.again:
-                    break
-                wait = got.wait if got.wait is not None else 0.0 if got.there else self.backoff_s * 2 ** attempt * (0.5 + random.random())
-                if attempt < self.retries and wait:
-                    await asyncio.sleep(wait)
-            if got.there:                     # the service is there; it is this question that it has no answer to
-                self.failures = 0
-                self.stats["declined"] += 1
-                raise LLMUnavailable(got.why[:250])
-            self.failures += 1
-            self.stats["failed"] += 1
-            if self.failures >= self.trip_after:
-                self.resting_until = time.monotonic() + self.rest_s
-                self.failures = self.trip_after - 1     # after the rest, one more failure is enough
-                self.stats["outages"] += 1
+
+    async def _chat(self, messages: list[dict], temperature: float, schema: dict | None, timeout: float, retries: int) -> str:
+        self._refuse_while_down()           # (the others in the queue found out)
+        got = Answer(None)
+        for attempt in range(retries + 1):
+            if attempt:
+                self.stats["retries"] += 1
+            t0 = time.monotonic()
+            try:
+                async with asyncio.timeout(timeout):         # (all of it: a server can keep the line open for as long as it likes)
+                    got = await self._once(messages, temperature, schema, timeout)
+            except Exception as exc:  # noqa: BLE001  (the way there, the server, what it says: whatever is broken, there is no answer, and the agent goes on without)
+                got = Answer(None, self._without_key(f"{type(exc).__name__}: {exc}"), there=False)
+            if got.text is not None:
+                self.failures, self.unsure = 0, False
+                self.seconds = [*self.seconds[-999:], time.monotonic() - t0]
+                return got.text
+            if not got.again:
+                break
+            wait = got.wait if got.wait is not None else 0.0 if got.there else self.backoff_s * 2 ** attempt * (0.5 + random.random())
+            if attempt < retries and wait:
+                await asyncio.sleep(wait)
+        if got.there:                     # the service is there; it is this question that it has no answer to
+            self.failures, self.unsure = 0, False
+            self.stats["declined"] += 1
             raise LLMUnavailable(got.why[:250])
+        self.failures += 1
+        self.stats["failed"] += 1
+        if self.failures >= self.trip_after:
+            self.resting_until, self.unsure = time.monotonic() + self.rest_s, True
+            self.failures = self.trip_after - 1     # after the rest, one more failure is enough
+            self.stats["outages"] += 1
+        raise LLMUnavailable(got.why[:250])
 
     async def _once(self, messages: list[dict], temperature: float, schema: dict | None, timeout: float) -> Answer:
         resp = await self._post(messages, temperature, schema, timeout)
@@ -261,23 +285,24 @@ class LLMClient:
             return Answer(None, f"HTTP {resp.status_code}", there=False, wait=min(15.0, float(after.group())) if after else None)
         return Answer(None, f"HTTP {resp.status_code}: {said}", again=False, there=False)      # wrong key, wrong model, a prompt that is too long, no money left: asking again does not help
 
-    def _without_key(self, said: str) -> str:
+    def _without_key(self, said: str, answer: bool = False) -> str:
         """What a server says, without the key. Some quote it when they do not like it, and some gateways say so in the place of an answer; and what is said here is kept,
-        and shown to the model. If a piece of the key is left after it has been taken out (because it is cut off, or written in another way: %2F for /), nothing of it is repeated."""
-        key = self.cfg["api_key"]
-        if len(key) < 12:             # (no secret: what one writes for a server that does not ask for one)
-            return said
-        said, low = said.replace(key, "[key]"), key.casefold()
-        there = said.casefold()
-        return "(it quotes the key)" if any(low[i:i + 8] in there for i in range(min(8, len(low) - 8), len(low) - 7)) else said
+        and shown to the model. If a piece of the key is left after it has been taken out (because it is cut off, or written in another way), nothing of it is repeated.
+        In an ``answer`` only what cannot be a word counts as a piece: a usual dummy is "sk-no-key-required", and there are locks that need no key, too."""
+        key, pieces = self.cfg["api_key"], self._mixed if answer else self._mixed | self._long
+        if len(key) >= 4 and (pieces or not answer):
+            said = said.replace(key, "[key]")
+        bare = _bare(said) if pieces else ""
+        return "(it quotes the key)" if any(p in bare for p in pieces) else said
 
     async def _post(self, messages: list[dict], temperature: float, schema: dict | None, timeout: float):
         path, headers, body = self.speaks.request(self.cfg, messages, self.json_mode, schema, temperature, self.max_tokens)
+        content = json.dumps(body, ensure_ascii=False).encode("utf-8", "replace")       # (what cannot be written is no fault of the server's, and no reason not to ask)
         self.stats["requests"] += 1
         if self.http is None and self._own is None:      # (a proxy is for the way out, not for a server on this machine)
             here = (urlsplit(self.cfg["base_url"]).hostname or "").startswith(("127.", "localhost", "::1"))
             self._own = httpx.AsyncClient(trust_env=not here, limits=httpx.Limits(max_connections=int(self.cfg.get("concurrency") or 8) + 4))
-        return await (self.http or self._own).post(self.cfg["base_url"] + path, json=body, headers=headers, timeout=timeout)
+        return await (self.http or self._own).post(self.cfg["base_url"] + path, content=content, headers={"content-type": "application/json", **headers}, timeout=timeout)
 
     async def aclose(self) -> None:
         if self._own is not None:
@@ -295,8 +320,7 @@ class LLMClient:
             return got
         if not isinstance(got.text, str):
             return Answer(None, "the answer is not a text", there=False)
-        text = got.text[-MOST_SAID:].encode("utf-8", "replace").decode("utf-8")        # (half a character would keep the next question from being sent)
-        return replace(got, text=self._without_key(text))
+        return replace(got, text=self._without_key(_writable(got.text[-MOST_SAID:]), answer=True))
 
     def summary(self) -> dict:
         s = sorted(self.seconds)

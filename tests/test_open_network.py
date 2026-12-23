@@ -953,7 +953,7 @@ def test_a_node_whose_agent_asks_a_model(tmp_path, monkeypatch):
             # the model goes away: the rules carry on
             server.should_exit = True
             await task
-            alice.agent.profile.add_need(text="I need some oolong tea", kind=PHYSICAL, category="tea", max_price=20.0)
+            alice.agent.profile.add_need(text="oolong tea", kind=PHYSICAL, category="tea", max_price=20.0)
             alice.model.client.backoff_s = shop.model.client.backoff_s = 0.0
             for _ in range(3):
                 for n in nodes:

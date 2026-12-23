@@ -18,7 +18,7 @@ from agora.ranking.pipeline import Candidate
 from agora.sim import words
 from agora.sim.relay import Relay, main as bring_answers
 from agora.sim.run import run_world
-from agora.sim.world import SimConfig
+from agora.sim.world import SimConfig, World
 from agora.sim.worded import StandIn
 from agora.skills.market import NEED_FIT_MIN, need_fit
 
@@ -342,6 +342,24 @@ def test_in_an_economy_with_words_who_can_read_gets_what_was_asked_for(tmp_path)
         assert r["words"]["requests"] >= r["words"]["somebody_had_it"] >= 1 and abs(r["money"]["drift"] if "money" in r else 0) < 0.01
     again = small(tmp_path, "d", stand_in=errs())
     assert {k: v for k, v in again.items() if k != "wall_seconds"} == {k: v for k, v in reads.items() if k != "wall_seconds"}
+
+
+def test_what_a_reviewer_sells_on_is_still_what_it_was():
+    async def scenario():
+        world = World(SimConfig(consumers=6, rounds=6, seed=4, words=True, stand_in=errs()))
+        await world.setup()
+        try:
+            for r in range(6):
+                await world.run_round(r)
+            whole = {lst.title: lst for lst in world.truth.values() if "open-box" not in lst.tags}
+            used = [lst for lst in world.truth.values() if "open-box" in lst.tags]
+            assert used
+            for lst in used:
+                was = whole[lst.title.removeprefix("[open box] ")]
+                assert lst.spec == was.spec is not None and was.description in lst.description
+        finally:
+            await world.close()
+    asyncio.run(scenario())
 
 
 def test_the_stand_in_errs_as_often_as_it_is_told_to():

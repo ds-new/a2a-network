@@ -105,7 +105,7 @@ def test_recommendations_that_were_asked_for_do_not_count_against_who_gave_them(
     first = [make_endorsement(friend, offer_token=offer(f"s{i}", ttl=200)) for i in range(4)]
     for t in first:
         clock.get_clock().advance(1)
-        assert s.add(t, asked=True) is not None
+        assert s.add(t, asked="books") is not None
     for i in range(12):
         clock.get_clock().advance(1)
         s.add(make_endorsement(friend, offer_token=offer(f"t{i}", ttl=200)))
@@ -119,9 +119,9 @@ def test_answers_to_one_question_do_not_push_out_those_to_another(monkeypatch):
     s.shares["tea", "sellers"] = s.shares["coffee", "sellers"] = 4
     mine = [t for t in (offer(f"a{i}", "tea") for i in range(60)) if lot_of(KeyPair.from_seed("x").did) >= 0][:10]
     for t in mine:
-        s.add(t, asked=True)
+        s.add(t, asked="tea")
     for i in range(200):
-        s.add(offer(f"junk{i}"), asked=True)
+        s.add(offer(f"junk{i}"), asked="coffee")
     assert set(mine) <= {t for t, _ in s.offers.values()} and len(s._asked) == 30
 
 
@@ -131,9 +131,9 @@ def test_what_was_asked_for_is_spared_wherever_something_has_to_go():
     other = [n for n in (f"y{i}" for i in range(400)) if lot_of(KeyPair.from_seed(n).did) & 1][:3]
     wish = [offer(n, ttl=200) for n in other]
     s.add(wish[0])
-    assert s.add(wish[0], asked=True) is None and len(s._asked) == 1                                   # it was here already: from now on it stays
-    s.add(make_endorsement(KeyPair.from_seed("fan"), offer_token=wish[1]), asked=True)                 # the offer that it is about, too
-    s.add(wish[2], asked=True)
+    assert s.add(wish[0], asked="books") is None and len(s._asked) == 1                                   # it was here already: from now on it stays
+    s.add(make_endorsement(KeyPair.from_seed("fan"), offer_token=wish[1]), asked="books")                 # the offer that it is about, too
+    s.add(wish[2], asked="books")
     for i in range(200):                                                                              # the table for offers overflows
         s.add(offer(f"n{i}", f"topic{i % 20}"))
     assert set(wish) <= {t for t, _ in s.offers.values()} and s.count("offer") <= 40
@@ -144,7 +144,7 @@ def test_what_was_asked_for_is_spared_wherever_something_has_to_go():
         s.gc()
     assert s.shares and set(wish) <= {t for t, _ in s.offers.values()}
     s.owner = KeyPair.from_seed("me").did
-    s.add(offer("me"), asked=True)
+    s.add(offer("me"), asked="books")
     assert len(s._asked) == 4                                                                         # (what is our own needs no such reason)
 
 
@@ -234,7 +234,7 @@ def test_what_a_seller_publishes_does_not_say_what_it_costs():
             says = verify_capability_card(s.capability_card())["categories"]["coffee"]["priceFrom"]
             assert floor < says <= 1.06 * floor + 0.01 and says == s.price_for("coffee")
             assert s.lowest_price(Listing(sku="x", kind=PHYSICAL, title="x", description="x", category="coffee", tags=[], list_price=99.0, cost=s.unit_cost("coffee"), inventory=1, ship_regions=["SG"])) == says      # one number, on every way
-        assert len({s.nobody_knows("coffee") for s in shops}) == 8 and len({shops[0].nobody_knows(c) for c in ("coffee", "tea", "inputs of coffee")}) == 3
+        assert len({s.nobody_knows("coffee") for s in shops}) == 8 and len({shops[0]._a_little(c) for c in ("coffee", "tea", "books")}) == 3
     run(scenario)
 
 
@@ -243,12 +243,12 @@ def test_what_a_maker_asks_for_does_not_say_what_its_work_costs():
         roaster = w.maker("roaster", stock=0)
         await w.up()
         s = roaster.seller
-        exact = round(s.price_for("coffee") / (1 + s.min_margin) - s.capabilities["coffee"]["unit_cost"], 2)
+        work = s.capabilities["coffee"]["unit_cost"]
+        exact = round(s.price_for("coffee") / (1 + s.min_margin) - work, 2)
         need = roaster.request_input(RAW)
-        assert need.max_price == exact and 0.94 * exact - 0.01 <= need.brief()["maxPrice"] < exact
+        assert exact - 0.06 * s.unit_cost("coffee") - 0.01 <= need.max_price < exact
         it = verify_intent(await roaster.buyer.publish_intent(need))
-        assert it["maxPrice"] == need.brief()["maxPrice"] == need.says
-        assert s.nobody_knows(f"inputs: {RAW}") != s.nobody_knows("coffee")                            # (the same one twice would be one unknown in two equations)
+        assert it["maxPrice"] == need.brief()["maxPrice"] == need.max_price                            # (one number, for itself and for everybody)
         mine = roaster.buyer.profile.add_need(text="a mug", kind=PHYSICAL, category="home", max_price=9.0)
         assert mine.brief()["maxPrice"] == 9.0                                                         # (a person's limit says nothing but itself)
     run(scenario)
@@ -258,7 +258,7 @@ def test_the_smallest_limit_that_is_answered_is_not_the_floor():
     async def scenario(w):
         shop, alice, need = await asked(w, "coffee", things=("beans",))
         (lst,) = shop.listings.values()
-        least, floor = shop.lowest_price(lst), shop.floor_price(lst)
+        least, floor = shop.lowest_price(lst), round(1.15 * lst.cost, 2)
 
         def answered(most):
             return bool(shop.could_answer({"kind": PHYSICAL, "category": "coffee", "maxPrice": most, "quantity": 1, "region": "SG"}))
@@ -472,7 +472,7 @@ def test_an_article_to_read_is_never_below_what_is_said_to_be_its_least():
     async def scenario(w):
         shop = shop_of(w)
         lst = Listing(sku="e", kind=INFORMATION, title="t", description="d", category="travel", tags=[], list_price=6.0, cost=0.0, content="x")
-        assert 3.0 < shop.lowest_price(lst) <= 3.18 + 0.01
+        assert shop.lowest_price(lst) == 3.0
         cheap = beans(price=17.3, cost=15.0)
         assert shop.lowest_price(cheap) <= 17.3                                                       # never more than the price on the label
     run(scenario)
