@@ -6,14 +6,14 @@
 
 ## 1. 起一个节点
 
-```bash
-python -m agora.node --config examples/localnet/roaster.toml            # 一直跑，直到 Ctrl-C / SIGTERM
-python -m agora.node --config roaster.toml --ticks 20                   # 跑 20 轮后退出
-python -m agora.node --config roaster.toml --ticks 20 --hold            # 跑 20 轮后停止决策，但继续提供服务
-python -m agora.node --config mei.toml --page                           # 打印委托人网页的地址（节点要在运行）
-python -m agora.node --config shop.toml --whoami                        # 打印智能体和委托人的 DID（银行按后者开户）
-agora-node --config roaster.toml                                        # pip install -e . 之后的脚本入口
-```
+| 命令 | 做什么 |
+|---|---|
+| `python -m agora.node --config examples/localnet/roaster.toml` | 一直跑，直到 Ctrl-C / SIGTERM |
+| `python -m agora.node --config roaster.toml --ticks 20` | 跑 20 轮后退出 |
+| `python -m agora.node --config roaster.toml --ticks 20 --hold` | 跑 20 轮后停止决策，但继续提供服务 |
+| `python -m agora.node --config mei.toml --page` | 打印委托人网页的地址（节点要在运行） |
+| `python -m agora.node --config shop.toml --whoami` | 打印智能体和委托人的 DID（银行按后者开户） |
+| `agora-node --config roaster.toml` | pip install -e . 之后的脚本入口 |
 
 启动顺序：
 
@@ -98,7 +98,7 @@ config error: input[0].category: 'raw:tea' is not an input of any capability
 
 **[model]**：一个替你读的语言模型。你要的是「电磁炉能用的平底锅，不要特氟龙」，它去读每一份报价，看哪一份是；你在卖东西的话，它也替你看别人要的是不是你有的。价格上限、信不信得过、买不买，还是代码管。不写这一节，智能体只看字面：它挑出最像的给你看，自己不下单，除非你写的就是品类的名字，或者和东西的名字一个字符都不差。没有模型，又没有人可问（`mode = "auto"`），别的需求就一直开着；启动时日志里会说是哪几条。
 
-用 Claude，先把 API key 放进环境变量 `ANTHROPIC_API_KEY`，再写两行：
+用 Claude，先把 API key 放进环境变量 `ANTHROPIC_API_KEY`（想先试试：`python -m agora.node.localnet --dir /tmp/agora-claude --claude`，第 8 节），再写两行：
 
 ```toml
 [model]
@@ -119,6 +119,8 @@ provider = "anthropic"        # 用 claude-sonnet-5-5；要换别的就再写一
 | record | false | 把它看到什么、说了什么、后来怎样写进 `trajectories.jsonl` |
 | looks_on | false | 只旁观：照样问它、记下来，但照规则办。想先看看它靠不靠得住，用这个（要同时开 record） |
 | decides | false | 买不买、给你看什么也由它定（仍在代码允许的范围内）。问的次数约是只读的八倍，测下来没有更好 |
+
+问一次花多少：在实验的市场里，一次提问平均约 800 个 token，回答不到 50 个，一个智能体一周问三四次。按 Sonnet 5.5 现在的[价格](https://platform.claude.com/docs/en/about-claude/pricing)（每百万 token 输入 2 美元、输出 10 美元），一次约 0.002 美元；它回答之前想的那一段另算，`effort` 越高越多。
 
 它会看到你在找什么（你的原话）和报价的文字；只读的时候，看不到你的价格上限、喜好和买过什么。地址不在本机的必须是 https，或者写明 `allow_plain_http`。
 
@@ -152,15 +154,15 @@ provider = "anthropic"        # 用 claude-sonnet-5-5；要换别的就再写一
 
 三个工具：
 
-```bash
-python -m agora.node.crashtest --down 1 5          # 每个断点断一次
-python -m agora.node.crashtest --returns --down 1 5  # 同样，而且第一件货被退回去（路上 16 小时）
-python -m agora.node.crashtest --away              # 付款的人刚付完钱就离线一两天，同时银行或托管方再断一次
-python -m agora.node.crashtest --random 400        # 一次断两到五处，随机 400 组
-python -m agora.node.crashtest --busy 1000         # 谁也不等谁：每条消息要走多久随机抽，四次里三次还带故障
-python -m agora.node.localnet --dir /tmp/killed --ticks 20 --kill 15   # 真实进程，随机 kill -9 十五次
-python -m agora.node.audit /tmp/killed/state/bank /tmp/killed/state/escrow   # 离线对账
-```
+| 命令 | 做什么 |
+|---|---|
+| `python -m agora.node.crashtest --down 1 5` | 每个断点断一次 |
+| `python -m agora.node.crashtest --returns --down 1 5` | 同样，而且第一件货被退回去（路上 16 小时） |
+| `python -m agora.node.crashtest --away` | 付款的人刚付完钱就离线一两天，同时银行或托管方再断一次 |
+| `python -m agora.node.crashtest --random 400` | 一次断两到五处，随机 400 组 |
+| `python -m agora.node.crashtest --busy 1000` | 谁也不等谁：每条消息要走多久随机抽，四次里三次还带故障 |
+| `python -m agora.node.localnet --dir /tmp/killed --ticks 20 --kill 15` | 真实进程，随机 kill -9 十五次 |
+| `python -m agora.node.audit /tmp/killed/state/bank /tmp/killed/state/escrow` | 离线对账 |
 
 `crashtest` 里六个智能体（银行、物流、托管、批发商、制造商、一个人）做几天生意，一个一个轮流动作（`--busy` 除外），断点有四种：要写第 k 条记录之前死、刚写完第 k 条就死、第 k 个请求处理了但答复丢了、第 k 个请求迟到十分钟（发的人早就放弃了，它才到）。死掉的离线 8 小时或 40 小时，再从磁盘起来。每一轮结束后从银行流水和托管合约对账：钱不多不少；一条需求不付两次；付了款的都发过货，没付款的都没发；原料、成品件数对得上；没有悬着的订单。
 
@@ -215,12 +217,13 @@ curl -s -H "Authorization: Bearer $TOKEN" $LOCAL/local/need \
 
 ## 8. 本地网络
 
-```bash
-python -m agora.node.localnet --dir /tmp/agora-localnet --ticks 12           # 10 个进程，约 15 秒
-python -m agora.node.localnet --dir /tmp/agora-me --with-me                  # 加上你自己，直到 Ctrl-C
-python -m agora.node.localnet --dir /tmp/agora-100 --ticks 12 --agents 100   # 100 个进程
-python -m agora.node.localnet --dir /tmp/killed --ticks 20 --kill 15         # 边跑边 kill -9
-```
+| 命令 | 做什么 |
+|---|---|
+| `python -m agora.node.localnet --dir /tmp/agora-localnet --ticks 12` | 10 个进程，约 15 秒 |
+| `python -m agora.node.localnet --dir /tmp/agora-me --with-me` | 加上你自己，直到 Ctrl-C |
+| `python -m agora.node.localnet --dir /tmp/agora-claude --claude` | 同样，而且由 Claude 替你读报价；要先把 API key 放进环境变量 `ANTHROPIC_API_KEY` |
+| `python -m agora.node.localnet --dir /tmp/agora-100 --ticks 12 --agents 100` | 100 个进程 |
+| `python -m agora.node.localnet --dir /tmp/killed --ticks 20 --kill 15` | 边跑边 kill -9 |
 
 目录必须是空的或不存在。里面有每个智能体的配置、`state/<name>/` 和 `logs/<name>.log`，跑完可以逐个翻看。钱从哪来：localnet 先给每个节点生成身份，再把每个委托人的 DID 和初始余额写进银行的配置。跑完打印每个智能体买卖了什么、余额变化、每一笔成交，并对账。
 

@@ -12,12 +12,14 @@ import asyncio
 import json
 import os
 import stat
+import threading
 import time
 from itertools import takewhile
 from pathlib import Path
 
 import httpx
 import pytest
+import uvicorn
 
 from agora import clock
 from agora.agents.base import Peer
@@ -29,9 +31,11 @@ from agora.crypto import KeyPair
 from agora.node import store as st
 from agora.node.config import ConfigError, load_config, parse_config
 from agora.node.localnet import LocalNet, cast_scaled, format_totals, free_ports, summarize, write_configs
+from agora.node.localnet import main as localnet_main
 from agora.node.principal import AutoPrincipal
 from agora.node.runtime import Node, Services, build_agent, buy_face, sell_face
 from agora.protocol.store import ObjectStore
+from agora.sim.claude_api import MessagesAPI
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples" / "localnet"
 SERVICES = {"bank": "http://127.0.0.1:9001", "escrows": ["http://127.0.0.1:9003"], "logistics": "http://127.0.0.1:9002"}
@@ -483,6 +487,47 @@ def test_a_network_with_you_in_it(tmp_path):
     assert all(c == 0 for c in codes.values()), codes
     books = net.audit()
     assert books["problems"] == []
+
+
+def test_a_network_in_which_claude_reads_for_you(tmp_path, monkeypatch, capsys):
+    """``localnet --claude``: one flag and a key, and what you ask for in words of your own is found and bought."""
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    with pytest.raises(SystemExit):
+        localnet_main(["--dir", str(tmp_path / "none"), "--claude"])
+    assert "ANTHROPIC_API_KEY" in capsys.readouterr().err and not (tmp_path / "none").exists()
+
+    def reads(ask):
+        obs = json.loads(ask.messages[-1]["content"])
+        return json.dumps({"requests": [{"id": r["id"], "why": "loose leaf, roasted", "fits": [o["id"] for o in obs["offers"] if "oolong" in o["title"]], "open": []} for r in obs["requests"]], "steers": []})
+    api, (port,) = MessagesAPI(reads), free_ports(1)
+    server = uvicorn.Server(uvicorn.Config(api.app, host="127.0.0.1", port=port, log_level="warning"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-only-a-test-0123456789")
+    nodes = write_configs(tmp_path, tick_seconds=0.3, with_me=True, claude=True)
+    model = load_config(tmp_path / "me.toml").model
+    assert (model.provider, model.name, model.base_url) == ("anthropic", "claude-sonnet-5-5", "https://api.anthropic.com") and load_config(tmp_path / "alice.toml").model is None
+    text = (tmp_path / "me.toml").read_text()
+    assert "sk-ant" not in text
+    (tmp_path / "me.toml").write_text(text.replace('provider = "anthropic"', f'provider = "anthropic"\nbase_url = "http://127.0.0.1:{port}"'))      # (the real one is not asked here)
+    net = LocalNet(tmp_path, nodes, ticks=10**9, timeout=60)
+    assert "ANTHROPIC_API_KEY" in net._env("me") and "ANTHROPIC_API_KEY" not in net._env("alice")
+    try:
+        net.start()
+        url, key = net.page("me").split("#")
+        assert httpx.post(url.replace("/ui", "/need"), headers={"authorization": f"Bearer {key}"}, trust_env=False, json={
+            "text": "roasted oolong, loose and not in bags", "kind": "physical", "category": "tea", "max_price": 22}).status_code == 201
+        end = time.monotonic() + 40
+        while time.monotonic() < end and not net.get_state(nodes[-1])["principal"]["arrived"]:
+            time.sleep(0.3)
+        assert [a["title"] for a in net.get_state(nodes[-1])["principal"]["arrived"]] == ["oolong tea leaves"]
+    finally:
+        codes = net.stop()
+        server.should_exit = True
+        thread.join(10)
+    assert all(c == 0 for c in codes.values()) and net.audit()["problems"] == []
+    assert api.asked and api.turned_down == [] and all(a.model == "claude-sonnet-5-5" for a in api.asked)
+    assert "sk-ant" not in "".join(p.read_text(errors="replace") for p in tmp_path.rglob("*") if p.is_file())
 
 
 # --------------------------------------------------------------------------- a generated network of any size

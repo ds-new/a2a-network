@@ -4,6 +4,7 @@
     python -m agora.node.localnet --dir /tmp/agora-100 --ticks 12 --agents 100    # a generated network
     python -m agora.node.localnet --dir /tmp/agora-kill --ticks 20 --kill 15      # kill -9 at random, 15 times
     python -m agora.node.localnet --dir /tmp/agora-me --with-me                   # you are in it, with a page in your browser
+    python -m agora.node.localnet --dir /tmp/agora-claude --claude                # ... and Claude reads for you
 
 Writes one config per agent into ``--dir``, starts each agent as its own ``python -m agora.node``
 subprocess on free ports, waits until every node has run ``--ticks`` ticks, then reads every node's
@@ -40,6 +41,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..crypto import KeyPair
+from ..llm import CLAUDE
 from . import store as st
 from .audit import audit, report
 
@@ -351,9 +353,9 @@ def free_ports(n: int) -> list[int]:
 
 
 def write_configs(base: Path, *, small: bool = False, tick_seconds: float = 1.0, agents: int = 0,
-                  with_me: bool = False) -> list[dict]:
+                  with_me: bool = False, claude: bool = False) -> list[dict]:
     """Create state dirs, identities and config files; returns [{name, role, config, state_dir, funds, did...}].
-    ``agents`` > 0 asks for a generated network of that many processes instead of the small cast."""
+    ``agents`` > 0 asks for a generated network of that many processes instead of the small cast. ``claude``: who reads for ``me``."""
     base.mkdir(parents=True, exist_ok=True)
     specs = cast_scaled(agents) if agents else cast(small=small)
     if with_me:
@@ -382,6 +384,8 @@ def write_configs(base: Path, *, small: bool = False, tick_seconds: float = 1.0,
         if "input" in spec:
             doc["input"] = spec["input"]
         doc["principal"] = spec.get("principal", {"mode": "auto"})
+        if claude and spec["name"] == "me":
+            doc["model"] = {"provider": "anthropic"}
         nodes.append({"name": spec["name"], "role": spec["role"], "doc": doc, "funds": spec["funds"],
                       "principal": principal, "state_dir": sd})
     infra = [
@@ -423,8 +427,10 @@ class LocalNet:
         self.away: dict[str, float] = {}      # killed just now -> when it is started again
         self._next_kill = 0.0
 
-    def _env(self) -> dict:
+    def _env(self, name: str) -> dict:
         env = dict(os.environ)
+        if name != "me":
+            env.pop(CLAUDE["key"], None)         # (nobody else in this network has any business with it)
         env["PYTHONPATH"] = str(ROOT) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
         env.setdefault("PYTHONUNBUFFERED", "1")
         return env
@@ -438,7 +444,7 @@ class LocalNet:
         left = max(1, self.ticks - self._ticks_on_disk(n))
         cmd = [sys.executable, "-m", "agora.node", "--config", str(n["config"]), "--ticks", str(left), "--hold",
                "--log-level", "info"]
-        self.procs[n["name"]] = subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT, env=self._env(),
+        self.procs[n["name"]] = subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT, env=self._env(n["name"]),
                                                  cwd=str(self.base), start_new_session=True)
 
     def _stir(self) -> None:
@@ -712,11 +718,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--seed", type=int, default=0, help="which processes --kill picks, and when")
     ap.add_argument("--with-me", action="store_true",
                     help="one more agent whose principal is you: prints the address of your page and runs until Ctrl-C")
+    ap.add_argument("--claude", action="store_true",
+                    help=f"the same, and your agent has Claude read what it is offered; your API key is expected in {CLAUDE['key']}")
     ap.add_argument("--timeout", type=float, default=None, help="give up (and kill everything) after this many seconds")
     ap.add_argument("--json", action="store_true", help="also print the summary as JSON")
     args = ap.parse_args(argv)
     if args.agents and args.small:
         ap.error("--agents and --small are two different casts")
+    if args.claude and not os.environ.get(CLAUDE["key"]):
+        ap.error(f"--claude needs your API key in the environment variable {CLAUDE['key']}")
+    args.with_me = args.with_me or args.claude
     if args.with_me:
         args.ticks = 10**9
     if args.tick_seconds is None:   # every process gets a turn within a tick, whatever the number of cores
@@ -729,7 +740,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     t0 = time.monotonic()
     try:
-        nodes = write_configs(base, small=args.small, tick_seconds=args.tick_seconds, agents=args.agents, with_me=args.with_me)
+        nodes = write_configs(base, small=args.small, tick_seconds=args.tick_seconds, agents=args.agents, with_me=args.with_me, claude=args.claude)
     except ValueError as exc:
         print(f"localnet: {exc}", file=sys.stderr)
         return 2
@@ -739,7 +750,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.with_me:
             net.start()
             print(f"\nYour agent is in. Open this in your browser (it holds the key to your agent, do not pass it on):\n\n  "
-                  f"{net.page('me')}\n\nTry asking for: oolong tea leaves, category tea, up to 22.\n"
+                  f"{net.page('me')}\n\nTry asking for: {'roasted oolong, loose and not in bags' if args.claude else 'oolong tea leaves'}, category tea, up to 22.\n"
                   f"{len(nodes)} processes are running. Ctrl-C stops them and checks the books.", flush=True)
             net.serve()
             states = {n["name"]: net.get_state(n) for n in nodes}
