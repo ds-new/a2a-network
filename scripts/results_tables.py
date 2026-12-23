@@ -189,7 +189,7 @@ class Page:
         return self.table([self.t("和两边都主动的差", "less the network with both"), *map(self.head, keys)],
                           [[self.arm(a), *(self.diff("full", a, k) for k in keys)] for a in arms])
 
-    WORDS = {"category": ("看品类和价格", "goes by category and price"), "exact-words": ("字面全对才买，否则问人（没有模型的节点）", "buys only if every word is there, else asks (a node without a model)"),
+    WORDS = {"category": ("看品类和价格", "goes by category and price"), "exact-words": ("最像的拿来问人（没有模型的节点）", "brings what is most like it before the person (a node without a model)"),
              "reads": ("有大模型读（替身，按实测的错误率）", "has a model that reads (a stand-in that errs as often as measured)")}
     WORDS_KEYS = ("words.share_met", "words.share_met_of_those_somebody_had", "words.sent_back", "words.asked_about", "words.answers_right", "words.questions", "welfare.value_created", "welfare.to_persons", "welfare.to_sellers")
 
@@ -224,7 +224,7 @@ class Page:
         got = json.loads(f.read_text())
         plain, hostile, three = (got[k] for k in ("plain", "hostile", "three requests at once"))
         arms = list(plain["score"])
-        names = {arms[0]: self.t("看品类和价格", "goes by category and price"), arms[1]: self.t("字面全对才买，否则问人", "buys only if every word is there, else asks")}
+        names = {arms[0]: self.t("看品类和价格", "goes by category and price"), arms[1]: self.t("不会读，拿来问人", "cannot read, and asks the person")}
 
         def right(part: dict, arm: str) -> str:
             s = part["score"][arm]
