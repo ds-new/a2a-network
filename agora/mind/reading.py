@@ -60,6 +60,7 @@ class Reader:
         self.answering = True            # (the last time it was asked)
         self._looked_at: set[tuple[str, str]] = set()      # while it only looks on: what it has been asked about
         self._calls = (0, 0)             # (day, calls made)
+        self._for_others = 0             # ... of these, to read what others ask for
 
     def skill(self) -> Skill:
         return Skill("read_offers", "Which of these offers are what the open needs ask for, by their words.", {"items": "candidate item ids"},
@@ -70,11 +71,18 @@ class Reader:
         """Is what it says about a text what counts?"""
         return self.answering and not self.looks_on
 
-    def _may_call(self) -> bool:
+    def _may_call(self, for_others: bool = False) -> bool:
+        """``for_others``: to read what strangers ask for. They can have half of the day's questions at most, or somebody who invents
+        requests could use them all up, and then nothing is read for our own principal."""
         day = int(clock.now() // 86400)
-        n = self._calls[1] if self._calls[0] == day else 0
-        self._calls = (day, n)
-        return self.calls_per_day is None or n < self.calls_per_day
+        if self._calls[0] != day:
+            self._calls, self._for_others = (day, 0), 0
+        return self.calls_per_day is None or (self._calls[1] < self.calls_per_day and (not for_others or self._for_others < (self.calls_per_day + 1) // 2))
+
+    @property
+    def reads_for_others(self) -> bool:
+        """Is there anything left today for what others ask for?"""
+        return self.counts and self._may_call(for_others=True)
 
     def unread(self, agent, needs: list, items: list) -> tuple[list, list]:
         """The requests and the offers there is something to find out about, the likeliest first; of several that say the same, one."""
@@ -121,16 +129,17 @@ class Reader:
 
         def new(r: dict, o: dict) -> bool:
             return self._may_answer(r, o) and (r["intentId"], wording(o)) not in agent.answers and (r["intentId"], wording(o)) not in self._looked_at
-        some = [r for r in requests if asks_more(r["text"], r["category"]) and any(new(r, o) for o in offers)][:12]
+        some = [r for r in requests if asks_more(r["text"], r["category"]) and any(new(r, o) for _, o in agent.could_answer(r))][:12]
         news = list({wording(o): o for o in offers if any(new(r, o) for r in some)}.values())[: self.max_items]
         if not news:
             return
-        if not self._may_call():
-            self.answering = False
-            agent.metrics.inc("reader_out_of_budget")
+        if not self._may_call(for_others=True):
+            agent.metrics.inc("reader_out_of_budget")       # (what is asked for from now on is not read today, and so not answered)
             return
+        before = self._calls[1]
         verdicts, _ = await self.judge(agent, [{"id": r["intentId"], "text": r["text"], "kind": r["kind"], "category": r["category"], "quantity": int(r.get("quantity") or 1)}
                                                for r in some], news)
+        self._for_others += self._calls[1] - before
         by_id = {o["offerId"]: o for o in news}
         for (rid, oid), v in verdicts.items():
             if self.looks_on:

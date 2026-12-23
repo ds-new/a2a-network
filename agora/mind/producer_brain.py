@@ -119,7 +119,7 @@ class ProducerRuleBrain:
                     continue  # a test report is not pitched to the producer it rates
                 if a["source"] == "intent" and answer is not None and answer.get(a["intentId"]) != offer["offerId"]:
                     continue  # they have asked for something, and this is not it (or something else we have is it more)
-                price = agent.private_price(offer, a) if self.news_only else offer["price"]["amount"]
+                price = agent.private_price(offer, (a.get("priceMax") or {}).get(offer["kind"]), did) if self.news_only else offer["price"]["amount"]
                 if self.news_only and a["source"] != "intent" and price == offer["price"]["amount"]:
                     continue           # their agent has it from the network, or can look it up: that is no reason to ring the bell
                 if a["source"] != "intent" and (agent.leave_alone(did) or agent.sent_lately(did, offer) or agent.too_much_for(did, offer, price)):

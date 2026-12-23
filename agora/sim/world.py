@@ -590,7 +590,7 @@ class World:
         face.private_prices = self.cfg.private_prices and self.cfg.news_only
         if self.cfg.words:
             face.on_propose = lambda did, offer, request: self.worded.note_answer(self, face, did, offer, request)
-            if meta["honest"] and meta["role"] in ("maker", "media", "creator"):
+            if meta["honest"] and meta["role"] in ("maker", "media", "creator", "reviewer"):
                 if self._has_model(meta["name"]):
                     face.text_reader = Reader(self._client(), log=self._log(), looks_on=self.cfg.llm_looks_on)
                 elif self.cfg.stand_in is not None:

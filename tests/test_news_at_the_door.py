@@ -53,7 +53,7 @@ async def at_the_door(w, *, most=40.0, price=45.0, cost=15.0, like="coffee", lis
 
 
 @pytest.mark.parametrize("most, price, cost, asks", [
-    (40.0, 45.0, 15.0, 28.62),            # too dear for them, and there is room: halfway between 17.25 and 40
+    (40.0, 45.0, 15.0, (28.62, 29.49)),   # too dear for them, and there is room: halfway between 17.25, or a little more, and 40
     (40.0, 30.0, 15.0, None),             # everybody can have it for less than they would pay: nothing to tell
     (16.0, 45.0, 15.0, None),             # not at a price that leaves something for the seller
     (44.0, 45.0, 40.0, None),             # hardly cheaper than what everybody pays (and under cost plus margin)
@@ -63,11 +63,26 @@ def test_a_price_for_one_is_halfway_between_what_both_can_live_with(most, price,
         shop, alice = await at_the_door(w, most=most, price=price, cost=cost)
         await shop.step()
         got = [c.offer for c in alice.queue]
-        assert [o["price"]["amount"] for o in got] == ([] if asks is None else [asks])
+        assert len(got) == (asks is not None) and all(asks[0] <= o["price"]["amount"] <= asks[1] for o in got)
         assert shop.count("private_prices") == shop.count("proposals") == len(got)
         for o in got:
             assert o["for"] == alice.did and o["insteadOf"] == shop.active_offer_tokens()[0][1]["offerId"] and o["referral"]["bps"] == 0
             assert o["expiresAt"] - o["createdAt"] <= 2 * DAY
+    run(scenario)
+
+
+def test_a_price_for_one_does_not_tell_them_what_is_the_least_the_seller_would_take():
+    """Halfway between the floor and what they said they would pay: that would be one equation with one unknown."""
+    async def scenario(w):
+        shop, alice = await at_the_door(w)
+        offer, floor = shop.active_offer_tokens()[0][1], 17.25
+        guess = [2 * shop.private_price(offer, 40.0, f"did:key:{i}") - 40.0 for i in range(200)]
+        assert min(guess) >= floor - 0.02 and max(guess) <= 1.1 * floor + 0.02 and len({round(g, 1) for g in guess}) > 10
+        assert len({shop.private_price(offer, 40.0, alice.did) for _ in range(20)}) == 1                 # asking again does not help
+        a, b = (2 * shop.private_price(offer, m, alice.did) - m for m in (40.0, 30.0))
+        assert abs(a - b) < 0.05                                                                       # nor does asking with another limit
+        again = shop_of(w, "rival")
+        assert again._secret != shop._secret and shop._secret.hex() not in json.dumps(shop.capabilities)
     run(scenario)
 
 
@@ -91,9 +106,10 @@ def test_information_is_cheaper_for_who_would_not_have_bought_it():
         need = alice.profile.add_need(text="travel", kind=INFORMATION, category="travel", max_price=4.0)
         await shop.step()
         (c,) = alice.queue
-        assert c.offer["price"]["amount"] == 3.5 and "content" not in c.offer          # between half its price and what is the most for her
+        paid = c.offer["price"]["amount"]
+        assert 3.5 <= paid <= 3.65 and "content" not in c.offer                        # between half its price and what is the most for her
         rep = await alice.step()
-        assert need.status == "satisfied" and rep["purchases"][0]["unitPrice"] == 3.5
+        assert need.status == "satisfied" and rep["purchases"][0]["unitPrice"] == paid
         assert shop.active_offer_tokens()[0][1]["price"]["amount"] == 6.0
     run(scenario)
 
@@ -142,7 +158,7 @@ def test_nobody_else_can_use_it():
         deal = await bob.buy(Candidate(c.offer_id, c.token, c.offer, "search"), reservation=60.0)
         assert deal["status"] == "rejected" and bob.count("bought") == 0
         deal = await alice.buy(c, reservation=60.0)
-        assert deal["status"] == "completed" and deal["unitPrice"] <= c.offer["price"]["amount"] == 28.62
+        assert deal["status"] == "completed" and deal["unitPrice"] <= c.offer["price"]["amount"] < 29.5
         # it is not taken from somebody it is not for, either: bob gets it handed on as if it were for him
         shop.proposed.clear()
         with pytest.raises(Exception, match="somebody else"):
@@ -204,7 +220,7 @@ def test_what_was_promised_to_one_holds_for_two_days_and_across_a_restart():
         w.net.register(again.base_url, again.app)
         clock.get_clock().advance(1.9 * DAY)
         deal = await alice.buy(c, reservation=60.0)
-        assert deal["status"] == "completed" and deal["unitPrice"] <= 28.62
+        assert deal["status"] == "completed" and deal["unitPrice"] <= c.offer["price"]["amount"]
         clock.get_clock().advance(0.2 * DAY)
         deal = await alice.buy(c, reservation=60.0)
         assert deal["status"] != "completed"

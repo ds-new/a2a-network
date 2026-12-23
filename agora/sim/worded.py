@@ -159,7 +159,8 @@ def note_answer(world, seller, to: str, offer: dict, request: str | None) -> Non
         return
     ask = next((a for a in reversed(getattr(world.principals.get(to), "asked", ())) if a["text"] == got[1]["text"]), None)
     if ask is not None:
-        world.answered["what was asked for" if words.misses(ask, lst.spec) == 0 else "something else"] += 1
+        what = "what was asked for" if words.misses(ask, lst.spec) == 0 else "something else"
+        world.answered[what if world.meta[seller.did]["honest"] else f"{what}, from a cheat"] += 1
 
 
 def summary(world) -> dict:

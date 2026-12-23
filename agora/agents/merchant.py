@@ -31,6 +31,7 @@ were added for that:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import math
 from collections import Counter, defaultdict, deque
@@ -181,6 +182,7 @@ class MerchantAgent(AgoraAgent):
         self.logistics = logistics
         self.referral_bps = referral_bps
         self.min_margin = min_margin
+        self._secret = hashlib.blake2b(self.key.sign(b"agora/margins"), digest_size=32).digest()      # (for what nobody else is to work out)
         self.private_prices = True       # goes lower for one agent alone, where that makes a sale (False: comparison)
         self.info_floor = 0.5            # a copy more costs nothing: how far below the list price one may go for somebody for whom that is too much
         self.ttl_hours = ttl_hours
@@ -259,18 +261,21 @@ class MerchantAgent(AgoraAgent):
         old = self.input_cost.get(category)     # a moving average, so one cheap or dear lot does not make the price of the goods jump
         self.input_cost[category] = price if old is None else round(0.5 * old + 0.5 * price, 2)
 
-    def private_price(self, offer: dict, buyer: dict) -> float:
-        """At what price would this be news for a buyer (as its card or its request describes it)? What everybody can have for less than
-        they are willing to pay, their agent knows already. But if it costs more than that, and we can do it for less: then halfway between
-        what is the least for us and what is the most for them, so that both have something of it. Or if there is more of it on our shelf than
-        there should be. Never more than everybody pays."""
-        price, most = offer["price"]["amount"], (buyer.get("priceMax") or {}).get(offer["kind"])
+    def private_price(self, offer: dict, most: float | None, to: str) -> float:
+        """At what price would this be news for ``to``, who would pay ``most`` (as their card or their request says)? What everybody can have
+        for less than that, their agent knows already. But if it costs more, and we can do it for less: then halfway between what is the
+        least for us and what is the most for them, so that both have something of it. Or if there is more of it on our shelf than there
+        should be. Never more than everybody pays.
+        (Halfway would tell them what is the least for us. So we reckon with a little more than that, how much more nobody else can know; it
+        is always the same for one agent and one article, and asking again does not help.)"""
+        price = offer["price"]["amount"]
         listing = self.listings.get(self.sku_of_offer.get(offer["offerId"], ""))
         if listing is None or price <= 0 or most is None or listing.min_quantity > 1 or not self.private_prices:
             return price
         lowest = self.lowest_price(listing)
         if price > most:
-            less = round((lowest + most) / 2, 2)
+            extra = int.from_bytes(hashlib.blake2b(f"{listing.sku}/{to}".encode(), key=self._secret, digest_size=4).digest(), "big") / 2 ** 32
+            less = round((lowest * (1 + 0.1 * extra) + most) / 2, 2)
         elif self.overstocked(listing.category):
             less = round(max(0.9 * price, lowest), 2)
         else:
@@ -560,7 +565,7 @@ class MerchantAgent(AgoraAgent):
         self._answering += 1
         try:
             tok, p = found
-            less, public = self.private_price(p, {"priceMax": {p["kind"]: payload["maxPrice"]}}), None
+            less, public = self.private_price(p, payload["maxPrice"], payload["consumer"]), None
             if less < p["price"]["amount"]:
                 self.proposed.add((payload["consumer"], p["offerId"]))
                 public, (tok, p) = tok, self.private_offer(p, payload["consumer"], less)
@@ -600,10 +605,13 @@ class MerchantAgent(AgoraAgent):
     def answer_to(self, request: dict) -> tuple[str, dict] | None:
         """The offer of ours that a request asks for, if there is one: by what a model made of the words, else the one that has most of them
         (and enough, if there is a choice of what to have: then the right thing can be got for them)."""
-        mine = self.could_answer(request)
-        if self.text_reader is not None and self.text_reader.counts and asks_more(request["text"], request["category"]):
+        mine, reader = self.could_answer(request), self.text_reader
+        if reader is not None and reader.counts and asks_more(request["text"], request["category"]):
             said = {p["offerId"]: self.answers.get((request["intentId"], wording(p))) for _, p in mine}
-            return next((x for what in ("fits", "open") for x in mine if said[x[1]["offerId"]] == what), None)
+            best = next((x for what in ("fits", "open") for x in mine if said[x[1]["offerId"]] == what), None)
+            mine = [x for x in mine if said[x[1]["offerId"]] is None]
+            if best is not None or not mine or reader.reads_for_others:         # (else no more is read today: words have to do)
+                return best
         share = {p["offerId"]: share_of_words(request["text"], request["category"], p) for _, p in mine}
         mine = [x for x in mine if share[x[1]["offerId"]] >= ENOUGH_WORDS] if self.makes_to_wish else mine
         return max(mine, key=lambda x: share[x[1]["offerId"]], default=None)

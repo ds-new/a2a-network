@@ -90,7 +90,7 @@ def test_what_would_be_too_dear_is_answered_with_a_price_for_the_one_who_asks():
         _, it = await intent(alice, need, shop)
         await shop.on_new_object("intent", it)
         (c,) = alice.queue
-        assert c.offer["for"] == alice.did and c.offer["price"]["amount"] == round((8.0 * 1.15 + 16.0) / 2, 2) and shop.count("private_prices") == 1
+        assert c.offer["for"] == alice.did and 12.6 <= c.offer["price"]["amount"] <= 13.06 and shop.count("private_prices") == 1          # (9.20 + 16) / 2, and a little
         shop2, bob, need = await asked(w, "oolong", most=9.0, things=("oolong",))       # under what it has to bring in
         _, it = await intent(bob, need, shop2)
         assert shop2.answer_to(it) is None
@@ -143,6 +143,37 @@ def test_without_an_answer_of_the_model_words_decide_and_a_request_for_the_categ
         _, it = await intent(bob, any_, shop2)
         await shop2.step()
         assert len(bob.queue) == 1 and m2.asked == []
+    run(scenario)
+
+
+def test_strangers_who_invent_requests_use_up_half_of_the_days_questions_at_most():
+    async def scenario(w):
+        shop, alice, need = await asked(w, "jasmine pearls", things=("oolong", "jasmine pearls"))
+        m = Model(verdicts(**{"jasmine pearls": "fits"}))
+        shop.text_reader, shop.makes_to_wish = (reader := Reader(m, calls_per_day=6)), True
+        for i in range(120):                                     # each with a name of his own
+            key = KeyPair.from_seed(f"stranger-{i}")
+            shop.store.add(make_intent(key, consumer_url="http://127.0.0.1:9/a2a", text=f"something else, number {i}", kind=PHYSICAL, category="coffee", max_price=40.0, region="SG"))
+        for _ in range(5):
+            await shop.read_requests()
+        shop.answered_intents |= {r["intentId"] for r in shop.open_requests()}                      # (it "fits" by this model's reckoning: they have had their answer)
+        assert len(m.asked) == 3 and not reader.reads_for_others and reader.counts and reader._may_call()
+        _, it = await intent(alice, need, shop)
+        assert shop.answers == {k: v for k, v in shop.answers.items() if k[0] != it["intentId"]}
+        await shop.step()                                        # not read any more today: words have to do
+        assert titles(alice) == ["jasmine pearls"] and len(m.asked) == 3
+        clock.get_clock().advance(DAY)
+        assert reader.reads_for_others
+    run(scenario)
+
+
+def test_only_what_could_be_a_deal_is_read():
+    async def scenario(w):
+        shop, alice, need = await asked(w, "a tea that smells of flowers", most=5.0)                    # less than either has to bring in
+        shop.text_reader = Reader(m := Model(verdicts()))
+        await intent(alice, need, shop)
+        await shop.step()
+        assert m.asked == [] and shop.unanswered() != []
     run(scenario)
 
 

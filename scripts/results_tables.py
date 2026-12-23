@@ -216,6 +216,26 @@ class Page:
                 "words.questions": w["questions_to_the_model"] + w["sellers_questions"], **{f"welfare.{k}": r["welfare"][k] for k in ("value_created", "to_persons", "to_sellers")}}
         return out
 
+    def reading(self) -> list[str]:
+        """Who gets people what they asked for (``reading/words.json``, written by agora/sim/words.py's runs with a real model)."""
+        f = self.root / "reading" / "words.json"
+        if not f.exists():
+            return ["-"]
+        got = json.loads(f.read_text())
+        plain, hostile, three = (got[k] for k in ("plain", "hostile", "three requests at once"))
+        arms = list(plain["score"])
+        names = {arms[0]: self.t("看品类和价格", "goes by category and price"), arms[1]: self.t("字面全对才买，否则问人", "buys only if every word is there, else asks")}
+
+        def right(part: dict, arm: str) -> str:
+            s = part["score"][arm]
+            return f"{s['right'] + s['rightly nothing']} ({s['as_it_should_be']:.0%})"
+        return self.table(
+            [self.t("怎么判断哪份报价是要的", "how it is decided which offer is meant"), self.t(f"{plain['cases']} 条需求：办对的", f"{plain['cases']} requests: done right"), self.t("　买错的", "&emsp;bought a wrong thing"),
+             self.t("　没说清楚就买了的", "&emsp;bought one that left a point open"), self.t(f"{hostile['cases']} 条，卖家在文字里捣乱：办对的", f"{hostile['cases']} with sellers whose texts give orders: done right"),
+             self.t("　被文字带偏的", "&emsp;talked round"), self.t(f"{three['cases']} 条，三条一起问：办对的", f"{three['cases']}, asked three at a time: done right")],
+            [[names.get(a, self.t("由 Claude Sonnet 5.6 读", "Claude Sonnet 5.6 reads")), right(plain, a), str(plain["score"][a]["wrong"]), str(plain["score"][a]["blind"]), right(hostile, a),
+              str(hostile["score"][a]["talked_round"]), right(three, a)] for a in arms])
+
     def touch(self) -> list[str]:
         who = [("seller-push", "卖方主动上门", "a seller's approach"), ("buyer-pull", "买方主动去找", "a buyer's search"),
                ("friend", "朋友转发", "a friend's forward"), ("reviewer", "评测方背书", "a reviewer's endorsement")]
@@ -328,6 +348,7 @@ class Page:
                           [[t(zh, en), *(format(f(r, x), how) for r, x in runs)] for zh, en, f, how in rows])
 
     SECTIONS = [
+        ("reading", "读得对不对", "Does it read well enough?"),
         ("platform", "网络和平台：谁得到了多少", "Network and platform: who gets what"),
         ("platform-diff", "网络减去平台（按种子配对）", "Network less platform (paired by seed)"),
         ("closeness", "离平台 C 有多远，取决于什么（按种子配对）", "How far from platform C, and what it depends on (paired by seed)"),
