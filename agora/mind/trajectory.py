@@ -90,7 +90,7 @@ class Trajectories:
     def _write(self, recs: list[dict]) -> None:
         if self.path is None:
             return
-        with open(self.path, "a", encoding="utf-8") as f:
+        with open(self.path, "a", encoding="utf-8", errors="replace") as f:
             for r in recs:
                 f.write(json.dumps(self._finished(r), ensure_ascii=False) + "\n")
         self.written += len(recs)

@@ -28,26 +28,33 @@ def virtual_time():
     clock.set_clock(clock.Clock())
 
 
-@pytest.mark.parametrize("text, price, pieces, points", [
-    ("SSD 1 TB", 90.0, 1, "ssd|1000 gb"), ("a USB-C cable, 2 m please", 10.0, 1, "usb|c|cable|2000 mm"), ("1 person tent", 30.0, 1, "tent|1 people"), ("vitamin D", 30.0, 1, "vitamin|d"),
-    ("I need some good coffee under 40", 40.0, 1, "coffee"), ("coffee under $40", 40.0, 1, "coffee"), ("2 bags of coffee", 40.0, 2, "coffee"), ("coffee, 2 bags", 40.0, 3, "coffee|2"),
-    ("coffee, 1 kg", 1.0, 1, "coffee|1000 g"), ("1,000 g or 1.5 kg", 40.0, 1, "1000 g|1500 g"), ("case for iPhone 15", 30.0, 1, "case|iphone|15"), ("version 1.2.3", 30.0, 1, "version|1.2.3"),
-    ("有糖酸奶", 30.0, 1, "有糖|糖酸|酸奶"), ("想买一些红的杯子，两个，30元以内", 30.0, 2, "红|杯子"), ("1米 数据线", 30.0, 1, "1000 mm|数据|据线"), ("a small, new, low table", 30.0, 1, "small|new|low|table"),
-])
-def test_the_points_of_a_request(text, price, pieces, points):
-    assert points_asked(text, price, pieces) == set(points.split("|"))
+@pytest.mark.parametrize("text, points", [
+    ("SSD 1 TB", "ssd|1000 gb"), ("a USB-C cable, 2 m please", "usb|c|cable|2000 mm"), ("1 person tent", "tent|1 people"), ("vitamin D", "vitamin|d"), ("vitamin A", "vitamin|a"), ("a C++ book", "c++|book"),
+    ("I need some coffee", "coffee"), ("coffee, 1 kg", "coffee|1000 g"), ("1,000 g or 1.50 kg", "1000 g|1500 g"), ("case for iPhone 15", "case|iphone|15"), ("version 1.2.3", "version|1.2.3"), ("ISBN 9781492051367", "isbn|9781492051367"),
+    ("有糖酸奶", "有糖|糖酸|酸奶"), ("想买一些红的杯子", "红|杯子"), ("1米 数据线", "1000 mm|数据|据线"), ("a small, new, low table", "small|new|low|table"), ("MacBook Air ケース", "macbook|air|ケース"), ("coffee ５００ｇ", "coffee|500 g")])
+def test_the_points_of_a_request(text, points):
+    assert points_asked(text) == set(points.split("|"))
 
 
 def test_a_text_that_says_the_same_has_the_points():
     for one, other in (("coffee, 1 kg", "Kaffee / coffee 1000g"), ("500 ml bottle", "bottle of 0.5 l"), ("300克 咖啡豆", "咖啡豆 300g"), ("2 m cable", "cable (200 cm)"), ("14 inch laptop", '14" laptop')):
         assert points_asked(one) - points_asked("bottle") <= points_had(other), (one, other, points_asked(one), points_had(other))
+    offer = {"title": "Jasmine pearls", "description": "tea, 150 g", "tags": []}
+    assert share_of_words("I would like to buy some jasmine tea, up to 20 dollars, please", "tea", offer, 20.0, 1) == 1.0          # (the limit is no point)
 
 
-def test_what_says_more_than_its_category_is_worth_reading():
-    """Also if that is only a number or a letter: else "vitamin D" is any vitamin."""
-    for text, category, more in (("coffee", "coffee", False), ("I would like to buy some coffee, please", "coffee", False), ("coffee, 1 kg", "coffee", True), ("vitamin D", "vitamins", True),
-                                 ("买一些咖啡", "咖啡", False), ("无糖酸奶", "酸奶", True), ("a small table", "tables", True), ("green coffee beans", "raw:coffee", True)):
-        assert asks_more(text, category, 30.0, 1) is more, text
+MORE = [("coffee, 1 kg", "coffee"), ("vitamin A", "vitamins"), ("vitamin D", "vitamins"), ("US keyboard", "keyboard"), ("AirPods Max", "airpods"), ("Xbox One", "xbox"), ("USB A cable", "usb cable"), ("an IT book", "book"), ("formula 1", "formula"),
+        ("coffee ５００ｇ", "coffee"), ("кофе без кофеина", "coffee"), ("good coffee", "coffee"), ("coffee, no sugar", "coffee"), ("无糖酸奶", "酸奶"), ("a small table", "tables"), ("green coffee beans", "raw:coffee"), ("coffee " * 400, "coffee"), ("?", "coffee")]
+NO_MORE = [("coffee", "coffee"), ("I would like to buy some coffee, please", "coffee"), ("Need coffee, under $30.", "coffee"), ("looking for coffee up to 30 usd thanks", "coffee"), ("买一些咖啡", "咖啡"), ("想买点咖啡，30元以内，谢谢", "咖啡"), ("vitamins", "vitamin"),
+           ("coffee news", "coffee-news"), ("", "coffee"), ("2 bags of coffee", "coffee"), ("２个茶", "茶"), ("RAW COFFEE", "raw:coffee")]
+
+
+def test_a_request_is_for_a_category_only_if_it_says_that_and_nothing_else():
+    """Whatever else it says, if only a letter, a number or a sign, is worth reading: else "vitamin A" is any vitamin, and nobody is asked."""
+    for text, category in MORE:
+        assert asks_more(text, category, 30.0, 1), text
+    for text, category in NO_MORE:
+        assert not asks_more(text, category, 30.0, 2), text
 
 
 ELSE = [("SSD 1 TB", "SSD 2 TB", "SSD 1 TB"), ("USB-C cable 2 m", "USB-C cable 1 m, pack of 2", "USB-C cable, 2 metres"), ("1 person tent", "Tent for 4 persons", "Tent for 1 person"),
@@ -61,7 +68,6 @@ def test_nothing_is_bought_for_having_the_words_and_the_likeliest_is_shown_first
         alice.profile.exact_words = True
         alice.brain = ConsumerRuleBrain(explore_rate=0.0, pull=False)
         traps = [("frying pan 28 cm", "Spatula for a frying pan of 28 cm"), ("pan for induction", "Pan, not for induction"), ("入耳式耳机", "非入耳式耳机")]          # (every point is there)
-        alice.profile.compare_quotes = False
         for i, (ask, *titles) in enumerate(ELSE + traps):
             need = alice.profile.add_need(text=ask, kind=PHYSICAL, category="things", max_price=30.0)
             items = [offered(shop, t, category="things", sku=f"w{i}{j}") for j, t in enumerate([*titles, ask])]
@@ -75,12 +81,23 @@ def test_nothing_is_bought_for_having_the_words_and_the_likeliest_is_shown_first
     run(scenario)
 
 
-@pytest.mark.parametrize("text, title, same", [
-    ("harvest report", "Harvest report", True), ("I would like the harvest report, please, under 5 dollars", "Harvest reports", True), ("SSD 1 TB", "SSD, 1000 GB", True), ("想买有糖酸奶", "有糖酸奶", True),
-    ("USB-C cable 2 m", "USB-C cable, 2 metres", True), ("chocolate milk", "Milk chocolate", False), ("a lid for a pan", "Pan for a lid", False), ("pan with a lid", "Pan without a lid", False), ("tent", "1 person tent", False),
-    ("1 person tent", "Tent", False), ("oolong tea again", "Oolong tea", False), ("please", "Nice", False), ("new phone", "Phone", False), ("入耳式耳机", "非入耳式耳机", False)])
-def test_a_thing_that_is_called_just_what_was_asked_for(text, title, same):
-    assert same_name(text, title, 5.0, 1) is same
+SAME = [("harvest report", "Harvest report"), ("I would like a harvest report, please, under 40 dollars", "Harvest report"), ("I'd like to buy some oolong tea leaves", "Oolong tea leaves"), ("want this week's report", "This week's report"),
+        ("想买有糖酸奶", "有糖酸奶"), ("帮我找一本三体，40元以内，谢谢", "三体"), ("iPhone 15 Pro Max", "iPhone 15 Pro Max"), ("AirPods Max, max 40", "AirPods Max"), ("AirPods Max $40", "AirPods Max"), ("coffee ５００ｇ", "Coffee 500g"), ("need a USB-C charger!", "USB-C charger"),
+        ("3 bags of coffee beans up to $40", "coffee beans"), ("Find Me", "Find Me")]
+# (what the sixth and the seventh verification had an agent buy, or found it would take for the same)
+OTHER = [("iPhone 15 Pro Max", "iPhone 15 Pro"), ("Samsung Galaxy S24+", "Samsung Galaxy S24"), ("C++ programming book", "C programming book"), ("leather jacket", "Leather-like jacket"), ("纯棉四件套", "纯棉三件套"), ("AirPods Max", "AirPods"),
+         ("Xbox One controller", "Xbox controller"), ("Disney+ gift card", "Disney gift card"), ("shoes size 38½", "shoes size 38"), ("ISBN 9781492051367", "ISBN 9781492051008"), ("iPhone 15", "iPhone 15 чехол"), ("MacBook Air", "MacBook Air ケース"),
+         ("毛呢大衣", "毛大衣"), ("十二瓶装啤酒", "六瓶装啤酒"), ("和服", "服"), ("AirPods Max $40", "AirPods"), ("AirPods Max 40", "AirPods"), ("I, Robot", "Robot"), ("The Office DVD", "Office DVD"), ("Need for Speed", "Speed"), ("SSD 1 TB", "SSD 2 TB"), ("vitamin D", "Vitamin C"),
+         ("有糖酸奶", "无糖酸奶"), ("入耳式耳机", "非入耳式耳机"), ("chocolate milk", "Milk chocolate"), ("a lid for a pan", "Pan for a lid"), ("tent", "1 person tent"), ("1 person tent", "Tent"), ("new phone", "Phone"), ("oolong tea again", "Oolong tea"), ("please", "Nice"),
+         ("coffee", ""), ("iPhone 15, 40 cm", "iPhone 15"), ("cable 40", "cable"), ("40 cable", "cable")]
+
+
+def test_a_thing_that_is_called_just_what_was_asked_for():
+    for text, title in SAME:
+        assert same_name(text, title, 40.0, 3), text
+    for text, title in OTHER:
+        assert not same_name(text, title, 40.0, 1) and not same_name(title, text, 40.0, 1), (text, title)
+    assert not same_name("x" * 3000, "x" * 3000) and not same_name("x" * 2500, "x" * 2000)          # (what is not looked at is not the same)
 
 
 def test_what_a_maker_orders_goes_by_its_trade_name():
@@ -103,7 +120,8 @@ def test_a_request_for_a_category_is_met_by_anything_of_it():
 
 
 LONG = {"tokens": "eyJ", "nearly tokens": "eyJa.eyJb.", "one letter": "a", "digits": "1", "numbers": "1.1,", "numbers and units": "1 g ", "thousands": "1,000,", "thoughts": "<think>", "thoughts that end": "</think>", "open": "{",
-        "open objects": '{"a":', "lists": "[", "quotes": '"', "backslashes": "\\", "letters": "a ", "Chinese": "不", "Chinese words": "咖啡 ", "addresses": "a.", "at": "a@a.", "links": "www.", "not": "n't no ", "line ends": "\n\n", "references": "\x011\x02"}
+        "open objects": '{"a":', "lists": "[", "quotes": '"', "backslashes": "\\", "letters": "a ", "Chinese": "不", "Chinese words": "咖啡 ", "addresses": "a.", "at": "a@a.", "links": "www.", "not": "n't no ", "line ends": "\n\n", "references": "\x011\x02", "numerals": "一二三四五六七八九十", "counters": "两个", "polite": "please hi, ", "thanks": " thanks", "谢谢": "谢谢!", "limits": "under $1 ", "plus": "c++ ",
+        "apostrophes": "'", "one that becomes eighteen": "ﷺ", "accents": "a\u0301\u0302", "kana": "ケ", "not Chinese": "Ж", "surrogate pairs": "😀"}
 
 
 @pytest.mark.parametrize("name", LONG)
@@ -120,12 +138,14 @@ def test_no_text_of_a_stranger_or_of_a_model_takes_long_to_look_at(name):
                 extract_json(t)
             except ValueError:
                 pass
-    looks = {"pack": lambda: pack([big, big]), "unpack": lambda: unpack(pack([big])), "points": lambda: (points_asked(text), points_had(text)), "share": lambda: share_of_words(text[:2000], "coffee", said),
-             "all": lambda: says_it_all(text[:2000], "coffee", said), "vector": lambda: text_vector(offer_text(said)), "wording": lambda: wording(said), "note": lambda: plain_note(text), "model": model}
+    part = text[:2000]
+    looks = {"pack": lambda: pack([big, big]), "unpack": lambda: unpack(pack([big])), "points": lambda: (points_asked(text), points_had(text)), "points of a part": lambda: (points_asked(part), points_had(part)),
+             "share": lambda: share_of_words(part, "coffee", said, 1.0, 1), "all": lambda: says_it_all(part, "coffee", said, 1.0, 1), "name": lambda: (same_name(text, text), same_name(part, part, 1.0, 1), same_name("hi " + part, part[1:], 1.0, 1)),
+             "more": lambda: (asks_more(text, text), asks_more(part, part[1:], 1.0, 1)), "vector": lambda: text_vector(offer_text(said)), "wording": lambda: wording(said), "note": lambda: plain_note(text), "model": model}
     for what, look in looks.items():
         t0 = time.perf_counter()
         look()
-        assert time.perf_counter() - t0 < 1.0, (what, name, time.perf_counter() - t0)
+        assert time.perf_counter() - t0 < 0.5, (what, name, time.perf_counter() - t0)
     assert unpack(pack([big])) == [big] or len(big) > 256 * 1024          # (which no store takes)
 
 

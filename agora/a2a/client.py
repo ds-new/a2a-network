@@ -16,6 +16,7 @@ try:  # httpx, or its API-compatible successor httpx2
 except ImportError:  # pragma: no cover
     import httpx2 as httpx  # type: ignore
 
+from ..crypto import loads
 from .card import jsonrpc_url, verify_agent_card
 from .types import A2A_VERSION, AGENT_CARD_PATH, A2AError, InvalidAgentResponseError, checked_answer
 
@@ -105,7 +106,7 @@ class A2AClient:
         """The card, and the address of the machine that gave it to us (None where there is no network in between). It is that of
         the connection the card came through: whom a name leads to at another time is for its owner to say, and can be anybody."""
         came_from: list[str] = []
-        card = json.loads(await self._request("GET", base_url.rstrip("/") + AGENT_CARD_PATH, came_from=came_from))
+        card = loads(await self._request("GET", base_url.rstrip("/") + AGENT_CARD_PATH, came_from=came_from))
         if verify:
             verify_agent_card(card, expected_did)
         return card, (came_from or [None])[0]
@@ -121,7 +122,7 @@ class A2AClient:
         self.bytes_sent += len(content)
         got = await self._request("POST", rpc_url, content=content, headers=headers)
         self.bytes_received += len(got)
-        body = json.loads(got)
+        body = loads(got)
         if not isinstance(body, dict):
             raise InvalidAgentResponseError("not a JSON-RPC response")
         if "error" in body:
@@ -192,12 +193,12 @@ class A2AClient:
         async with self.http.stream("POST", rpc_url, content=json.dumps(payload), headers=headers) as resp:
             resp.raise_for_status()
             if not resp.headers.get("content-type", "").startswith("text/event-stream"):
-                body = json.loads(await resp.aread())
+                body = loads(await resp.aread())
                 raise A2AError.from_json(body.get("error", {"code": -32603, "message": "not a stream"}))
             async for line in resp.aiter_lines():
                 if not line.startswith("data:"):
                     continue
-                body = json.loads(line[5:].strip())
+                body = loads(line[5:].strip())
                 if "error" in body:
                     raise A2AError.from_json(body["error"])
                 yield body["result"]

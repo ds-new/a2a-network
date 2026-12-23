@@ -53,9 +53,9 @@ def _text_vector(text: str) -> np.ndarray:
     return v / n if n else v
 
 
-def offer_text(offer: dict) -> str:
+def offer_text(offer: dict, most: int = 2000) -> str:
     """What an offer says about the thing, as far as anybody reads (a description can be ten times as long)."""
-    return " ".join([offer.get("title", ""), offer.get("description", "")[:2000], offer.get("category", ""),
+    return " ".join([offer.get("title", ""), offer.get("description", "")[:most], offer.get("category", ""),
                      " ".join(offer.get("tags", []))])
 
 

@@ -33,7 +33,7 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 from .. import clock, ids
-from ..crypto import KeyPair, b64url as b64url_encode, b64url_decode, text_hash
+from ..crypto import KeyPair, b64url as b64url_encode, b64url_decode, loads, text_hash
 from .schema import ProtocolError, _refuse_unless, _validity_ok, is_amount, is_text, is_texts, make_signed, verify_signed
 
 SEEKING = ("friends", "activity-partner", "language-exchange", "professional")
@@ -143,7 +143,7 @@ class OneTimeKey:
         raw = b64url_decode(sealed)
         try:
             body = self._cipher(their_public, request).decrypt(raw[:12], raw[12:], sender.encode())
-            out = json.loads(body)
+            out = loads(body)
         except (InvalidTag, ValueError) as exc:
             raise ProtocolError("sealed contact: cannot be opened") from exc
         if not isinstance(out, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in out.items()):

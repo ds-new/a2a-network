@@ -36,7 +36,7 @@ from starlette.routing import Route
 from .. import clock
 from ..agents.consumer import ConsumerAgent, Reaction
 from ..agents.merchant import Listing, MerchantAgent
-from ..crypto import SignatureError, jws_decode_unverified
+from ..crypto import SignatureError, jws_decode_unverified, loads
 from ..protocol.schema import INFORMATION, PHYSICAL, ProtocolError
 from .config import ConfigError, _need, _Table
 
@@ -96,7 +96,7 @@ class Page:
         if not raw:
             return {}
         try:
-            body = await request.json()
+            body = loads(raw)
         except Exception as exc:  # noqa: BLE001
             raise ConfigError("body", "expected a JSON object") from exc
         if not isinstance(body, dict):

@@ -22,6 +22,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from .. import clock
+from ..crypto import loads
 from .types import (
     A2A_VERSION,
     AGENT_CARD_PATH,
@@ -283,9 +284,9 @@ class A2AServer:
         req_id: Any = None
         try:
             try:
-                body = json.loads(await request.body())
-            except json.JSONDecodeError as exc:
-                raise ParseError(str(exc)) from exc
+                body = loads(await request.body())
+            except ValueError as exc:
+                raise ParseError(str(exc)[:200]) from exc
             if not isinstance(body, dict) or body.get("jsonrpc") != "2.0" or not isinstance(body.get("method"), str):
                 raise InvalidRequestError()
             req_id = body.get("id")

@@ -19,6 +19,8 @@ import zlib
 
 import numpy as np
 
+from ..crypto import loads
+
 HASHES, BITS_EACH = 7, 10            # one in 120 is taken for known ...
 LEAST_BYTES = 128                    # ... and of a few dozen names hardly ever one
 MOST_BYTES = 200_000                 # of a sieve, a pack: what is larger is not read
@@ -125,7 +127,7 @@ def unpack(packed) -> list[str]:
     try:
         z = zlib.decompressobj()
         lines = z.decompress(raw[4 + 64 * n:], MOST_UNPACKED).decode("utf-8").split("\n")
-        top = json.loads(lines[0])
+        top = loads(lines[0])
     except (zlib.error, ValueError, RecursionError):
         return []
     if z.unconsumed_tail or len(lines) != 1 + 2 * n or not isinstance(top, list):

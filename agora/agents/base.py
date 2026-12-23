@@ -617,7 +617,7 @@ class AgoraAgent:
             wish = text_vector(said[:300])
 
             def first(o) -> float:
-                return round(float(text_vector(offer_text(o.payload)) @ wish), 2) if o.kind == "offer" else 0.0
+                return round(float(text_vector(offer_text(o.payload, 300)) @ wish), 2) if o.kind == "offer" else 0.0
         found = self.store.missing_from(Known(data), t, ("offer", "capability"), limit=20, max_chars=120_000, first=first)
         return reply({"type": "agora.found", "peers": self.introductions(frozenset(t), 8), **self._objects(found, data)})
 

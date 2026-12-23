@@ -396,8 +396,9 @@ class ObjectStore:
         if asked and o.author != self.owner:
             self._asked.pop(o.gid, None)
             self._asked[o.gid] = (clock.now() + KEEPS_ASKED_S, o)
-            while len(self._asked) > MOST_ASKED:
-                self._let_go(next(iter(self._asked)))
+            while len(self._asked) > MOST_ASKED:        # (the oldest on the topic of which there is most: answers to one question do not push out those to another)
+                most = Counter(x.topics[0] for _, x in self._asked.values()).most_common(1)[0][0]
+                self._let_go(next(gid for gid, (_, x) in self._asked.items() if x.topics[0] == most))
 
     def _let_go(self, gid: bytes) -> None:
         """It is no longer kept because it was asked for. It stays if it would have been taken anyway."""
@@ -462,11 +463,13 @@ class ObjectStore:
 
     def _keep_within_limits(self, newest: Parsed) -> None:
         n, most = self._by_author[newest.by], self.per_author[newest.kind]
-        if n > most and newest.author != self.owner and (n > 10 * most or not self.known(newest.author)):       # (also of what was asked for: the newest stay)
-            oldest = (min((self._objects[("offer", k)] for k in self.offers_by_producer[newest.author]), key=lambda o: o.issued)
-                      if newest.kind == "offer" else self._oldest_of(newest.by))
-            self._turn_down(oldest)
-            self._remove(oldest)
+        if n > most and newest.author != self.owner and (n > 10 * most or not self.known(newest.author)):
+            # (what was asked for does not count, and has a limit of its own: a shop that has forty things can have the one we want)
+            for _ in range(n - most - sum(1 for _, o in self._asked.values() if o.by == newest.by)):
+                oldest = (min((o for k in self.offers_by_producer[newest.author] if (o := self._objects[("offer", k)]).gid not in self._asked), key=lambda o: o.issued)
+                          if newest.kind == "offer" else self._oldest_of(newest.by))
+                self._turn_down(oldest)
+                self._remove(oldest)
         for t in newest.topics:
             self._keep_shelf(t, newest.cls)
         if self._count[newest.kind] > self.per_kind[newest.kind]:
@@ -503,9 +506,13 @@ class ObjectStore:
                 del self._crowds[next(iter(self._crowds))]
             crowd = self._crowds[by] = [(o.issued, n, o) for n, o in enumerate(x for x in self._objects.values() if x.by == by)]
             heapq.heapify(crowd)
-        while self._objects.get(crowd[0][2].name) is not crowd[0][2]:       # (gone already)
-            heapq.heappop(crowd)
-        return crowd[0][2]
+        aside = []
+        while self._objects.get((o := crowd[0][2]).name) is not o or o.gid in self._asked:       # (gone already; or it was asked for, and stays)
+            top = heapq.heappop(crowd)
+            aside += [top] if self._objects.get(o.name) is o else []
+        for top in aside:
+            heapq.heappush(crowd, top)
+        return o
 
     def _remove(self, o: Parsed) -> None:
         if self._objects.pop(o.name, None) is None:

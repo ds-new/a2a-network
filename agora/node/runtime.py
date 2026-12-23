@@ -709,9 +709,12 @@ class Node:
         self.journal.close()
         self.ahead.close()
         if self.model is not None:
-            if self.model.log is not None:
-                self.model.log.flush()
-            await self.model.client.aclose()
+            try:
+                if self.model.log is not None:
+                    self.model.log.flush()
+                await self.model.client.aclose()
+            except Exception:  # noqa: BLE001  (a record that cannot be written is no reason not to close the rest)
+                log.exception("the record of the model could not be closed")
         for server, _ in self._servers:
             server.should_exit = True
         await asyncio.gather(*(t for _, t in self._servers), return_exceptions=True)

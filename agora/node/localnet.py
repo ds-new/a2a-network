@@ -173,10 +173,10 @@ REPORTS = {
                     "which origins will be scarce this year", ["coffee", "market"], "want this week's coffee harvest report"),
     "market-notes": (5.0, "weekly rates and currencies note", "what moved in rates and currencies this week",
                      "Rates note: front end steady, long end heavier; the dollar gave back last week's gains.",
-                     "where the long end goes next", ["rates", "fx"], "want the weekly rates and currencies note"),
+                     "where the long end goes next", ["rates", "fx"], "want weekly rates and currencies note"),
     "tech-notes": (4.5, "notes on running language models cheaply", "practical notes on inference cost",
                    "Inference notes: batch small requests, cache prefixes, and measure cost per answer, not per token.",
-                   "the three settings that matter most", ["llm", "inference"], "want the notes on running language models cheaply"),
+                   "the three settings that matter most", ["llm", "inference"], "want notes on running language models cheaply"),
 }
 
 

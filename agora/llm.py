@@ -32,7 +32,7 @@ import re
 import time
 import weakref
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -116,6 +116,7 @@ class Answer:
     why: str = ""
     again: bool = True
     there: bool = True
+    wait: float | None = None        # so long until then, if the server says so
 
 
 class OpenAIChat:
@@ -169,7 +170,7 @@ class ClaudeMessages:
     @classmethod
     def read(cls, d: dict) -> tuple[Answer, dict]:
         u = d.get("usage") if isinstance(d.get("usage"), dict) else {}
-        new, written, read = (int(u.get(k) or 0) for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
+        new, written, read = (int(v) if isinstance(v := u.get(k), (int, float)) and 0 <= v < 1e12 else 0 for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
         usage = {"prompt_tokens": new + written + read, "completion_tokens": u.get("output_tokens"), "cache_written_tokens": written,
                  "cache_read_tokens": read}
         if d.get("stop_reason") in cls.ENDS:
@@ -216,56 +217,59 @@ class LLMClient:
             if self.down:   # the others in the queue found out
                 self.stats["refused_while_down"] += 1
                 raise LLMUnavailable("the model has not been answering; not asked for now")
-            why, there = "", False
+            got = Answer(None)
             for attempt in range(self.retries + 1):
                 if attempt:
                     self.stats["retries"] += 1
-                wait = self.backoff_s * 2 ** attempt * (0.5 + random.random())
                 t0 = time.monotonic()
                 try:
-                    resp = await self._post(messages, temperature, schema, timeout or self.timeout)
-                except (httpx.HTTPError, OSError) as exc:
-                    why, there = self._without_key(f"{type(exc).__name__}: {exc}"), False
-                else:
-                    if resp.status_code < 300:
-                        got = self._read(resp)
-                        if got.text is not None:
-                            self.failures = 0
-                            self.seconds = [*self.seconds[-999:], time.monotonic() - t0]
-                            return got.text[-MOST_SAID:]
-                        why, there, wait = got.why, got.there, 0.0 if got.there else wait
-                        if not got.again:
-                            break
-                    elif schema is not None and self.json_mode != "off" and self.speaks.minds_the_format(resp.status_code, resp.text):
-                        self.json_mode, why = "off", "the server does not take a response format"
-                        self.stats["json_mode_switched_off"] += 1
-                        wait = 0.0
-                    elif ((resp.status_code in (408, 409, 425, 429) or resp.status_code >= 500)
-                          and resp.headers.get("x-should-retry") != "false"):
-                        why = f"HTTP {resp.status_code}"
-                        after = resp.headers.get("retry-after", "")
-                        wait = min(15.0, float(after)) if after.replace(".", "", 1).isdigit() else wait
-                    else:   # wrong key, wrong model, a prompt that is too long, no money left: asking again does not help
-                        why = f"HTTP {resp.status_code}: {self._without_key(resp.text[:100_000])}"
-                        break
+                    got = await self._once(messages, temperature, schema, timeout or self.timeout)
+                except Exception as exc:  # noqa: BLE001  (the way there, the server, what it says: whatever is broken, there is no answer, and the agent goes on without)
+                    got = Answer(None, self._without_key(f"{type(exc).__name__}: {exc}"), there=False)
+                if got.text is not None:
+                    self.failures = 0
+                    self.seconds = [*self.seconds[-999:], time.monotonic() - t0]
+                    return got.text
+                if not got.again:
+                    break
+                wait = got.wait if got.wait is not None else 0.0 if got.there else self.backoff_s * 2 ** attempt * (0.5 + random.random())
                 if attempt < self.retries and wait:
                     await asyncio.sleep(wait)
-            if there:                         # the service is there; it is this question that it has no answer to
+            if got.there:                     # the service is there; it is this question that it has no answer to
                 self.failures = 0
                 self.stats["declined"] += 1
-                raise LLMUnavailable(why[:250])
+                raise LLMUnavailable(got.why[:250])
             self.failures += 1
             self.stats["failed"] += 1
             if self.failures >= self.trip_after:
                 self.resting_until = time.monotonic() + self.rest_s
                 self.failures = self.trip_after - 1     # after the rest, one more failure is enough
                 self.stats["outages"] += 1
-            raise LLMUnavailable(why[:250])
+            raise LLMUnavailable(got.why[:250])
 
-    def _without_key(self, why: str) -> str:
-        """Some servers quote the key, and what is said about a failure is kept, and shown to the model. (Before anything is cut off: half a key is half a secret.)"""
+    async def _once(self, messages: list[dict], temperature: float, schema: dict | None, timeout: float) -> Answer:
+        resp = await self._post(messages, temperature, schema, timeout)
+        if resp.status_code < 300:
+            return self._read(resp)
+        said = self._without_key(resp.content[:100_000].decode("utf-8", "replace"))
+        if schema is not None and self.json_mode != "off" and self.speaks.minds_the_format(resp.status_code, said):
+            self.json_mode = "off"
+            self.stats["json_mode_switched_off"] += 1
+            return Answer(None, "the server does not take a response format", there=False, wait=0.0)
+        if (resp.status_code in (408, 409, 425, 429) or resp.status_code >= 500) and resp.headers.get("x-should-retry") != "false":
+            after = re.fullmatch(r"[0-9]{1,6}(?:\.[0-9]{1,6})?", resp.headers.get("retry-after", ""))
+            return Answer(None, f"HTTP {resp.status_code}", there=False, wait=min(15.0, float(after.group())) if after else None)
+        return Answer(None, f"HTTP {resp.status_code}: {said}", again=False, there=False)      # wrong key, wrong model, a prompt that is too long, no money left: asking again does not help
+
+    def _without_key(self, said: str) -> str:
+        """What a server says, without the key. Some quote it when they do not like it, and some gateways say so in the place of an answer; and what is said here is kept,
+        and shown to the model. If a piece of the key is left after it has been taken out (because it is cut off, or written in another way: %2F for /), nothing of it is repeated."""
         key = self.cfg["api_key"]
-        return why.replace(key, "[key]").replace(json.dumps(key)[1:-1], "[key]") if key else why
+        if len(key) < 12:             # (no secret: what one writes for a server that does not ask for one)
+            return said
+        said, low = said.replace(key, "[key]"), key.casefold()
+        there = said.casefold()
+        return "(it quotes the key)" if any(low[i:i + 8] in there for i in range(min(8, len(low) - 8), len(low) - 7)) else said
 
     async def _post(self, messages: list[dict], temperature: float, schema: dict | None, timeout: float):
         path, headers, body = self.speaks.request(self.cfg, messages, self.json_mode, schema, temperature, self.max_tokens)
@@ -283,13 +287,16 @@ class LLMClient:
     def _read(self, resp) -> Answer:
         try:
             got, usage = self.speaks.read(resp.json())
-        except (ValueError, KeyError, IndexError, TypeError, AttributeError, RecursionError):
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError, RecursionError, OverflowError):
             return Answer(None, "the answer has no message in it", there=False)
-        if got.text is not None and not isinstance(got.text, str):
-            return Answer(None, "the answer is not a text", there=False)
         for k, v in usage.items():
             self.stats[k] += int(v) if isinstance(v, (int, float)) and 0 <= v < 1e12 else 0
-        return got
+        if got.text is None:
+            return got
+        if not isinstance(got.text, str):
+            return Answer(None, "the answer is not a text", there=False)
+        text = got.text[-MOST_SAID:].encode("utf-8", "replace").decode("utf-8")        # (half a character would keep the next question from being sent)
+        return replace(got, text=self._without_key(text))
 
     def summary(self) -> dict:
         s = sorted(self.seconds)

@@ -86,12 +86,12 @@ class Reader:
         if self._calls[0] != day:
             self._calls, self._for_others = (day, 0), 0
         now = self.calls_per_day * (0.25 + 0.75 * hours / 86400.0)
-        return self._calls[1] < now and (not for_others or self._for_others < now / 2)
+        return self._calls[1] < now and (not for_others or self._for_others < int(now / 2))
 
     def unread(self, agent, needs: list, items: list) -> tuple[list, list]:
         """The requests and the offers there is something to find out about: of several that say the same, one, and if there are more than are read at a time, the
-        likeliest (what has most of the words, and rather from somebody who has sold something before). They stand in an order that nobody can do
-        anything about, so that whoever copies the words of a request does not come first."""
+        likeliest (what has most of the words). They stand in an order that nobody can do anything about, so that whoever copies the words of a
+        request does not come first."""
         from ..skills.market import could_be, says_more, words_found  # noqa: PLC0415  (which uses this module)
         some, best = [], {}
         for n in needs:
@@ -100,11 +100,14 @@ class Reader:
             for it in items:
                 if could_be(agent, it, n) and agent.memory.reading(n.need_id, it.offer) is None and (n.need_id, wording(it.offer)) not in self._looked_at:
                     says = (n.category, wording(it.offer))
-                    likely = words_found(n, it.offer) + 0.5 * (agent.store.merchant_stats(it.producer)["buyers"] > 0)
-                    best[says] = (max(likely, best.get(says, (0.0, None))[0]), it)
+                    likely, sold = max(words_found(n, it.offer), best.get(says, (0.0,))[0]), agent.store.merchant_stats(it.producer)["buyers"] > 0
+                    best[says] = (likely, sold, it) if sold or says not in best else (likely, *best[says][1:])
                     some += [n] if n not in some else []
-        likeliest = [it for _, it in sorted(best.values(), key=lambda x: -x[0])[: self.max_items]]
-        return some, sorted(likeliest, key=lambda it: wording(it.offer))
+        likeliest = sorted(best.values(), key=lambda x: -x[0])
+        if len(likeliest) > self.max_items:       # (a third of the places is for those who have sold before, whatever words they use: it costs nothing to copy the words of a request a hundred times)
+            first = [x for x in likeliest if x[1]][: max(1, self.max_items // 3)]
+            likeliest = (first + [x for x in likeliest if x not in first])[: self.max_items]
+        return some, sorted((it for _, _, it in likeliest), key=lambda it: wording(it.offer))
 
     async def read(self, agent, items: list, needs: list | None = None) -> None:
         """Find out about the offers among ``items`` that could be what is asked for and have not been read yet. What it
@@ -147,10 +150,8 @@ class Reader:
         if not self._may_call(for_others=True):
             agent.metrics.inc("reader_waits")
             return
-        before = self._calls[1]
         verdicts, _ = await self.judge(agent, [{"id": r["intentId"], "text": r["text"], "kind": r["kind"], "category": r["category"], "quantity": int(r.get("quantity") or 1)}
-                                               for r in some], news)
-        self._for_others += self._calls[1] - before
+                                               for r in some], news, for_others=True)
         by_id = {o["offerId"]: o for o in news}
         for (rid, oid), v in verdicts.items():
             if self.looks_on:
@@ -162,14 +163,14 @@ class Reader:
     def _may_answer(request: dict, offer: dict) -> bool:
         return request["kind"] == offer["kind"] and request["category"] == offer["category"]
 
-    async def judge(self, agent, requests: list[dict], offers: list[dict], instead: list | None = None) -> tuple[dict[tuple[str, str], str], dict[str, str]]:
+    async def judge(self, agent, requests: list[dict], offers: list[dict], instead: list | None = None, for_others: bool = False) -> tuple[dict[tuple[str, str], str], dict[str, str]]:
         """Put one question: ``requests`` ({"id", "text", "kind", "category", "quantity"}) and ``offers``. (what each offer is to each request, what
         decided it for each request); nothing, if no answer can be had, and then ``answering`` is False."""
         names = ShortNames()
         ask = {"requests": [{"id": r["id"], "asks": r["text"], "category": r["category"], **({"pieces": r["quantity"]} if r["quantity"] > 1 else {})} for r in requests],
                "offers": [{"id": o["offerId"], "category": o["category"], **self._says(o)} for o in offers]}
         messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": json.dumps(names.shorten(ask), ensure_ascii=False)}]
-        said = await self._ask(agent, messages)
+        said = await self._ask(agent, messages, for_others)
         verdicts = self._sort_out(names.restore(said), requests, offers) if said is not None else {}
         fit = [Decision("fits", oid, {"need": nid}, by="llm") for (nid, oid), v in verdicts.items() if v == FITS]
         if self.log is not None:
@@ -188,9 +189,9 @@ class Reader:
         tags = [t for t in offer.get("tags", ()) if t.lower() not in f"{title} {text}".lower() and t != offer["category"]]
         return {"title": title, **({"text": text[:LONGEST]} if text else {}), **({"tags": tags[:10]} if tags else {})}
 
-    async def _ask(self, agent, messages: list[dict]) -> dict | None:
+    async def _ask(self, agent, messages: list[dict], for_others: bool = False) -> dict | None:
         for last in (False, True):
-            self._calls = (self._calls[0], self._calls[1] + 1)
+            self._calls, self._for_others = (self._calls[0], self._calls[1] + 1), self._for_others + for_others
             agent.metrics.inc("llm_calls")
             try:
                 content = await self.client.chat(messages, schema=SCHEMA, timeout=self.timeout)
@@ -206,7 +207,7 @@ class Reader:
                             "steers": _names(said.get("steers"))}
             except ValueError:
                 pass
-            if last or not self._may_call():
+            if last or not self._may_call(for_others):
                 return None
             messages.append({"role": "user", "content": AGAIN})
         return None

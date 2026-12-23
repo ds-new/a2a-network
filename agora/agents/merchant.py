@@ -595,8 +595,11 @@ class MerchantAgent(AgoraAgent):
         """The least we take for it, from anybody: what is the least for us, and a little more. How much more nobody else can work out,
         and it is the same for all we have of a category, however often they ask and under however many names. So asking does not tell them."""
         least = self.floor_price(listing) if listing.kind == PHYSICAL else self.info_floor * listing.list_price
-        extra = int.from_bytes(hashlib.blake2b(listing.category.encode(), key=self._secret, digest_size=4).digest(), "big") / 2 ** 32
-        return min(listing.list_price, round(least * (1 + self.margin_nobody_knows * extra), 2))
+        return min(listing.list_price, round(least * (1 + self.nobody_knows(listing.category)), 2))
+
+    def nobody_knows(self, what: str) -> float:
+        """A little that is added to (or taken off) a number before anybody else hears it: no more than ``margin_nobody_knows``, and always the same for the same thing."""
+        return self.margin_nobody_knows * int.from_bytes(hashlib.blake2b(what.encode(), key=self._secret, digest_size=4).digest(), "big") / 2 ** 32
 
     async def read_requests(self) -> None:
         """With a model that reads: find out, once for each of them, which of what we have is what is asked for."""
@@ -1184,7 +1187,7 @@ class MerchantAgent(AgoraAgent):
     # ------------------------------------------------------------ the producer decides
     def price_for(self, category: str) -> float:
         cap = self.capabilities[category]
-        floor = self.unit_cost(category) * (1 + self.min_margin)
+        floor = self.unit_cost(category) * (1 + self.min_margin) * (1 + self.nobody_knows(category))        # (as in lowest_price: our card says it, too)
         return round(max(floor, cap["base_price"] * self.price_factor[category]), 2)
 
     def active_offer_tokens(self) -> list[tuple[str, dict]]:
@@ -1354,7 +1357,7 @@ class MerchantAgent(AgoraAgent):
         qty = max(1, int(need.get("quantity") or 1))
         if need.get("onlyProducer") not in (None, self.did):
             return []
-        items, text = [], str(need.get("text") or "")
+        items, text = [], str(need.get("text") or "")[:2000]         # (as long as a request can be that is broadcast)
         for tok, p in self.active_offer_tokens():
             if self.makes_to_wish and share_of_words(text, str(cat), p, max_price, qty) < ENOUGH_WORDS:
                 continue   # the right kind of thing, and not what they asked for: we can make that

@@ -262,10 +262,23 @@ def jws_sign(payload: dict, key: KeyPair, typ: str = "JWT", extra_header: dict |
     return signing_input + "." + b64url(key.sign(signing_input.encode("ascii")))
 
 
+def loads(raw: bytes | str) -> Any:
+    """JSON from somebody else. ValueError if it is none, or if there is half a character in it: ``"\\ud83d"`` is valid JSON and no text. It could be passed
+    around for a while, until something wants to write it down or send it on, and fails; so it is turned away where it comes in."""
+    text = raw if isinstance(raw, str) else bytes(raw).decode("utf-8")
+    try:
+        x = json.loads(text)
+        if "\\ud" in text or "\\uD" in text:
+            json.dumps(x, ensure_ascii=False).encode("utf-8")
+    except RecursionError:
+        raise ValueError("nested too deeply") from None
+    return x
+
+
 def jws_decode_unverified(token: str) -> tuple[dict, dict]:
     try:
         h, p, _ = token.split(".")
-        return json.loads(b64url_decode(h)), json.loads(b64url_decode(p))
+        return loads(b64url_decode(h)), loads(b64url_decode(p))
     except Exception as exc:  # noqa: BLE001
         raise SignatureError(f"malformed JWS: {exc}") from exc
 
@@ -300,7 +313,7 @@ def detached_sign(payload: Any, key: KeyPair, header: dict | None = None) -> dic
 
 def detached_verify(payload: Any, sig: dict) -> str:
     """Verify a detached JWS and return the signer's DID."""
-    header = json.loads(b64url_decode(sig["protected"]))
+    header = loads(b64url_decode(sig["protected"]))
     if header.get("alg") != "EdDSA":
         raise SignatureError("only EdDSA is accepted")
     kid = header.get("kid", "")
