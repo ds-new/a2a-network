@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Build the results tables from the reports under a runs folder, in Chinese and in English.
 
-    python scripts/results_tables.py runs/v0.4                               # writes RESULTS.md and RESULTS.en.md there
-    python scripts/results_tables.py runs/v0.4 --into README.md README.en.md # and puts the tables into these files, too
+    python scripts/results_tables.py runs/v0.5                               # writes RESULTS.md and RESULTS.en.md there
+    python scripts/results_tables.py runs/v0.5 --into README.md README.en.md # and puts the tables into these files, too
 
 A file that wants a table has two lines, ``<!-- table: NAME -->`` and ``<!-- /table -->``; what is between them is
 replaced (the language goes by the file's name: ``*.en.md`` is English). So no number in the README is typed by
@@ -34,6 +34,8 @@ ARMS = {
     "platform-bargain": ("平台 B：可以议价，抽 15%", "platform B: bargaining, takes 15%"),
     "platform-free": ("平台 C：可以议价，不抽成", "platform C: bargaining, takes nothing"),
     "no-seller-push": ("卖方不上门，消息照样传开", "sellers approach nobody, word of their goods still travels"),
+    "old-doors": ("卖方拿公开的东西上门（v0.4 的做法）", "sellers come to the door with what everybody can have (as in v0.4)"),
+    "no-private-prices": ("对谁都是一个价", "everybody is told the same price"),
     "no-publishing": ("卖方只上门，消息不传开", "sellers only go from door to door, word does not travel"),
     "only-answers": ("卖方不主动，有人问才答", "sellers take no initiative, they only answer"),
     "no-buyer-pull": ("买方不主动，只看送来的", "buyers take no initiative, they only look at what comes"),
@@ -65,6 +67,12 @@ MEASURES: dict[str, tuple[str, str, int]] = {
     "network.a2a_messages_per_agent_round": ("每个智能体每轮的消息数", "messages per agent and round", 1),
     "network.kilobytes_per_agent_round": ("每个智能体每轮的流量（KB）", "traffic per agent and round (KB)", 0),
     "proposals_sent": ("提议数", "proposals sent", 0),
+    "words.share_met": ("要的东西得到了", "got what they asked for", 3),
+    "words.share_met_of_those_somebody_had": ("　有人有的那些里", "&emsp;of those somebody had", 3),
+    "words.sent_back": ("买错了退回去的（件）", "wrong things sent back", 1),
+    "words.asked_about": ("拿不准，拿来问人的（次）", "brought before the person, in doubt", 0),
+    "words.answers_right": ("卖方上门答复求购，拿的正是要的", "sellers' answers to requests that were what was asked for", 3),
+    "words.questions": ("问大模型的次数（全体，一周）", "questions to the model (all agents, a week)", 0),
     "makers_unsold_at_cost": ("做出来没卖掉的货（按成本）", "made and not sold (at cost)", 0),
 }
 
@@ -166,7 +174,7 @@ class Page:
         return self.table([self.t("和平台 C 的差", "less platform C"), *map(self.head, keys)],
                           [[self.arm(a), *(self.diff("platform-free", a, k) for k in keys)] for a in arms])
 
-    PARTS = ("no-seller-push", "no-publishing", "only-answers", "no-browse", "only-needs", "no-buyer-pull")
+    PARTS = ("no-seller-push", "old-doors", "no-private-prices", "no-publishing", "only-answers", "no-browse", "only-needs", "no-buyer-pull")
 
     def principle(self) -> list[str]:
         """One row for each way of taking (part of) the initiative away from one side."""
@@ -180,6 +188,33 @@ class Page:
         keys = ["welfare.value_created", "welfare.to_persons", "welfare.to_sellers", "need_fulfilment", "deals"]
         return self.table([self.t("和两边都主动的差", "less the network with both"), *map(self.head, keys)],
                           [[self.arm(a), *(self.diff("full", a, k) for k in keys)] for a in arms])
+
+    WORDS = {"category": ("看品类和价格", "goes by category and price"), "exact-words": ("字面全对才买，否则问人（没有模型的节点）", "buys only if every word is there, else asks (a node without a model)"),
+             "reads": ("有大模型读（替身，按实测的错误率）", "has a model that reads (a stand-in that errs as often as measured)")}
+    WORDS_KEYS = ("words.share_met", "words.share_met_of_those_somebody_had", "words.sent_back", "words.asked_about", "words.answers_right", "words.questions", "welfare.value_created", "welfare.to_persons", "welfare.to_sellers")
+
+    def words(self) -> list[str]:
+        """The economy in which words matter (``words/<how agents read>``), one row for each measure."""
+        heads = {a: h for a in self.WORDS if (h := self._words(a))}
+        if not heads:
+            return ["-"]
+        arms, base = list(heads), next(iter(heads))
+        rows = [[self.label(k), *(ms([h.get(k) for h in heads[a].values()], MEASURES[k][2]) for a in arms),
+                 *(self.cell(paired(heads[base], heads[a], k), MEASURES[k][2]) for a in arms[1:])] for k in self.WORDS_KEYS]
+        return self.table(["", *(self.t(*self.WORDS[a]) for a in arms), *(self.t("差：", "change: ") + self.t(*self.WORDS[a]) for a in arms[1:])], rows)
+
+    def _words(self, arm: str) -> dict[int, dict]:
+        out = {}
+        for f in sorted((self.root / "words" / arm).glob("seed*/report.json")):
+            r = json.loads(f.read_text())
+            w, a = r["words"], r["words"]["answers_of_sellers"]
+            right, wrong = a.get("what was asked for", 0), a.get("something else", 0)
+            out[int(f.parent.name[4:])] = {
+                "words.share_met": w["share_met"], "words.share_met_of_those_somebody_had": w["share_met_of_those_somebody_had"],
+                "words.sent_back": w.get("sent_back_not_what_was_asked_for", 0), "words.asked_about": w["asked_about"],
+                "words.answers_right": right / (right + wrong) if right + wrong else None,
+                "words.questions": w["questions_to_the_model"] + w["sellers_questions"], **{f"welfare.{k}": r["welfare"][k] for k in ("value_created", "to_persons", "to_sellers")}}
+        return out
 
     def touch(self) -> list[str]:
         who = [("seller-push", "卖方主动上门", "a seller's approach"), ("buyer-pull", "买方主动去找", "a buyer's search"),
@@ -298,6 +333,7 @@ class Page:
         ("closeness", "离平台 C 有多远，取决于什么（按种子配对）", "How far from platform C, and what it depends on (paired by seed)"),
         ("principle", "第一原则：各关掉一部分", "The first principle: one part at a time"),
         ("principle-diff", "关掉一部分之后的变化（按种子配对）", "What changes without one part (paired by seed)"),
+        ("words", "要的东西用话说清楚的市场（56 个智能体）", "A market in which people say what they want (56 agents)"),
         ("touch", "每笔成交最先由谁发起", "What set each deal in motion"),
         ("quadrants", "四个象限：谁卖给谁", "Goods and information, produced and consumed"),
         ("aids", "取证、比价、刷单、工具、信息走多快", "Evidence, comparing, staged customers, tools, and how fast news travels"),

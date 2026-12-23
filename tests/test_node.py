@@ -13,6 +13,7 @@ import json
 import os
 import stat
 import time
+from itertools import takewhile
 from pathlib import Path
 
 import httpx
@@ -77,9 +78,10 @@ def test_example_configs_parse():
     assert mei.principal.mode == "human" and mei.buy.attention_per_day == 12 and mei.buy.social.contact == {"email": "mei@example.org"}
     # what is commented out there is right, too
     text = (EXAMPLES / "mei.toml").read_text(encoding="utf-8")
-    model = "\n".join(x.removeprefix("# ") for x in text[text.index("# [model]"):].splitlines())
     import tomllib  # noqa: PLC0415
-    assert set(tomllib.loads(model)["model"]) == {"base_url", "name", "api_key_env", "json", "calls_per_day", "record"}
+    claude, other = (tomllib.loads("[model]\n" + "\n".join(x.removeprefix("# ") for x in takewhile(lambda x: " = " in x, block.splitlines()[1:])))["model"]
+                     for block in text.split("# [model]")[1:])
+    assert claude == {"provider": "anthropic"} and set(other) == {"base_url", "name", "api_key_env", "json", "calls_per_day", "record"}
 
 
 def test_the_example_for_a_public_node(tmp_path):
