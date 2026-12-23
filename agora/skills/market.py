@@ -24,10 +24,11 @@ from ..ranking.retrieval import offer_text, text_vector
 # ------------------------------------------------------------------ consumer
 
 # words a request is full of and that say nothing about what is wanted
-_PLAIN = frozenset("a an and any are as at be best big buy can cheap find for from get good have help high i im in is it kg like "
-                   "looking low make me ml my need needs new nice of off on one or order other our please quality really set small "
-                   "some something that the them this to up want wants we with would you your".split())
-_PLAIN_CJK = frozenset("个一些的了我你要想买需给和与在有是请找帮点份件块元以内下最好新款只也可能用来去不贵吗呢这那及或")
+_PLAIN = frozenset("a about again also an and another any anything are around as at be below best big buy can cheap could couple dollar dollars euro euros few find for from "
+                   "get good have help high i im in is it just kg least less like looking low make max maximum maybe me ml more most my need needs new nice of off on one or "
+                   "order other our please quality really same set sgd should small so some something still than thank thanks that the them this to under up usd very want wants "
+                   "we which will with would you your".split())
+_PLAIN_CJK = frozenset("个一些的了我你要想买需给和与在有是请找帮点份件块元以内下最好新款只也可能用来去不贵吗呢这那及或再又谢先就很多少")
 _LATIN, _CJK = re.compile(r"[a-z][a-z0-9]+"), re.compile(r"[\u4e00-\u9fff]+")
 
 

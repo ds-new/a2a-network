@@ -64,7 +64,7 @@ def markdown(rep: dict) -> str:
     cfg = rep["config"]
     L = ["# Agora agent-network simulation report", "",
          f"{rep['agents']} agents, {cfg['rounds']} rounds, transport `{cfg['transport']}`, seed {cfg['seed']}. "
-         f"Switches: seller_push={cfg['seller_push']}, publish={cfg['publish']}, buyer_pull={cfg['buyer_pull']}, browse={cfg['browse']}, "
+         f"Switches: seller_push={cfg['seller_push']}, news_only={cfg['news_only']}, private_prices={cfg['private_prices']}, publish={cfg['publish']}, buyer_pull={cfg['buyer_pull']}, browse={cfg['browse']}, "
          f"evidence={cfg['evidence']}, "
          f"compare_quotes={cfg['compare_quotes']}.", "",
          "## The first principle: who set each deal in motion", ""]
@@ -229,7 +229,7 @@ def summarize(reports: list[dict]) -> dict:
 
     heads = [headline(r) for r in reports]
     out: dict = {"seeds": [r["config"]["seed"] for r in reports],
-                 "switches": {k: reports[0]["config"][k] for k in ("seller_push", "publish", "buyer_pull", "browse", "evidence", "compare_quotes",
+                 "switches": {k: reports[0]["config"][k] for k in ("seller_push", "news_only", "private_prices", "publish", "buyer_pull", "browse", "evidence", "compare_quotes",
                                                                    "suppliers", "data_vendors", "reviewers", "creators",
                                                                    "platform", "platform_bargain", "platform_commission_bps", "wash", "budgets",
                                                                    "x_fraction", "strict_fraction", "gossip")}}
@@ -261,7 +261,8 @@ def main() -> int:
     ap.add_argument("--stand-in", type=float, nargs="*", metavar="P", help="with --words: agents have a stand-in for a model that reads. It takes a "
                     "wrong thing for the right one, overlooks the right one, asks about it with these probabilities (default: none of the three)")
     ap.add_argument("--no-producer-learning", action="store_true", help="comparison: producers ignore feedback")
-    ap.add_argument("--old-doors", action="store_true", help="comparison: sellers also come with what everybody can have (as before v0.5)")
+    ap.add_argument("--old-doors", action="store_true", help="comparison: sellers come with what everybody can have, and with nothing else (as before v0.5)")
+    ap.add_argument("--no-private-prices", action="store_true", help="comparison: no price for one agent alone; everybody is told the same")
     ap.add_argument("--no-seller-push", action="store_true", help="comparison: nobody approaches anybody")
     ap.add_argument("--no-publishing", action="store_true", help="comparison: what is on offer is shown to who asks, and not passed on")
     ap.add_argument("--no-buyer-pull", action="store_true", help="comparison: nobody goes looking")
@@ -296,7 +297,7 @@ def main() -> int:
                   platform_bargain=args.platform_bargain, platform_commission_bps=round(100 * args.platform_commission),
                   scammers=not args.no_scammers, llm=args.llm, llm_looks_on=args.llm_looks_on, llm_decides=args.llm_decides, words=args.words, exact_words=args.exact_words,
                   stand_in=None if args.stand_in is None else dict(zip(("takes_wrong", "overlooks", "asks"), args.stand_in)), trajectories=args.trajectories,
-                  producer_learning=not args.no_producer_learning, seller_push=not args.no_seller_push, news_only=not args.old_doors, publish=not args.no_publishing,
+                  producer_learning=not args.no_producer_learning, seller_push=not args.no_seller_push, news_only=not args.old_doors, private_prices=not args.no_private_prices, publish=not args.no_publishing,
                   buyer_pull=not args.no_buyer_pull, evidence=not args.no_evidence,
                   compare_quotes=not args.no_compare, browse=not args.no_browse, x_fraction=args.x_share,
                   strict_fraction=args.strict_share, gossip=args.gossip)

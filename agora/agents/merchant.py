@@ -181,6 +181,7 @@ class MerchantAgent(AgoraAgent):
         self.logistics = logistics
         self.referral_bps = referral_bps
         self.min_margin = min_margin
+        self.private_prices = True       # goes lower for one agent alone, where that makes a sale (False: comparison)
         self.info_floor = 0.5            # a copy more costs nothing: how far below the list price one may go for somebody for whom that is too much
         self.ttl_hours = ttl_hours
         self.listings: dict[str, Listing] = {}
@@ -265,7 +266,7 @@ class MerchantAgent(AgoraAgent):
         there should be. Never more than everybody pays."""
         price, most = offer["price"]["amount"], (buyer.get("priceMax") or {}).get(offer["kind"])
         listing = self.listings.get(self.sku_of_offer.get(offer["offerId"], ""))
-        if listing is None or price <= 0 or most is None or listing.min_quantity > 1:
+        if listing is None or price <= 0 or most is None or listing.min_quantity > 1 or not self.private_prices:
             return price
         lowest = self.lowest_price(listing)
         if price > most:

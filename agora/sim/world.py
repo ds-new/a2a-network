@@ -185,7 +185,8 @@ class SimConfig:
     trajectories: str = ""        # file for what the models saw, decided and got for it (agora/mind/trajectory.py)
     producer_learning: bool = True  # False: producers target from interest cards only, ignoring feedback
     seller_push: bool = True      # False: nobody approaches anybody; sellers publish and answer only
-    news_only: bool = True        # False: they also come with what everybody can have (as before v0.5)
+    news_only: bool = True        # False: they come with what everybody can have, and with nothing else (as before v0.5)
+    private_prices: bool = True   # False: everybody is told the same price, whoever asks and whoever is approached
     publish: bool = True          # False: offers and supply cards are not passed on: a seller shows them to who asks, and whom it approaches
     buyer_pull: bool = True       # False: nobody goes looking; buyers only react to what reaches them
     browse: bool = True           # False: they look only for what was asked for, and not for what might please
@@ -586,6 +587,7 @@ class World:
         self.meta[face.did] = meta
         face.make_listing = self._factory(face)
         face.on_publish = self._register_truth
+        face.private_prices = self.cfg.private_prices and self.cfg.news_only
         if self.cfg.words:
             face.on_propose = lambda did, offer, request: self.worded.note_answer(self, face, did, offer, request)
             if meta["honest"] and meta["role"] in ("maker", "media", "creator"):
@@ -771,7 +773,7 @@ class World:
             capital = 300.0 if shill_for else 1800.0
             self._fund(lab.key.did, capital)
             lab_brain = ProducerRuleBrain(seed=300 + i, make=False, send_budget=12, learn=cfg.producer_learning)
-            lab_brain.push = cfg.seller_push
+            lab_brain.push, lab_brain.news_only = cfg.seller_push, cfg.news_only
             node = ProsumerAgent(
                 name,
                 sell=dict(capabilities={c: {"kind": INFORMATION, "unit_cost": 0.0, "base_price": 0.0, "advises": True}
