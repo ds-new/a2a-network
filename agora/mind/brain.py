@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from typing import Any, Iterable, Protocol
 
 from .. import clock
-from ..llm import LLMClient, extract_json, llm_config, shared_client
+from ..llm import LLMClient, LLMUnavailable, extract_json, llm_config, shared_client
 from .skills import SkillRegistry
 
 
@@ -150,7 +150,11 @@ class LLMBrain:
             raise ValueError("today's calls to the model are used up")
         self._calls = (self._calls[0], self._calls[1] + 1)
         agent.metrics.inc("llm_calls")
-        content = await self.client.chat(messages, schema=agent.llm_reply_schema(), timeout=self.timeout)
+        try:
+            content = await self.client.chat(messages, schema=agent.llm_reply_schema(), timeout=self.timeout)
+        except LLMUnavailable as exc:
+            self._calls = (self._calls[0], self._calls[1] - exc.free)
+            raise
         messages.append({"role": "assistant", "content": content})
         return content
 

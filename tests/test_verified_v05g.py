@@ -477,6 +477,59 @@ def test_waiting_for_the_one_who_finds_out_is_part_of_the_time_that_a_question_m
     asyncio.run(scenario())
 
 
+def test_an_hour_without_the_model_does_not_use_up_the_day():
+    """Every try counted, also those that were not made because nobody was there: after a hundred rounds there were no questions left for when it was back."""
+    async def scenario(w):
+        shop, alice = shop_of(w), human(w)
+        alice.profile.exact_words = True
+        up = []
+
+        async def app(scope, receive, send):
+            obs = json.loads(json.loads((await receive())["body"])["messages"][1]["content"])
+            said = {"requests": [{"id": r["id"], "why": "", "fits": [o["id"] for o in obs["offers"]], "open": []} for r in obs["requests"]], "steers": []}
+            await (JSONResponse({"choices": [{"message": {"content": json.dumps(said)}}]}) if up else JSONResponse({"error": "overloaded"}, status_code=529))(scope, receive, send)
+        net = MemoryNetwork()
+        net.register("http://llm:1", app)
+        client = LLMClient({"base_url": "http://llm:1", "model": "mock", "api_key": ""}, http=net.client(), backoff_s=0.0, rest_s=0.2)
+        alice.take_reader(r := Reader(client, calls_per_day=8))
+        await w.up()
+        need = alice.profile.add_need(text="an oolong for the evening", kind=PHYSICAL, category="coffee", max_price=30.0)
+        await alice.ingest([await shop.publish(thing("roasted leaves", 20.0))])
+        for _ in range(60):
+            await alice.step()
+            clock.get_clock().advance(60)
+        assert r._calls[1] == 0 and r._for_others == 0 and client.trouble == "HTTP 529" and client.stats["refused_while_down"] > 40
+        up.append(True)
+        await asyncio.sleep(0.25)
+        assert [d["status"] for d in (await alice.step())["purchases"]] == ["delivered"] and need.status == "pending" and r._calls[1] == 1 and client.trouble == ""
+        # what has reached it counts, whatever came of it: a refusal, or an answer that did not come in time
+        for exc, counts in ((LLMUnavailable("refused"), 1), (LLMUnavailable("nobody there", free=True), 0)):
+            async def chat(*a, exc=exc, **kw):
+                raise exc
+            client.chat, before = chat, r._calls[1]
+            assert await r._ask(alice, []) is None and r._calls[1] == before + counts
+    run(scenario)
+
+
+def test_why_nobody_answers_is_kept_until_somebody_does():
+    """Whoever connects a model for the first time has a wrong key, or no credit, and saw nothing of it on the page."""
+    async def scenario():
+        class Service:
+            says = [(401, '{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key: sk-ant-api03-An3dEf9hiJ2kL0mNo7QrS"}}'), (200, None)]
+
+            async def post(self, url, content=None, headers=None, timeout=None):
+                status, text = self.says.pop(0)
+                answer = {"stop_reason": "end_turn", "content": [{"type": "text", "text": "{}"}], "usage": {}}
+                return httpx.Response(status, **({"text": text} if text else {"json": answer}), request=httpx.Request("POST", "http://x"))
+        c = LLMClient({"base_url": "http://x", "model": "m", "api_key": "sk-ant-api03-An3dEf9hiJ2kL0mNo7QrS", "provider": "anthropic"}, http=Service())
+        assert c.trouble == ""
+        with pytest.raises(LLMUnavailable):
+            await c.chat([{"role": "user", "content": "x"}])
+        assert c.trouble.startswith("HTTP 401: ") and "invalid x-api-key" in c.trouble and "An3dEf9" not in c.trouble
+        assert await c.chat([{"role": "user", "content": "x"}]) == "{}" and c.trouble == ""
+    asyncio.run(scenario())
+
+
 def test_an_invite_that_was_cut_short_is_an_invite_that_did_not_work(tmp_path):
     """Whoever pasted half of it was told: "malformed JWS: not enough values to unpack"."""
     async def scenario():

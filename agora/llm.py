@@ -118,7 +118,12 @@ def tidy_key(key: str) -> str:
 
 
 class LLMUnavailable(RuntimeError):
-    """The model did not answer (or is not asked for now, because it has not been answering)."""
+    """The model did not answer (or is not asked for now, because it has not been answering). ``free``: the question has not
+    reached it, so it is none of those that one may ask in a day."""
+
+    def __init__(self, why: str, free: bool = False):
+        super().__init__(why)
+        self.free = free
 
 
 @dataclass
@@ -130,6 +135,7 @@ class Answer:
     again: bool = True
     there: bool = True
     wait: float | None = None        # so long until then, if the server says so
+    free: bool = False               # the question has not reached the model
 
 
 class OpenAIChat:
@@ -218,6 +224,7 @@ class LLMClient:
         own = next((key[len(b):] for b in BEGINNINGS if key.startswith(b)), key)
         self._mixed = {p for i in range(len(own) - 7) if re.search("[a-z]", p := own[i:i + 8]) and re.search("[0-9]", p)}
         self._long = {key[i:i + 12] for i in range(len(key) - 11)}
+        self.trouble = ""                    # why nobody was there the last time; empty once somebody has answered
         self.stats: Counter = Counter()      # requests, retries, failed, declined, refused_while_down, prompt_tokens, completion_tokens ...
         self.seconds: list[float] = []       # how long the last answers took
 
@@ -238,7 +245,7 @@ class LLMClient:
                 async with asyncio.timeout(limit):
                     await self._alone.acquire()         # one finds out, once, and the others wait for what he says
             except TimeoutError:
-                raise LLMUnavailable("nobody knows yet whether the model is there again") from None
+                raise LLMUnavailable("nobody knows yet whether the model is there again", free=True) from None
             try:
                 if self.unsure:
                     return await self._chat(messages, temperature, schema, max(0.001, limit - (time.monotonic() - since)), 0)
@@ -249,11 +256,11 @@ class LLMClient:
     def _refuse_while_down(self) -> None:
         if self.down:
             self.stats["refused_while_down"] += 1
-            raise LLMUnavailable("the model has not been answering; not asked for now")
+            raise LLMUnavailable("the model has not been answering; not asked for now", free=True)
 
     async def _chat(self, messages: list[dict], temperature: float, schema: dict | None, timeout: float, retries: int) -> str:
         self._refuse_while_down()           # (the others in the queue found out)
-        got = Answer(None, there=False)
+        got, free = Answer(None, there=False), True
         try:
             async with asyncio.timeout(timeout):         # (all of it, however often it is tried: a server can keep the line open for as long as it likes)
                 for attempt in range(retries + 1):
@@ -263,9 +270,10 @@ class LLMClient:
                     try:
                         got = await self._once(messages, temperature, schema, timeout)
                     except Exception as exc:  # noqa: BLE001  (the way there, the server, what it says: whatever is broken, there is no answer, and the agent goes on without)
-                        got = Answer(None, self._without_key(f"{type(exc).__name__}: {exc}"), there=False)
+                        got = Answer(None, self._without_key(f"{type(exc).__name__}: {exc}"), there=False, free=isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)))
+                    free = free and got.free
                     if got.text is not None:
-                        self.failures, self.unsure = 0, False
+                        self.failures, self.unsure, self.trouble = 0, False, ""
                         self.seconds = [*self.seconds[-999:], time.monotonic() - t0]
                         return got.text
                     if not got.again:
@@ -274,18 +282,19 @@ class LLMClient:
                     if attempt < retries and wait:
                         await asyncio.sleep(wait)
         except TimeoutError:         # (if it has answered before, and only not what was asked, it is there)
-            got = Answer(None, f"no answer within {timeout:g} s{f' (before that: {got.why})' if got.why else ''}", there=got.there)
+            got, free = Answer(None, f"no answer within {timeout:g} s{f' (before that: {got.why})' if got.why else ''}", there=got.there), False
         if got.there:                     # the service is there; it is this question that it has no answer to
-            self.failures, self.unsure = 0, False
+            self.failures, self.unsure, self.trouble = 0, False, ""
             self.stats["declined"] += 1
             raise LLMUnavailable(got.why[:250])
         self.failures += 1
         self.stats["failed"] += 1
+        self.trouble = got.why[:250]
         if self.failures >= self.trip_after:
             self.resting_until, self.unsure = time.monotonic() + self.rest_s, True
             self.failures = self.trip_after - 1     # after the rest, one more failure is enough
             self.stats["outages"] += 1
-        raise LLMUnavailable(got.why[:250])
+        raise LLMUnavailable(got.why[:250], free=free)
 
     async def _once(self, messages: list[dict], temperature: float, schema: dict | None, timeout: float) -> Answer:
         resp = await self._post(messages, temperature, schema, timeout)
@@ -295,11 +304,11 @@ class LLMClient:
         if schema is not None and self.json_mode != "off" and self.speaks.minds_the_format(resp.status_code, said):
             self.json_mode = "off"
             self.stats["json_mode_switched_off"] += 1
-            return Answer(None, "the server does not take a response format", there=False, wait=0.0)
+            return Answer(None, "the server does not take a response format", there=False, wait=0.0, free=True)
         if (resp.status_code in (408, 409, 425, 429) or resp.status_code >= 500) and resp.headers.get("x-should-retry") != "false":
             after = re.fullmatch(r"[0-9]{1,6}(?:\.[0-9]{1,6})?", resp.headers.get("retry-after", ""))
-            return Answer(None, f"HTTP {resp.status_code}", there=False, wait=min(15.0, float(after.group())) if after else None)
-        return Answer(None, f"HTTP {resp.status_code}: {said}", again=False, there=False)      # wrong key, wrong model, a prompt that is too long, no money left: asking again does not help
+            return Answer(None, f"HTTP {resp.status_code}", there=False, wait=min(15.0, float(after.group())) if after else None, free=True)
+        return Answer(None, f"HTTP {resp.status_code}: {said}", again=False, there=False, free=True)      # wrong key, wrong model, a prompt that is too long, no money left: asking again does not help
 
     def _without_key(self, said: str, answer: bool = False) -> str:
         """What a server says, without the key. Some quote it when they do not like it, and some gateways say so in the place of an answer; and what is said here is kept,

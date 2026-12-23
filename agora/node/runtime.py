@@ -793,7 +793,7 @@ class Node:
             "lastTick": self.last_tick,
         }
         if self.model is not None:
-            out["model"] = {"name": self.cfg.model.name, "answering": not self.model.client.down, **self.model.client.summary()}
+            out["model"] = {"name": self.cfg.model.name, "answering": not self.model.client.down, "trouble": self.model.client.trouble, "looksOn": self.cfg.model.looks_on, **self.model.client.summary()}
         if b is not None:
             out["needs"] = [{**n.brief(), "status": n.status, "purpose": n.purpose, "satisfiedBy": n.satisfied_by, "found": n.found}
                             for n in b.profile.needs]

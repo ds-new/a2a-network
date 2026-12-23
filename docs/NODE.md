@@ -120,7 +120,7 @@ provider = "anthropic"        # 用 claude-sonnet-5-5；要换别的就再写一
 | looks_on | false | 只旁观：照样问它、记下来，但照规则办。想先看看它靠不靠得住，用这个（要同时开 record） |
 | decides | false | 买不买、给你看什么也由它定（仍在代码允许的范围内）。问的次数约是只读的八倍，测下来没有更好 |
 
-问一次花多少：在实验的市场里，一次提问平均约 800 个 token，回答不到 50 个，一个智能体一周问三四次。按 Sonnet 5.5 现在的[价格](https://platform.claude.com/docs/en/about-claude/pricing)（每百万 token 输入 2 美元、输出 10 美元），一次约 0.002 美元；它回答之前想的那一段另算，`effort` 越高越多。
+问一次花多少：在实验的市场里，按字数估，一次提问约 500 个 token，回答不到 50 个，一个智能体一周问三四次。按 Sonnet 5.5 现在的[价格](https://platform.claude.com/docs/en/about-claude/pricing)（每百万 token 输入 2 美元、输出 10 美元），一次不到 0.002 美元；它回答之前想的那一段另算，`effort` 越高越多。
 
 它会看到你在找什么（你的原话）和报价的文字；只读的时候，看不到你的价格上限、喜好和买过什么。地址不在本机的必须是 https，或者写明 `allow_plain_http`。
 

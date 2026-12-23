@@ -202,6 +202,8 @@ class Reader:
             try:
                 content = await self.client.chat(messages, schema=SCHEMA, timeout=self.timeout)
             except LLMUnavailable as exc:
+                if exc.free:                 # (an hour without the service would use up the day, and nothing would be read when it is back)
+                    self._calls, self._for_others = (self._calls[0], self._calls[1] - 1), self._for_others - for_others
                 if (memory := getattr(agent, "memory", None)) is not None:
                     memory.record("llm_fallback", error=str(exc)[:120])
                 return None

@@ -520,7 +520,9 @@ def test_a_network_in_which_claude_reads_for_you(tmp_path, monkeypatch, capsys):
         end = time.monotonic() + 40
         while time.monotonic() < end and not net.get_state(nodes[-1])["principal"]["arrived"]:
             time.sleep(0.3)
-        assert [a["title"] for a in net.get_state(nodes[-1])["principal"]["arrived"]] == ["oolong tea leaves"]
+        s = net.get_state(nodes[-1])
+        assert [a["title"] for a in s["principal"]["arrived"]] == ["oolong tea leaves"]
+        assert s["model"]["name"] == "claude-sonnet-5-5" and s["model"]["requests"] >= 1 and s["model"]["trouble"] == ""
     finally:
         codes = net.stop()
         server.should_exit = True

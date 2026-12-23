@@ -111,6 +111,8 @@ const WORDS = {
     shared: "You share {what}.", speaks: "Speaks {what}.", yesMeet: "Yes, share my details", noMeet: "No", askThem: "Ask them", notNow: "No",
     noteToThem: "A line for them (optional)", friendsNow: "You are in touch now.", askedThem: "Asked. You will see it here if they say yes.",
     turned: "Turned away", turnedNone: "Nothing yet.", turnedWhy: "Reasons, last {n}",
+    readsForYou: "{name} reads what is offered for you. Asked {n} times so far.", looksOn: "{name} only looks on: it is asked and its answers are recorded, and your agent goes by the rules. Asked {n} times so far.",
+    notReading: "{name} does not answer: {why}. Until it does, your agent goes by the words alone, and what comes closest is put before you.", badKey: "the API key is wrong, or may not use this model", noCredit: "there is no credit left on the account",
     getting: "Getting for you", gettingNone: "No open requests.", cancel: "Stop looking", tries: "looked {n} times", readSome: "Your agent read {n} offers for this; {k} are what you asked for.", onTheWay: "paid, on its way",
     got: "got it", ranOut: "stopped", bought: "Bought", boughtNone: "No purchases yet.", what: "What", paid: "Paid",
     wrong: "Not as promised", complainDone: "It is on the seller's record now.", library: "Yours to read", people: "People",
@@ -150,6 +152,8 @@ const WORDS = {
     shared: "你们都喜欢 {what}。", speaks: "语言：{what}。", yesMeet: "同意，并告诉对方我的联系方式", noMeet: "不了", askThem: "去问问对方", notNow: "不了",
     noteToThem: "给对方的一句话（可不填）", friendsNow: "你们已经互相认识了。", askedThem: "已经去问了。对方同意后会出现在这里。",
     turned: "被挡在门外的", turnedNone: "还没有。", turnedWhy: "最近 {n} 条的原因",
+    readsForYou: "由 {name} 替你读报价，已经问过 {n} 次。", looksOn: "{name} 只在旁观：照样问它、记下来，智能体照规则办。已经问过 {n} 次。",
+    notReading: "{name} 没有回答：{why}。在它回答之前，智能体只按字面找，把最像的拿来给你看。", badKey: "API key 不对，或者不能用这个模型", noCredit: "账户里没有余额了",
     getting: "正在替你找", gettingNone: "没有进行中的需求。", cancel: "不找了", tries: "找过 {n} 次", readSome: "智能体为此读了 {n} 份报价，其中 {k} 份是你要的。", onTheWay: "已付款，在路上",
     got: "已买到", ranOut: "已停止", bought: "买到的", boughtNone: "还没有购买记录。", what: "内容", paid: "实付",
     wrong: "与承诺不符", complainDone: "已经记入卖家的记录。", library: "买来阅读的", people: "交友",
@@ -292,10 +296,16 @@ function door(p) {
 }
 function getting(needs) {
   const word = { open: null, pending: "onTheWay", satisfied: "got", expired: "ranOut" };
-  return room(t("getting"), list(needs.slice().reverse().slice(0, 12).map((n) => el("li", {}, el("span", {}, n.text), " ",
+  return room(t("getting"), reads(current.model), list(needs.slice().reverse().slice(0, 12).map((n) => el("li", {}, el("span", {}, n.text), " ",
     el("span", { class: "soft small" }, "≤ " + money(n.maxPrice), " ", word[n.status] ? t(word[n.status]) : t("tries", { n: n.attempts })), " ",
     n.status === "open" ? btn(t("cancel"), "plain", (b) => act(b, "need/cancel", { id: n.id })) : null,
     n.status === "open" && n.found && n.found.read ? el("div", { class: "soft small" }, t("readSome", { n: n.found.read, k: n.found.fits }), " ", el("span", { class: "others" }, n.found.why)) : null)), t("gettingNone"), "tight"));
+}
+function reads(m) {            // who reads what is offered, and if it does not: why
+  if (!m || !m.requests) return null;
+  const said = /"message": ?"([^"]+)/.exec(m.trouble), why = /^HTTP 40[13]\b/.test(m.trouble) ? t("badKey") : /credit balance|billing/.test(m.trouble) ? t("noCredit")
+    : (said ? m.trouble.split(":")[0] + ", " + said[1] : m.trouble || "").slice(0, 120);
+  return el("p", { class: m.trouble ? "bad small" : "soft small" }, t(m.trouble ? "notReading" : m.looksOn ? "looksOn" : "readsForYou", { name: m.name, n: m.requests, why }));
 }
 function bought(deals) {
   const rows = deals.slice().reverse().filter((d) => d.status !== "rejected").slice(0, 15);
