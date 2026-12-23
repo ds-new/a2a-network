@@ -68,9 +68,10 @@ from ..protocol.schema import (
     verify_feedback,
     verify_interest_card,
     verify_offer,
+    wording,
 )
 from ..protocol.store import CORE_KINDS, DEMAND_SIDE, EVIDENCE_KINDS, topic
-from ..skills.market import ENOUGH_WORDS, producer_base_skills, share_of_words
+from ..skills.market import ENOUGH_WORDS, asks_more, producer_base_skills, share_of_words
 from ..skills.x_stack import producer_x_skills
 from .base import AgoraAgent, Peer, Refused, reply
 
@@ -187,12 +188,15 @@ class MerchantAgent(AgoraAgent):
         self.sku_of_offer: dict[str, str] = {}
         self.negotiations: dict[str, dict] = {}
         self.answered_intents: set[str] = set()
+        self.text_reader = None                        # a model that reads what is asked for and what we have (agora/mind/reading.py)
+        self.answers: dict[tuple[str, str], str] = {}   # (request, wording of an offer of ours) -> what it made of the two
         self._answering = 0                        # how many of these answers are on their way just now
         self._feedback_from: set[tuple[str, str, str]] = set()
         self.anyones_feedback = False              # True where a platform stands between and says who saw what
         self.tick_no = 0
         self.crowded: dict[str, tuple[int, int]] = {}   # agent -> (times in a row it had no attention left, tick until which it is left alone)
         self.on_publish: Callable[[str, dict, Listing], None] | None = None  # simulation hook (ground truth)
+        self.on_propose: Callable[[str, dict, str | None], None] | None = None  # ... and what is offered to whom, in answer to which request
         self.handlers.update({
             "agora.follow": self.on_follow, "agora.feed": self.on_feed, "agora.rfq": self.on_rfq,
             "agora.counter": self.on_counter, "agora.walk": self.on_walk, "agora.accept": self.on_accept,
@@ -239,6 +243,8 @@ class MerchantAgent(AgoraAgent):
             self._endorsed = {o: t for o, t in self._endorsed.items() if o in self.store.offers}
         if len(self.answered_intents) > 500:
             self.answered_intents = {i for i in self.answered_intents if i in self.store.intents}
+        if len(self.answers) > 2_000:
+            self.answers = {k: v for k, v in self.answers.items() if k[0] in self.store.intents}
         if len(self.consumer_stats) > 5000:   # keep what is known about those who can still be approached
             here = set(self.store.interest_cards) | set(self.subscribers)
             self.consumer_stats = defaultdict(Counter, {k: v for k, v in self.consumer_stats.items() if k[0] in here})
@@ -261,7 +267,7 @@ class MerchantAgent(AgoraAgent):
         listing = self.listings.get(self.sku_of_offer.get(offer["offerId"], ""))
         if listing is None or price <= 0 or most is None or listing.min_quantity > 1:
             return price
-        lowest = self.floor_price(listing) if listing.kind == PHYSICAL else round(self.info_floor * listing.list_price, 2)
+        lowest = self.lowest_price(listing)
         if price > most:
             less = round((lowest + most) / 2, 2)
         elif self.overstocked(listing.category):
@@ -544,26 +550,67 @@ class MerchantAgent(AgoraAgent):
             return
         if payload["consumer"] == self.did:  # our own buy drive's intent
             return
-        for sku, listing in self.listings.items():
-            token, offer = self.offer_of_sku.get(sku, (None, None))
-            if (token and listing.kind == payload["kind"] and listing.category == payload["category"]
-                    and self.floor_price(listing) <= payload["maxPrice"] and offer["expiresAt"] >= clock.now()
-                    and listing.min_quantity <= int(payload.get("quantity") or 1)
-                    and (listing.kind != PHYSICAL or (listing.inventory >= int(payload.get("quantity") or 1)
-                                                      and payload.get("region") in listing.ship_regions))):
-                if self._answering >= 16:     # (whoever asks says where it is to be answered, and may take its time there: that ties up
-                    return                    # no more of our connections than this. What is left out here, the next round looks at)
-                self.answered_intents.add(payload["intentId"])
-                self._answering += 1
-                try:
-                    await self.propose(payload["consumer"], payload["consumerUrl"], token, offer,
-                                       intent_id=payload["intentId"], pitch=f"answers your intent: {payload['text']}")
-                finally:
-                    self._answering -= 1
-                self.metrics.inc("intent_responses")
-                return
+        if self.text_reader is not None and self.text_reader.counts:
+            return                          # what has come in is read together, with the next round
+        found = self.answer_to(payload)
+        if found is None or self._answering >= 16:     # (whoever asks says where it is to be answered, and may take its time there: that ties up
+            return                                     # no more of our connections than this. What is left out here, the next round looks at)
+        self.answered_intents.add(payload["intentId"])
+        self._answering += 1
+        try:
+            tok, p = found
+            less, public = self.private_price(p, {"priceMax": {p["kind"]: payload["maxPrice"]}}), None
+            if less < p["price"]["amount"]:
+                self.proposed.add((payload["consumer"], p["offerId"]))
+                public, (tok, p) = tok, self.private_offer(p, payload["consumer"], less)
+                self.metrics.inc("private_prices")
+            await self.propose(payload["consumer"], payload["consumerUrl"], tok, p, public=public,
+                               intent_id=payload["intentId"], pitch=f"answers your intent: {payload['text']}")
+        finally:
+            self._answering -= 1
+        self.metrics.inc("intent_responses")
 
     # ------------------------------------------------------------ negotiation
+    # ------------------------------------------------------------ what others ask for
+    def could_answer(self, request: dict) -> list[tuple[str, dict]]:
+        """What we have on offer that would do but for its words: kind, category, how many, where to, and a price that can come down to the limit."""
+        qty, out = int(request.get("quantity") or 1), []
+        for tok, p in self.active_offer_tokens():
+            lst = self.listings[self.sku_of_offer[p["offerId"]]]
+            if (p["kind"], p["category"]) == (request["kind"], request["category"]) and lst.min_quantity <= qty \
+                    and self.lowest_price(lst) <= request["maxPrice"] and (lst.kind != PHYSICAL or (lst.inventory >= qty and request.get("region") in lst.ship_regions)):
+                out.append((tok, p))
+        return out
+
+    def lowest_price(self, listing: Listing) -> float:
+        return self.floor_price(listing) if listing.kind == PHYSICAL else round(self.info_floor * listing.list_price, 2)
+
+    async def read_requests(self) -> None:
+        """With a model that reads: find out, once for each of them, which of what we have is what is asked for."""
+        if self.text_reader is not None:
+            await self.text_reader.read_requests(self, self.open_requests(), [p for _, p in self.active_offer_tokens()])
+
+    def open_requests(self) -> list[dict]:
+        """What others ask for in the categories we deal in, the newest first."""
+        now = clock.now()
+        return sorted((it for _, it in self.store.intents.values() if it["expiresAt"] >= now and it["consumer"] not in (self.did, *self.blocked_by)
+                       and (cap := self.capabilities.get(it["category"])) is not None and cap["kind"] == it["kind"]), key=lambda it: -it["createdAt"])
+
+    def answer_to(self, request: dict) -> tuple[str, dict] | None:
+        """The offer of ours that a request asks for, if there is one: by what a model made of the words, else the one that has most of them
+        (and enough, if there is a choice of what to have: then the right thing can be got for them)."""
+        mine = self.could_answer(request)
+        if self.text_reader is not None and self.text_reader.counts and asks_more(request["text"], request["category"]):
+            said = {p["offerId"]: self.answers.get((request["intentId"], wording(p))) for _, p in mine}
+            return next((x for what in ("fits", "open") for x in mine if said[x[1]["offerId"]] == what), None)
+        share = {p["offerId"]: share_of_words(request["text"], request["category"], p) for _, p in mine}
+        mine = [x for x in mine if share[x[1]["offerId"]] >= ENOUGH_WORDS] if self.makes_to_wish else mine
+        return max(mine, key=lambda x: share[x[1]["offerId"]], default=None)
+
+    def unanswered(self) -> list[dict]:
+        """Requests that nothing we have on offer is an answer to: what our principal could sell if they had it."""
+        return [r for r in self.open_requests() if r["intentId"] not in self.answered_intents and self.answer_to(r) is None]
+
     def floor_price(self, listing: Listing) -> float:
         if listing.kind == INFORMATION:
             return listing.list_price  # information is sold at its posted price
@@ -1178,6 +1225,8 @@ class MerchantAgent(AgoraAgent):
         self.approached[(did, str(offer.get("sku")))] = (clock.now(), offer["price"]["amount"])
         self.sent[(did, int(clock.now() // 86400))] += 1
         self.metrics.inc("proposals")
+        if self.on_propose:
+            self.on_propose(did, offer, intent_id)
         sig = {"type": "agora.proposal", "target": did, "offerId": offer["offerId"], "pitch": pitch[:240],
                "grounds": grounds}
         data = {"type": "agora.proposal", "offer": token, "proposal": sign_instruction(self.key, sig)}

@@ -115,7 +115,7 @@ class BuyConfig:
     info_price_max: float = 5.0
     attention_per_tick: int = 6
     attention_per_day: int | None = None   # default with a human principal: 12
-    exact_words: bool = True               # buy for a need only what its words describe; what is merely close is shown
+    exact_words: bool = True               # buy for a need only what has every word and number of it; what is merely close is shown
     max_quantity: int = 2
     trade: bool = False
     explore: bool = False

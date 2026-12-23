@@ -21,7 +21,7 @@ from .. import clock
 from ..agents.consumer import Reaction
 from ..agents.merchant import Listing
 from ..mind.reading import FITS, NO, OPEN, Reader
-from ..protocol.schema import INFORMATION, PHYSICAL
+from ..protocol.schema import INFORMATION, PHYSICAL, wording
 from . import words
 from .world import HOUR, Principal
 
@@ -131,6 +131,37 @@ class StandIn(Reader):
         agent.metrics.inc("texts_read", len(items))
 
 
+class StandInSeller(Reader):
+    """The same for who answers requests: it knows what it has, and what is asked for."""
+
+    def __init__(self, world, *, seed: int, takes_wrong: float = 0.0, overlooks: float = 0.0, asks: float = 0.0, **kw):
+        super().__init__(None, **kw)       # type: ignore[arg-type]
+        self.world, self.rng, self.takes_wrong, self.overlooks = world, random.Random(seed), takes_wrong, overlooks
+
+    async def read_requests(self, agent, requests: list[dict], offers: list[dict]) -> None:
+        asked = {}
+        for r in requests:
+            person = self.world.principals.get(r["consumer"])
+            ask = next((a for a in reversed(getattr(person, "asked", ())) if a["text"] == r["text"]), None)
+            for o in offers if ask is not None else ():
+                at = (r["intentId"], wording(o))
+                if self._may_answer(r, o) and at not in agent.answers:
+                    miss, u = words.misses(ask, self.world.truth[o["offerId"]].spec), self.rng.random()
+                    agent.answers[at] = asked[at] = (NO if u < self.overlooks else FITS) if miss == 0 else FITS if miss == 1 and u < self.takes_wrong else NO
+        if asked:
+            agent.metrics.inc("llm_calls")
+            agent.metrics.inc("texts_read", len({w for _, w in asked}))
+
+
+def note_answer(world, seller, to: str, offer: dict, request: str | None) -> None:
+    """A seller comes to somebody's door in answer to their request. With what they asked for?"""
+    if request is None or (got := seller.store.intents.get(request)) is None or (lst := world.truth.get(offer["offerId"])) is None:
+        return
+    ask = next((a for a in reversed(getattr(world.principals.get(to), "asked", ())) if a["text"] == got[1]["text"]), None)
+    if ask is not None:
+        world.answered["what was asked for" if words.misses(ask, lst.spec) == 0 else "something else"] += 1
+
+
 def summary(world) -> dict:
     """What became of the requests. The last three rounds' are left out: there was no time for them."""
     asked, had = [], []
@@ -144,8 +175,10 @@ def summary(world) -> dict:
     met = [a for a in asked if a["met"] is not None]
     got = sum((world.principals[c.did].got for c in world.consumers), Counter())
     agents = [c.metrics.counters for c in world.consumers]
+    sellers = [m.metrics.counters for m in world.sellers]
     return {"requests": len(asked), "somebody_had_it": sum(had), "met": len(met), "share_met": round(len(met) / len(asked), 3) if asked else None,
             "share_met_of_those_somebody_had": round(sum(a["met"] is not None for a, h in zip(asked, had) if h) / max(1, sum(had)), 3),
             "hours_until_met": round(statistics.median((a["met"] - a["at"]) / HOUR for a in met), 1) if met else None, **{k.replace(": ", "_").replace(" ", "_"): v for k, v in sorted(got.items())},
             "asked_about": int(sum(m.get("asked_about", 0) for m in agents)), "questions_to_the_model": int(sum(m.get("llm_calls", 0) for m in agents)),
-            "texts_read": int(sum(m.get("texts_read", 0) for m in agents))}
+            "texts_read": int(sum(m.get("texts_read", 0) for m in agents)), "sellers_questions": int(sum(m.get("llm_calls", 0) for m in sellers)),
+            "answers_of_sellers": dict(world.answered)}

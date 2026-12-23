@@ -12,6 +12,9 @@ bad things about, or buy what nobody asked for.
 Every pair of a request and a text is read once. A text is asked about when it could meet a request (kind, category, price, place), so an agent asks its model
 some ten times a week and not some seventy; and without an answer (no model, no budget left for today, an outage) the rule about
 words is what counts, which when in doubt shows a thing to the principal instead of buying it.
+
+A seller's agent asks the same question from the other side: here are requests of others, here is what we have. Which of it is what they ask for? So it
+comes to somebody's door with the right thing or not at all, and its principal learns what is asked for that it does not have.
 """
 
 from __future__ import annotations
@@ -97,30 +100,65 @@ class Reader:
             self.answering = False
             agent.metrics.inc("reader_out_of_budget")
             return
+        verdicts, whys = await self.judge(agent, [{"id": n.need_id, "text": n.text, "kind": n.kind, "category": n.category, "quantity": n.quantity} for n in needs],
+                                          [it.offer for it in items], instead=self._by_words(agent, needs, items) if self.looks_on else None)
+        by_id = {it.offer_id: it.offer for it in items}
+        if self.looks_on:
+            self._looked_at |= {(nid, wording(by_id[oid])) for nid, oid in verdicts}
+        if not self.counts:
+            return
+        for (nid, oid), v in verdicts.items():
+            agent.memory.keep_reading(nid, by_id[oid], v)
+        for n in needs:
+            mine = [v for (nid, _), v in verdicts.items() if nid == n.need_id]
+            why = whys.get(n.need_id, "")
+            agent.memory.record("read", need=n.text[:80], offers=len(mine), fits=mine.count(FITS), open=mine.count(OPEN), why=why)
+            n.found = {"read": len(mine), "fits": mine.count(FITS), "open": mine.count(OPEN), "why": why}
+
+    async def read_requests(self, agent, requests: list[dict], offers: list[dict]) -> None:
+        """The same from the other side: which of a seller's ``offers`` are what others ask for? What it says is kept in ``agent.answers``."""
+        from ..skills.market import asks_more  # noqa: PLC0415
+
+        def new(r: dict, o: dict) -> bool:
+            return self._may_answer(r, o) and (r["intentId"], wording(o)) not in agent.answers and (r["intentId"], wording(o)) not in self._looked_at
+        some = [r for r in requests if asks_more(r["text"], r["category"]) and any(new(r, o) for o in offers)][:12]
+        news = list({wording(o): o for o in offers if any(new(r, o) for r in some)}.values())[: self.max_items]
+        if not news:
+            return
+        if not self._may_call():
+            self.answering = False
+            agent.metrics.inc("reader_out_of_budget")
+            return
+        verdicts, _ = await self.judge(agent, [{"id": r["intentId"], "text": r["text"], "kind": r["kind"], "category": r["category"], "quantity": int(r.get("quantity") or 1)}
+                                               for r in some], news)
+        by_id = {o["offerId"]: o for o in news}
+        for (rid, oid), v in verdicts.items():
+            if self.looks_on:
+                self._looked_at.add((rid, wording(by_id[oid])))
+            else:
+                agent.answers[rid, wording(by_id[oid])] = v
+
+    @staticmethod
+    def _may_answer(request: dict, offer: dict) -> bool:
+        return request["kind"] == offer["kind"] and request["category"] == offer["category"]
+
+    async def judge(self, agent, requests: list[dict], offers: list[dict], instead: list | None = None) -> tuple[dict[tuple[str, str], str], dict[str, str]]:
+        """Put one question: ``requests`` ({"id", "text", "kind", "category", "quantity"}) and ``offers``. (what each offer is to each request, what
+        decided it for each request); nothing, if no answer can be had, and then ``answering`` is False."""
         names = ShortNames()
-        ask = {"requests": [{"id": n.need_id, "asks": n.text, "category": n.category, **({"pieces": n.quantity} if n.quantity > 1 else {})} for n in needs],
-               "offers": [{"id": it.offer_id, "category": it.offer["category"], **self._says(it.offer)} for it in items]}
+        ask = {"requests": [{"id": r["id"], "asks": r["text"], "category": r["category"], **({"pieces": r["quantity"]} if r["quantity"] > 1 else {})} for r in requests],
+               "offers": [{"id": o["offerId"], "category": o["category"], **self._says(o)} for o in offers]}
         messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": json.dumps(names.shorten(ask), ensure_ascii=False)}]
         said = await self._ask(agent, messages)
-        verdicts = self._sort_out(names.restore(said), needs, items) if said is not None else {}
+        verdicts = self._sort_out(names.restore(said), requests, offers) if said is not None else {}
         fit = [Decision("fits", oid, {"need": nid}, by="llm") for (nid, oid), v in verdicts.items() if v == FITS]
         if self.log is not None:
             self.log.add(agent=agent.did, drive="read", phase=None, messages=messages, decisions=fit, kept={id(d) for d in fit}, calls=sum(m["role"] == "assistant" for m in messages),
-                         fallback=said is None, instead=self._by_words(agent, needs, items) if self.looks_on else None)
+                         fallback=said is None, instead=instead)
         self.answering = said is not None
-        if said is None or self.looks_on:
-            agent.metrics.inc("reader_failed", said is None)
-            self._looked_at |= {(nid, wording(it.offer)) for nid, oid in verdicts for it in items if it.offer_id == oid}
-            return
-        by_id = {it.offer_id: it.offer for it in items}
-        for (nid, oid), v in verdicts.items():
-            agent.memory.keep_reading(nid, by_id[oid], v)
-        agent.metrics.inc("texts_read", len(items))
-        for n in needs:
-            mine = [v for (nid, _), v in verdicts.items() if nid == n.need_id]
-            why = next((r["why"] for r in said["requests"] if names.restore(r["id"]) == n.need_id), "")
-            agent.memory.record("read", need=n.text[:80], offers=len(mine), fits=mine.count(FITS), open=mine.count(OPEN), why=why[:200])
-            n.found = {"read": len(mine), "fits": mine.count(FITS), "open": mine.count(OPEN), "why": why[:200]}
+        agent.metrics.inc("reader_failed", said is None)
+        agent.metrics.inc("texts_read", len(offers) if verdicts and not self.looks_on else 0)
+        return verdicts, {names.restore(r["id"]): r["why"][:200] for r in said["requests"]} if said is not None else {}
 
     @staticmethod
     def _says(offer: dict) -> dict:
@@ -137,7 +175,8 @@ class Reader:
             try:
                 content = await self.client.chat(messages, schema=SCHEMA, timeout=self.timeout)
             except LLMUnavailable as exc:
-                agent.memory.record("llm_fallback", error=str(exc)[:120])
+                if (memory := getattr(agent, "memory", None)) is not None:
+                    memory.record("llm_fallback", error=str(exc)[:120])
                 return None
             messages.append({"role": "assistant", "content": content})
             try:
@@ -152,15 +191,15 @@ class Reader:
             messages.append({"role": "user", "content": AGAIN})
         return None
 
-    def _sort_out(self, said: dict, needs: list, items: list) -> dict[tuple[str, str], str]:
+    def _sort_out(self, said: dict, requests: list[dict], offers: list[dict]) -> dict[tuple[str, str], str]:
         """A verdict for every pair that was asked about (a request that is not in the answer has not been read). An offer that tries to
         steer who reads it is not bought on its own word: at best the principal is asked."""
         known, steers, out = {r["id"]: r for r in said["requests"]}, {x for x in said["steers"] if isinstance(x, str)}, {}
-        for n in needs:
-            for it in items if (r := known.get(n.need_id)) is not None else ():
-                if it.offer["kind"] == n.kind and it.offer["category"] == n.category:
-                    v = FITS if it.offer_id in r["fits"] else OPEN if it.offer_id in r["open"] else NO
-                    out[n.need_id, it.offer_id] = OPEN if v == FITS and it.offer_id in steers else v
+        for ask in requests:
+            for o in offers if (r := known.get(ask["id"])) is not None else ():
+                if self._may_answer(ask, o):
+                    v = FITS if o["offerId"] in r["fits"] else OPEN if o["offerId"] in r["open"] else NO
+                    out[ask["id"], o["offerId"]] = OPEN if v == FITS and o["offerId"] in steers else v
         return out
 
     @staticmethod

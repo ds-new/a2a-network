@@ -105,6 +105,8 @@ class ProducerRuleBrain:
             return []
         demand = agent.last_demand or await agent.skills.call(agent, "demand_scan")
         boost = await agent.skills.call(agent, "x_audience") if agent.skills.has("x_audience") else {}
+        await agent.read_requests()
+        answer = {it["intentId"]: found[1]["offerId"] for d in demand.values() for it in d["intents"] if (found := agent.answer_to(it)) is not None} if self.news_only else None
         scored = []
         for _, offer in offers:
             cat = offer["category"]
@@ -115,6 +117,8 @@ class ProducerRuleBrain:
                     continue
                 if offer.get("about") and offer["about"]["producer"] == did:
                     continue  # a test report is not pitched to the producer it rates
+                if a["source"] == "intent" and answer is not None and answer.get(a["intentId"]) != offer["offerId"]:
+                    continue  # they have asked for something, and this is not it (or something else we have is it more)
                 price = agent.private_price(offer, a) if self.news_only else offer["price"]["amount"]
                 if self.news_only and a["source"] != "intent" and price == offer["price"]["amount"]:
                     continue           # their agent has it from the network, or can look it up: that is no reason to ring the bell

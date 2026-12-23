@@ -49,16 +49,33 @@ def share_of_words(text: str, category: str, offer: dict) -> float:
     return len(wanted & telling_words(offer_text(offer))) / len(wanted) if wanted else 1.0
 
 
-ENOUGH_WORDS = 1 / 3   # of a request's telling words, for an offer to be what was asked for
+ENOUGH_WORDS = 1 / 3   # of a request's telling words, for an offer to be worth showing to who asked
+_NUMBER = re.compile(r"[0-9]+(?:[.,][0-9]+)?")
+_NOT = re.compile(r"\b(?:no|not|non|never|without|except|but|nor|neither)\b|n't\b|不(?!锈)|没|无(?!线)|(?<!特)别|除|非(?!洲)", re.I)
 
 
 def words_found(need, offer: dict) -> float:
     return share_of_words(need.text, need.category, offer)
 
 
+def says_it_all(need, offer: dict) -> bool:
+    """Every telling word of the request is in the offer, and every number (but for the price limit and how many). Only then is it bought
+    by words alone: with a third of them, an agent that cannot read bought something else for four requests in ten (agora/sim/words.py).
+    And there is no "not" in the request, which by its words is the same as its opposite."""
+    if words_found(need, offer) < 1.0 or _NOT.search(need.text):
+        return False
+    asked = {float(x.replace(",", ".")) for x in _NUMBER.findall(need.text)} - {float(need.max_price), float(need.quantity)}
+    return not asked or asked <= {float(x.replace(",", ".")) for x in _NUMBER.findall(offer_text(offer))}
+
+
+def asks_more(text: str, category: str) -> bool:
+    """Does a request say more than which category it is about?"""
+    return bool(telling_words(text) - telling_words(category.replace(":", " ").replace("-", " ")))
+
+
 def says_more(need) -> bool:
-    """Does a request say more than which category it is about? (What an agent orders for its own production does not.)"""
-    return need.purpose == "use" and bool(telling_words(need.text) - telling_words(need.category.replace(":", " ").replace("-", " ")))
+    """... and is it for somebody's own use? (What an agent orders for its own production is of a category, and that is all.)"""
+    return need.purpose == "use" and asks_more(need.text, need.category)
 
 
 def could_be(agent, item: Candidate, need) -> bool:
@@ -96,7 +113,7 @@ def need_fit(agent, item: Candidate, need) -> float:
         fit *= 0.4
     elif price > need.max_price:        # may come down in negotiation
         fit *= 0.85
-    if said == OPEN or (said != FITS and agent.profile.exact_words and words_found(need, o) < ENOUGH_WORDS):
+    if said == OPEN or (said != FITS and agent.profile.exact_words and not says_it_all(need, o)):
         fit = min(0.6 * fit, 0.5)       # the right kind of thing, and by its words not (or not surely) what was asked for
     return round(fit, 3)
 

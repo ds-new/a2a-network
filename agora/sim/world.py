@@ -532,6 +532,7 @@ class World:
         self.found_out = 0
         self.scam_shops = 0
         self.on_offer: list[tuple[float, float, dict, dict]] = []    # (when, price, offer, properties), where words matter
+        self.answered: Counter = Counter()         # ... what sellers answered requests with: the right thing, or something else
         if cfg.words:
             from . import worded  # noqa: PLC0415  (which is made of what is in this module)
             self.worded = worded
@@ -585,6 +586,13 @@ class World:
         self.meta[face.did] = meta
         face.make_listing = self._factory(face)
         face.on_publish = self._register_truth
+        if self.cfg.words:
+            face.on_propose = lambda did, offer, request: self.worded.note_answer(self, face, did, offer, request)
+            if meta["honest"] and meta["role"] in ("maker", "media", "creator"):
+                if self._has_model(meta["name"]):
+                    face.text_reader = Reader(self._client(), log=self._log(), looks_on=self.cfg.llm_looks_on)
+                elif self.cfg.stand_in is not None:
+                    face.text_reader = self.worded.StandInSeller(self, seed=self.cfg.seed * 1000 + 500 + len(self.sellers), **self.cfg.stand_in)
         self.sellers.append(face)
         self.sell_steps.append(agent.sell_step if isinstance(agent, ProsumerAgent) else face.step)
         if agent not in self.agents:
