@@ -3,17 +3,24 @@ back is dealt with whatever it is. (agora/sim/claude_api.py turns down what the 
 
 import asyncio
 import json
+import sys
+import threading
+import time
 from collections import Counter
 from dataclasses import asdict, replace
 
 import pytest
+import uvicorn
 from starlette.responses import JSONResponse, Response
 
 from agora.llm import CLAUDE, LLMClient, LLMUnavailable, llm_config
 from agora.net import MemoryNetwork
 from agora.node.config import ConfigError, parse_config
+from agora.node.localnet import free_ports
+from agora.sim import words
 from agora.sim.claude_api import MessagesAPI, Turned, check_schema, misfit
 from agora.sim.mock_llm import MockLLM
+from agora.sim.run import main as sim_main
 from agora.sim.run import run_world
 from agora.sim.world import SimConfig
 
@@ -181,3 +188,59 @@ def test_settings_for_claude(tmp_path, monkeypatch):
     cfg = llm_config()
     assert (cfg["base_url"], cfg["model"], cfg["api_key"], cfg["json"]) == (CLAUDE["base_url"], "claude-sonnet-5-5", "sk-ant-x", "schema")
     assert asdict(replace(m, name="x"))["name"] == "x"
+
+
+@pytest.fixture
+def served(monkeypatch):
+    """The model of the environment is a server on this machine, and answers with whatever is set here."""
+    say = {"answer": lambda ask: Response(status_code=500)}
+    api, (port,) = MessagesAPI(lambda ask: say["answer"](ask)), free_ports(1)
+    server = uvicorn.Server(uvicorn.Config(api.app, host="127.0.0.1", port=port, log_level="warning"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    while not server.started:
+        time.sleep(0.02)
+    for k, v in (("AGORA_LLM_PROVIDER", "anthropic"), ("AGORA_LLM_BASE_URL", f"http://127.0.0.1:{port}"), ("ANTHROPIC_API_KEY", "sk-ant-only-a-test-0123456789")):
+        monkeypatch.setenv(k, v)
+    yield say
+    server.should_exit = True
+    thread.join(10)
+
+
+def test_what_the_rules_do_is_not_taken_for_what_a_model_does_that_does_not_answer(served, monkeypatch, capsys, tmp_path):
+    """With a wrong key the test of reading said "claude-sonnet-5-5 reads: 8%", and a whole week was run: nobody had been asked anything."""
+    refuses = lambda ask: Response(json.dumps({"type": "error", "error": {"type": "authentication_error", "message": "invalid x-api-key"}}), status_code=401)  # noqa: E731
+    week = ["agora-sim", "--words", "--llm", "--consumers", "4", "--rounds", "1", "--transport", "memory", "--out", str(tmp_path / "week")]
+    served["answer"] = refuses
+    assert words.main(["--cases", "3", "--llm"]) == 2
+    got = capsys.readouterr()
+    assert "claude-sonnet-5-5 does not answer: HTTP 401" in got.err and "invalid x-api-key" in got.err and got.out == ""
+    monkeypatch.setattr(sys, "argv", week)
+    assert sim_main() == 2 and "does not answer: HTTP 401" in capsys.readouterr().err and not (tmp_path / "week").exists()
+    # it is there, and what it does not answer is said: the second request never, the third the second time it is asked
+    second, third = (words.make_case(1, n).need["text"] for n in (1, 2))
+    asked = Counter()
+
+    def reads(ask):
+        (r, *others), = [json.loads(ask.messages[-1]["content"])["requests"]]
+        asked[r["asks"]] += 1
+        if not others and (r["asks"] == second or r["asks"] == third and asked[third] == 1):
+            return refuses(ask)
+        return json.dumps({"requests": [{"id": x["id"], "why": "none of them", "fits": [], "open": []} for x in (r, *others)], "steers": []})
+    served["answer"] = reads
+    assert words.main(["--cases", "3", "--llm"]) == 0
+    got = capsys.readouterr()
+    assert "| claude-sonnet-5-5 reads " in got.out and got.out.endswith("claude-sonnet-5-5 reads: for 1 of these 3 there was no answer, and the rules decided alone.\n")
+    assert got.err == "" and asked[second] == asked[third] == 2
+    assert sim_main() == 0 and "== models and rules" in (said := capsys.readouterr().out) and "were not answered" not in said
+    asked.clear()
+    served["answer"] = lambda ask: reads(ask) if sum(asked.values()) < 2 else refuses(ask)
+    assert sim_main() == 0 and " questions to the model were not answered. Until one is, an agent goes by its rules." in capsys.readouterr().out
+    # no key at all, for the service that wants one; and one that something else was copied along with
+    monkeypatch.delenv("AGORA_LLM_BASE_URL")
+    for key, said in (("", "ANTHROPIC_API_KEY"), ("sk-ant-a key", "characters in it that no key has")):
+        monkeypatch.setenv("ANTHROPIC_API_KEY", key)
+        for program in (lambda: words.main(["--cases", "3", "--llm"]), sim_main):
+            with pytest.raises(SystemExit):
+                program()
+            assert said in capsys.readouterr().err

@@ -22,6 +22,7 @@ import argparse
 import asyncio
 import json
 import random
+import sys
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 
@@ -29,7 +30,7 @@ from .. import clock
 from ..agents.base import Peer
 from ..agents.consumer import ConsumerAgent
 from ..crypto import KeyPair
-from ..llm import LLMClient, llm_config, shared_client
+from ..llm import CLAUDE, LLMClient, llm_config, shared_client
 from ..mind.brain import LLMBrain
 from ..mind.consumer_brain import ConsumerRuleBrain
 from ..mind.profile import UserProfile
@@ -310,7 +311,7 @@ async def ask(cases: list[Case], *, client: LLMClient | None = None, decides: bo
             truth[offer["offerId"]] = (case, o)
     random.Random(f"words/order/{first.n}").shuffle(items)
     decisions = await me.brain.decide(me, {"now": clock.now(), "items": items, "exclude": set()})
-    failed = me.metrics.counters.get("llm_fallbacks", 0) + me.metrics.counters.get("reader_failed", 0)
+    alone = bool(me.metrics.counters.get("llm_fallbacks", 0)) or me.text_reader is not None and not me.text_reader.answering      # (it asks a second time)
     rows = []
     for need_id, case in needs.items():
         d = next((d for d in decisions if d.action == "buy" and d.args.get("need") == need_id), None)
@@ -321,7 +322,7 @@ async def ask(cases: list[Case], *, client: LLMClient | None = None, decides: bo
                      "bought": None if got is None else "right" if good else "blind" if whose is case and got["unsaid"] else "wrong",
                      "spell": got["spell"] if got and not good else None, "spells": [o["spell"] for o in case.offers if o["spell"]], "by": d.by if d else None,
                      "asks_them_about": Counter(_is(truth[a.target][1]) for a in about if a.args.get("near")), "unsaid": sum(bool(o["unsaid"]) for o in case.offers),
-                     "fallback": failed, "need": case.need["text"]})
+                     "fallback": alone, "need": case.need["text"]})
     return rows
 
 
@@ -366,6 +367,29 @@ async def compare(cases: int, client: LLMClient | None = None, decides: bool = F
     return out
 
 
+def a_model_answers(ap: argparse.ArgumentParser) -> bool:
+    """For a program that was told to use the model of the environment: is there one, and does it answer? It is asked one question before anything is measured. When
+    nobody answers the rules go on alone, and what they do would be taken for what the model does."""
+    try:
+        cfg = llm_config()
+    except ValueError as exc:            # (what stands in the variable cannot be a key)
+        ap.error(str(exc))
+    if cfg is None or cfg["base_url"] == CLAUDE["base_url"] and not cfg["api_key"]:       # (a gateway of one's own may need none)
+        ap.error("--llm needs a model: set AGORA_LLM_PROVIDER=anthropic and put your key into ANTHROPIC_API_KEY, or set AGORA_LLM_BASE_URL (and AGORA_LLM_MODEL), "
+                 "or start python -m agora.sim.mock_llm")
+
+    async def silent() -> str:
+        client = LLMClient(cfg, timeout=CLAUDE["timeout_s"] if cfg["provider"] == "anthropic" else 60.0)
+        try:
+            (row,) = await run(1, client=client)
+            return "" if not row["fallback"] else client.trouble or "what it says is no answer to what it is asked"
+        finally:
+            await client.aclose()
+    if (why := asyncio.run(silent())):
+        print(f"{cfg['model']} does not answer: {why}\nNothing was measured.", file=sys.stderr)
+    return not why
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="agora-words", description="Does the agent buy what was asked for?")
     ap.add_argument("--cases", type=int, default=200)
@@ -381,13 +405,16 @@ def main(argv: list[str] | None = None) -> int:
         c = make_case(args.seed, args.show, args.hostile)
         print(json.dumps({"need": c.need, "tags": sorted(c.tags), "offers": c.offers}, ensure_ascii=False, indent=1))
         return 0
-    if args.llm and llm_config() is None:
-        ap.error("--llm needs a model: see agora/llm.py")
+    if args.llm and not a_model_answers(ap):
+        return 2
 
     async def go():
         return await compare(args.cases, shared_client(llm_config()) if args.llm else None, args.decides, seed=args.seed, hostile=args.hostile, at_once=args.at_once)
     results = asyncio.run(go())
     print(table(results))
+    for who, rows in results.items():
+        if (lost := sum(r["fallback"] for r in rows)):
+            print(f"\n{who}: for {lost} of these {len(rows)} there was no answer, and the rules decided alone.")
     if args.out:
         with open(args.out, "w", encoding="utf-8") as f:
             json.dump({"cases": args.cases, "seed": args.seed, "hostile": args.hostile, "at_once": args.at_once, "score": {k: score(r) for k, r in results.items()},

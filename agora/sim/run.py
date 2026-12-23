@@ -34,7 +34,7 @@ import sys
 import time
 from pathlib import Path
 
-from ..llm import llm_config
+from .words import a_model_answers
 from .world import SimConfig, World
 
 GROUP_NAMES = {"x": "with X skills", "no_x": "base skills only"}
@@ -52,6 +52,12 @@ def _fmt_round(s: dict) -> str:
             f" | liked X {x.get('positive_rate', 0):.2f} / base {n.get('positive_rate', 0):.2f}"
             f" | acceptance {acc if acc is None else f'{acc:.2f}'} ({s['honest_proposals']} sent)"
             f" | spam {s['spam_proposals']} | msgs {s['a2a_messages']}")
+
+
+def unanswered(rep: dict) -> str:
+    m = rep.get("models", {})
+    lost = m.get("readings_failed", 0) + m.get("fallbacks", 0)
+    return f"\n{lost} of {m['calls']} questions to the model were not answered. Until one is, an agent goes by its rules.\n" if lost else ""
 
 
 def _table(header: list[str], rows: list[list]) -> list[str]:
@@ -282,15 +288,14 @@ def main() -> int:
                     help="the v0.2 population: no suppliers, data vendors, reviewers or creators")
     ap.add_argument("--out", default="runs/latest")
     args = ap.parse_args()
-    if args.llm and llm_config() is None:
-        ap.error("--llm needs a model: set AGORA_LLM_PROVIDER=anthropic (and ANTHROPIC_API_KEY), or AGORA_LLM_BASE_URL (and "
-                 "AGORA_LLM_MODEL), or start python -m agora.sim.mock_llm")
     if (args.platform_bargain or args.platform_commission != 15.0) and not args.platform:
         ap.error("--platform-bargain and --platform-commission are about the --platform baseline")
     if (args.trajectories or args.llm_looks_on or args.llm_decides) and not args.llm:
         ap.error("--trajectories, --llm-looks-on and --llm-decides are about models: they need --llm")
     if (args.exact_words or args.stand_in is not None) and not args.words:
         ap.error("--exact-words and --stand-in are about what the words say: they need --words")
+    if args.llm and not a_model_answers(ap):
+        return 2
     reports = []
     for i in range(args.seeds):
         kw = dict(transport=args.transport, seed=args.seed + i, platform=args.platform, wash=args.wash,
@@ -317,7 +322,7 @@ def main() -> int:
             h = headline(reports[-1])
             print(f"seed {cfg.seed}: deals {h['deals']} (first touch push {h['deals_first_seller_push']} / pull "
                   f"{h['deals_first_buyer_pull']}), needs met {h['need_fulfilment']}, GMV {h['gmv']}, "
-                  f"quality bought {h['mean_true_quality_bought']}, bad-actor payouts {h['paid_out_to_bad_actors']}",
+                  f"quality bought {h['mean_true_quality_bought']}, bad-actor payouts {h['paid_out_to_bad_actors']}{unanswered(reports[-1])}",
                   flush=True)
     if args.seeds > 1:
         summary = summarize(reports)
@@ -358,6 +363,7 @@ def main() -> int:
         for k, v in rep["models"].items():
             for name, row in (v.items() if k in ("persons", "makers") else [("", v)]):
                 print(f"{(k + ' ' + name).strip():>28}: {row}")
+        print(unanswered(rep), end="")
     print(f"report written to {args.out}/report.md ({rep['wall_seconds']}s)")
     if not rep["totals"]["money_conserved"]:
         print("the money in the bank is not what it was at the start", file=sys.stderr)
