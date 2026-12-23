@@ -87,19 +87,19 @@ class ProducerRuleBrain:
                     del scores[cat]
             elif agent.has_it_all(cat):
                 del scores[cat]
-        if scores:
-            best = max(scores, key=scores.get)
-            d = demand[best]
-            info = agent.capabilities[best]["kind"] == INFORMATION
-            wholesale = not info and int(agent.capabilities[best].get("min_quantity", 1)) > 1
-            make = scores[best] > 0 and (not wholesale or agent.wants_another_lot(best)
-                                         or (not unreached[best] and agent.active_count(best) < agent.most_lots and self.rng.random() < 0.5))
-            if make:
-                paid = info and (bool(d["intents"]) or self.rng.random() < 0.35)
-                out.append(Decision("produce", best, {"paid": paid},
-                                    reason=f"{len(d['audience'])} agents interested in {best}, "
-                                           f"{len(unreached[best])} not reached yet, {len(d['intents'])} open intents, "
-                                           f"acceptance so far {d['accept_rate']:.0%}"))
+        for cat in sorted((c for c in scores if scores[c] > 0), key=lambda c: -scores[c]):       # one batch in a round, of what promises most
+            d, cap = demand[cat], agent.capabilities[cat]
+            info = cap["kind"] == INFORMATION
+            by_the_lot = not info and int(cap.get("min_quantity", 1)) > 1
+            if by_the_lot and not (agent.wants_another_lot(cat) or (not unreached[cat] and agent.active_count(cat) < agent.most_lots and self.rng.random() < 0.5)):
+                continue
+            paid = info and (bool(d["intents"]) or self.rng.random() < 0.35)
+            out.append(Decision("produce", cat, {"paid": paid},
+                                reason=f"{len(d['audience'])} agents interested in {cat}, "
+                                       f"{len(unreached[cat])} not reached yet, {len(d['intents'])} open intents, "
+                                       f"acceptance so far {d['accept_rate']:.0%}"))
+            if agent.can_make(cat) or info and not paid:
+                break             # (what cannot be made for want of inputs is tried all the same, so that they are ordered; and does not keep the next from being made)
         return out
 
     async def _target(self, agent, offers: list[tuple[str, dict]]) -> list[Decision]:
@@ -113,15 +113,20 @@ class ProducerRuleBrain:
         for _, offer in offers:
             cat = offer["category"]
             for did, a in demand.get(cat, {}).get("audience", {}).items():
-                if (did, offer["offerId"]) in agent.proposed or agent.sent_today(did) >= a["maxPerDay"]:
-                    continue
+                if a["source"] != "intent" and ((did, offer["offerId"]) in agent.proposed or agent.sent_today(did) >= a["maxPerDay"]):
+                    continue           # (an answer to a request is given once for each request, whatever they have had from us before)
                 if offer["kind"] == PHYSICAL and a.get("region") and a["region"] not in offer["shipping"]["regions"]:
                     continue
                 if offer.get("about") and offer["about"]["producer"] == did:
                     continue  # a test report is not pitched to the producer it rates
                 if a["source"] == "intent" and answer is not None and answer.get(a["intentId"]) != offer["offerId"]:
                     continue  # they have asked for something, and this is not it (or something else we have is it more)
-                price = agent.private_price(offer, (a.get("priceMax") or {}).get(offer["kind"])) if self.news_only else offer["price"]["amount"]
+                if not self.news_only:
+                    price = offer["price"]["amount"]
+                elif a["source"] == "intent":
+                    price = agent.price_for_request(agent.store.intents[a["intentId"]][1], offer)
+                else:
+                    price = agent.private_price(offer, (a.get("priceMax") or {}).get(offer["kind"]))
                 if self.news_only and a["source"] != "intent" and price == offer["price"]["amount"]:
                     continue           # their agent has it from the network, or can look it up: that is no reason to ring the bell
                 if a["source"] != "intent" and (agent.leave_alone(did) or agent.sent_lately(did, offer) or agent.too_much_for(did, offer, price)):

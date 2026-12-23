@@ -41,7 +41,7 @@ from typing import Callable
 
 from .. import clock
 from ..a2a.card import skill
-from ..a2a.types import data_part, make_artifact
+from ..a2a.types import A2AError, data_part, make_artifact
 from ..crypto import jws_decode_unverified, text_hash
 from ..mind.brain import Decision, LLMBrain, reply_schema
 from ..mind.memory import CHEAPER, Memory, Recent
@@ -164,9 +164,10 @@ class MerchantAgent(AgoraAgent):
         self.advise_min = 0.7                      # endorse only what we scored at least this
         self._endorsed: dict[str, str] = {}
         self.make_listing: Callable[[str, bool, float], Listing | None] | None = None  # how production happens (human, LLM, sim)
-        self.makes_to_wish = False    # does it look at ``wish``, the words of a request, to choose what to make?
-        self.wish: str | None = None
+        self.makes_to_wish = False    # does it look at ``wish``, what is asked for, to choose what to make?
+        self.wish: dict | None = None  # (one of these)
         self.makes: dict[str, list[dict]] = {}     # ... and what there is to choose from: category -> what it can make ("title", "description", "tags")
+        self._meant: dict[str, tuple] = {}         # request -> which of these it asks for (see ``meant``)
         self.lots, self.most_lots = 2, 4           # of goods sold by the lot: how many lots of a category are kept on offer, and how many there are at most
         self.price_factor: dict[str, float] = defaultdict(lambda: 1.0)
         self.feedback_stats: dict[str, Counter] = defaultdict(Counter)
@@ -204,6 +205,9 @@ class MerchantAgent(AgoraAgent):
         self.text_reader = None                        # a model that reads what is asked for and what we have (agora/mind/reading.py)
         self.answers: dict[tuple[str, str], str] = {}   # (request, wording of an offer of ours) -> what it made of the two
         self._answering = 0                        # how many of these answers are on their way just now
+        self._not_there: dict[str, tuple[float, int]] = {}      # request -> when its sender could not be reached, and how often
+        self._told: dict[str, float] = {}          # offer -> the price that was named last to somebody who had asked
+        self.by_hand: dict[str, tuple[str, float | None]] = {}      # request -> what our principal has put on offer for it, and the price for whoever asked, if it is not worked out
         self._feedback_from: set[tuple[str, str, str]] = set()
         self.anyones_feedback = False              # True where a platform stands between and says who saw what
         self.tick_no = 0
@@ -271,11 +275,11 @@ class MerchantAgent(AgoraAgent):
         old = self.input_cost.get(category)     # a moving average, so one cheap or dear lot does not make the price of the goods jump
         self.input_cost[category] = price if old is None else round(0.5 * old + 0.5 * price, 2)
 
-    def private_price(self, offer: dict, most: float | None) -> float:
+    def private_price(self, offer: dict, most: float | None, asked: bool = False) -> float:
         """At what price would this be news for somebody who would pay ``most`` (as their card or their request says)? What everybody can have
         for less than that, their agent knows already. But if it costs more, and we can do it for less: then halfway between what is the
         least for us and what is the most for them, so that both have something of it. Or if there is more of it on our shelf than there
-        should be. Never more than everybody pays."""
+        should be. Never more than everybody pays. (Not for a few cents less, unless they have ``asked`` for it.)"""
         price = offer["price"]["amount"]
         listing = self.listings.get(self.sku_of_offer.get(offer["offerId"], ""))
         if listing is None or price <= 0 or most is None or listing.min_quantity > 1 or not self.private_prices:
@@ -287,7 +291,7 @@ class MerchantAgent(AgoraAgent):
             less = round(max(0.9 * price, lowest), 2)
         else:
             return price
-        return less if lowest <= less <= CHEAPER * price and less <= most else price
+        return less if lowest <= less and less <= most and (less < price if asked else less <= CHEAPER * price) else price
 
     def private_offer(self, offer: dict, to: str, price: float) -> tuple[str, dict]:
         """The same article at a price that is for one agent and two days, and stays between the two."""
@@ -310,14 +314,15 @@ class MerchantAgent(AgoraAgent):
         now, renewed = clock.now(), 0
         for sku, (_, p) in list(self.offer_of_sku.items()):
             lst = self.listings[sku]
-            if lst.kind == PHYSICAL and lst.inventory > 0 and p["expiresAt"] < now + before_s:
+            if lst.kind == PHYSICAL and lst.inventory >= lst.min_quantity and p["expiresAt"] < now + before_s:
                 await self.publish(lst)
                 renewed += 1
         self.metrics.inc("offers_renewed", renewed)
         return renewed
 
     # ------------------------------------------------------------ publishing
-    async def publish(self, listing: Listing) -> str:
+    async def publish(self, listing: Listing, swept: list[str] | None = None) -> str:
+        """``swept``: the articles whose last pieces are part of this one now."""
         self.listings[listing.sku] = listing
         priced_info = listing.kind == INFORMATION and listing.list_price > 0
         token, offer = make_offer(
@@ -333,7 +338,7 @@ class MerchantAgent(AgoraAgent):
             trade=bool(self.capabilities.get(listing.category, {}).get("trade")))
         self.offer_of_sku[listing.sku] = (token, offer)
         self.sku_of_offer[offer["offerId"]] = listing.sku
-        self.note("published", {"listing": listing.written(), "least": listing.least, "offer": token, "stock": dict(self.stock)})
+        self.note("published", {"listing": listing.written(), "least": listing.least, "offer": token, "stock": dict(self.stock), **({"swept": swept} if swept else {})})
         await self.ingest([token])
         if self.on_publish:
             self.on_publish(offer["offerId"], offer, listing)
@@ -423,9 +428,9 @@ class MerchantAgent(AgoraAgent):
         On a platform a maker fills a warehouse and hopes. Here it can read what is wanted, and it can make
         something the moment an agent asks for it (``answer_query``), so a full shelf earns it nothing: every
         unit on it was paid for and may never sell."""
-        asked = 0
-        for it in reversed(((self.last_demand or {}).get(category) or {}).get("intents", [])[-200:]):
-            if asked < self.max_batch and self.could_make(category, str(it.get("text", "")), it["maxPrice"], int(it.get("quantity") or 1)) > 0:
+        asked, listed, least = 0, bool(self.makes.get(category)), self.least_for(category)
+        for it in ((self.last_demand or {}).get(category) or {}).get("intents", ()):
+            if not listed or it["maxPrice"] >= least and self.meant(it)[1] is not None:          # (who has no list of what it can make can only go by the category)
                 asked += int(it.get("quantity") or 1)
         return math.ceil(self.cover_days * self.sales_per_day(category)) + min(asked, self.max_batch) + self.min_batch
 
@@ -493,50 +498,74 @@ class MerchantAgent(AgoraAgent):
             return self.info_floor * self.price_for(category)
         return min(self.price_for(category), (self.unit_cost(category) + self.nobody_knows(category)) * (1 + self.min_margin))
 
-    def could_make(self, category: str, text: str, most: float, pieces: int) -> float:
-        """How much of what this text asks for the best thing has that we can make: 0 if it is not worth showing, or not to be had for ``most``. (1 for who has no list of
-        what it can make: then the category is all there is to go by.)"""
-        makes = self.makes.get(category)
-        if not makes:
-            return 1.0
-        best = max(share_of_words(text, category, x, most, pieces) for x in makes)
-        return best if best >= ENOUGH_WORDS and self.least_for(category) <= most else 0.0
-
-    def makes_better(self, category: str, text: str, most: float, pieces: int) -> bool:
-        """Is there something that we can make now, for no more than ``most``, and that is more what this text asks for than anything we have on offer?"""
-        if not self.makes.get(category) or not (best := self.could_make(category, text, most, pieces)):
-            return False
+    def can_make(self, category: str) -> bool:
+        """Is there enough of its inputs for the smallest batch?"""
         least = self.min_batch if self.capabilities[category]["kind"] == PHYSICAL else 1
-        return self.makeable_units(category, least) >= least and best > max((share_of_words(text, category, p, most, pieces) for _, p in self.active_offer_tokens() if p["category"] == category), default=0.0)
+        return self.makeable_units(category, least) >= least
 
-    def wished_for(self, category: str) -> str | None:
-        """The words of an open request for something that we can make and do not have: a shelf that is full of something else is no answer to it."""
+    def best_of(self, category: str, text: str, most: float, pieces: int) -> tuple[float, dict | None]:
+        """Of what we can make, the thing that has most of what this text asks for, and how much of it that is. (None: nothing that is worth showing.)"""
+        shares = [share_of_words(text, category, x, most, pieces) for x in self.makes.get(category, ())]
+        best = max(shares, default=0.0)
+        return (best, self.makes[category][shares.index(best)]) if best >= ENOUGH_WORDS else (0.0, None)
+
+    def meant(self, request: dict) -> tuple[float, dict | None]:
+        """``best_of`` for an open request: worked out once, however many of them there are, and in every round."""
+        got = self._meant.get(request["intentId"])
+        if got is None:
+            if len(self._meant) > 2 * len(self.store.intents) + 1000:
+                self._meant = {i: x for i, x in self._meant.items() if i in self.store.intents}
+            got = self._meant[request["intentId"]] = self.best_of(request["category"], str(request["text"]), request["maxPrice"], int(request.get("quantity") or 1))
+        return got
+
+    def makes_better(self, category: str, text: str, most: float, pieces: int, best: tuple | None = None) -> dict | None:
+        """What we can make now, for no more than ``most``, that is more what this text asks for than anything we have on offer. (Not what is on offer: another batch of it
+        would be no better answer.)"""
+        share, x = best or self.best_of(category, text, most, pieces)
+        if x is None or self.least_for(category) > most or not self.can_make(category):
+            return None
+        there = [p for _, p in self.active_offer_tokens() if p["category"] == category]
+        if any(p["title"] == x["title"] for p in there) or share <= max((share_of_words(text, category, p, most, pieces) for p in there), default=0.0):
+            return None
+        return x
+
+    def wished_for(self, category: str) -> tuple[dict, int] | None:
+        """Something that is asked for and that we can make and do not have, and how many: a shelf that is full of something else is no answer to it."""
         if self.makes.get(category):
-            for it in reversed(((self.last_demand or {}).get(category) or {}).get("intents", [])[-200:]):         # (as many as can be gone through in every round)
-                if self.makes_better(category, str(it.get("text", "")), it["maxPrice"], int(it.get("quantity") or 1)):
-                    return str(it["text"])
+            for it in reversed(((self.last_demand or {}).get(category) or {}).get("intents", ())):
+                if (best := self.meant(it))[1] is not None:
+                    pieces = int(it.get("quantity") or 1)
+                    if (x := self.makes_better(category, str(it["text"]), it["maxPrice"], pieces, best)) is not None:
+                        return x, pieces
         return None
 
-    async def produce(self, category: str, paid: bool = False, units: int | None = None, wish: str | None = None) -> str | None:
-        """Make a new batch of goods (or a new piece of information) and publish it. ``wish``: the words of whoever
-        asked for it.
+    async def produce(self, category: str, paid: bool = False, units: int | None = None, wish: dict | None = None) -> str | None:
+        """Make a new batch of goods (or a new piece of information) and publish it. ``wish``: which of the things we can make.
         Returns None when the inputs it needs are not in stock."""
         if category not in self.capabilities or self.make_listing is None:
             return None
-        self.wish = wish or self.wished_for(category)
+        pieces = 0
+        if wish is None:
+            wish, pieces = self.wished_for(category) or (None, 0)
+        self.wish = wish
         listing = self.make_listing(category, paid, self.price_for(category))
         self.wish = None
         if listing is None:
             return None      # nothing new to publish
         units = units or self.batch_size(category)
         if units and listing.kind == PHYSICAL:
-            listing.inventory = max(1, min(listing.inventory, int(units)))
+            listing.inventory = max(1, min(listing.inventory, max(int(units), min(pieces, self.max_batch))))
         if not self._take_inputs(listing):
             return None
+        # what is left of the lots before, and is too little to be sold by itself, goes into this one
+        ends = [x for x in self.listings.values() if (x.category, x.title) == (category, listing.title) and 0 < x.inventory < x.min_quantity] if listing.min_quantity > 1 else []
+        for x in ends:
+            listing.inventory += x.inventory
+            x.inventory = 0
         if listing.kind == PHYSICAL:
             self.batches[category] += 1
             self.selling_since.setdefault(category, clock.now())
-        return await self.publish(listing)
+        return await self.publish(listing, [x.sku for x in ends])
 
     async def publish_report(self, *, sample: dict, score: float, settlement: str, title: str | None = None,
                              body: str | None = None, quality: float = 0.8, honest: bool = True) -> str:
@@ -618,15 +647,40 @@ class MerchantAgent(AgoraAgent):
             self._answering -= 1
         self.metrics.inc("intent_responses")
 
-    async def answer(self, request: dict, tok: str, p: dict, pitch: str) -> bool:
-        """Tell whoever asked for it that we have it; for a price of their own, if ours is more than they want to spend and we can go so low. Has it reached them?"""
-        self.answered_intents.add(request["intentId"])
-        less, public = self.private_price(p, request["maxPrice"]), None
+    def price_for_request(self, request: dict, offer: dict) -> float:
+        """What an offer of ours costs whoever has asked for it."""
+        _, price = self.by_hand.get(request["intentId"], (None, None))
+        return self.private_price(offer, request["maxPrice"], asked=True) if price is None else min(price, offer["price"]["amount"])
+
+    async def answer(self, request: dict, tok: str, p: dict, pitch: str) -> bool | None:
+        """Tell whoever asked for it that we have it; for a price of their own, if ours is more than they want to spend and we can go so low. Has it reached them?
+        (None: they are not there. Then it is tried again later, for as long as they look for it.)"""
+        rid = request["intentId"]
+        self.answered_intents.add(rid)
+        less, public = self.price_for_request(request, p), None
         if less < p["price"]["amount"]:
             self.proposed.add((request["consumer"], p["offerId"]))
             public, (tok, p) = tok, self.private_offer(p, request["consumer"], less)
             self.metrics.inc("private_prices")
-        return await self.propose(request["consumer"], request["consumerUrl"], tok, p, public=public, intent_id=request["intentId"], pitch=pitch)
+        self._told[p.get("insteadOf", p["offerId"])] = p["price"]["amount"]
+        if len(self._told) > 1000:
+            del self._told[next(iter(self._told))]
+        told = await self.propose(request["consumer"], request["consumerUrl"], tok, p, public=public, intent_id=rid, pitch=pitch)
+        if told is None:
+            self.not_reached(rid)
+        return told
+
+    def not_reached(self, request_id: str) -> None:
+        """Whoever asked for this could not be reached: the answer is still to be given. Not at once, and less and less often: they may have gone for good."""
+        _, times = self._not_there.pop(request_id, (0.0, 0))
+        self._not_there[request_id] = (clock.now(), times + 1)
+        self.answered_intents.discard(request_id)
+        if len(self._not_there) > 1000:
+            del self._not_there[next(iter(self._not_there))]
+
+    def may_answer(self, request_id: str) -> bool:
+        at, times = self._not_there.get(request_id, (-math.inf, 0))
+        return request_id not in self.answered_intents and clock.now() - at >= min(6.0, 0.25 * 2 ** times) * 3600.0
 
     # ------------------------------------------------------------ negotiation
     # ------------------------------------------------------------ what others ask for
@@ -687,7 +741,11 @@ class MerchantAgent(AgoraAgent):
 
     def answer_to(self, request: dict) -> tuple[str, dict] | None:
         """The offer of ours that a request asks for, if there is one: by what a model made of the words, else the one that has most of them
-        (and enough, if there is a choice of what to have: then the right thing can be got for them. If it is on our list, it is made with the next round)."""
+        (and enough, if there is a choice of what to have: then the right thing can be got for them. If it is on our list, it is made with the next round).
+        What our principal has said is for this request comes before all that."""
+        if (sku := self.by_hand.get(request["intentId"], (None,))[0]) is not None \
+                and (found := next(((tok, p) for tok, p in self.active_offer_tokens() if self.sku_of_offer[p["offerId"]] == sku), None)) is not None:
+            return found
         mine, reader, asks = self.could_answer(request), self.text_reader, (request["text"], request["category"])
         limits = request["maxPrice"], int(request.get("quantity") or 1)
         if reader is not None and reader.counts and asks_more(*asks):
@@ -695,16 +753,16 @@ class MerchantAgent(AgoraAgent):
             return next((x for what in ("fits", "open") for x in mine if said[x[1]["offerId"]] == what), None)       # (what has not been read yet will be)
         share = {p["offerId"]: share_of_words(*asks, p, *limits) for _, p in mine}
         if self.makes_to_wish:
-            mine = [x for x in mine if share[x[1]["offerId"]] >= ENOUGH_WORDS] if not self.makes_better(request["category"], request["text"], *limits) else []
+            mine = [x for x in mine if share[x[1]["offerId"]] >= ENOUGH_WORDS] if self.makes_better(request["category"], request["text"], *limits, self.meant(request)) is None else []
         return max(mine, key=lambda x: share[x[1]["offerId"]], default=None)
 
     def unanswered(self) -> list[dict]:
         """Requests that nothing we have on offer is an answer to: what our principal could sell if they had it."""
         return [r for r in self.open_requests() if r["intentId"] not in self.answered_intents and self.answer_to(r) is None]
 
-    async def put_on_offer(self, listing: Listing, for_request: str | None = None) -> tuple[dict, bool]:
-        """Our principal has something to sell. If it is for somebody who asked, they are told at once: a person has read what they ask for.
-        (the offer, whether it has reached them)"""
+    async def put_on_offer(self, listing: Listing, for_request: str | None = None) -> tuple[dict, bool | None]:
+        """Our principal has something to sell. If it is for somebody who asked, they are told at once: a person has read what they ask for, and up to what price.
+        (the offer, whether it has reached them: None if they are not there, and will be told when they are)"""
         token, told = await self.publish(listing), False
         offer = self.offer_of_sku[listing.sku][1]
         if listing.kind == PHYSICAL:
@@ -712,8 +770,17 @@ class MerchantAgent(AgoraAgent):
         request = (self.store.intents.get(for_request or "") or (None, None))[1]
         if request is not None:
             self.answers[request["intentId"], wording(offer)] = "fits"
+            most, least = request["maxPrice"], listing.list_price if listing.least is None else listing.least
+            # what they would pay is enough, by what our principal has said, and only the little that nobody knows is missing: then that is the price
+            just = round(most, 2) if least <= most < min(self.lowest_price(listing), offer["price"]["amount"]) else None
+            self.by_hand = {r: x for r, x in self.by_hand.items() if r in self.store.intents}
+            self.by_hand[request["intentId"]] = (listing.sku, just)
             told = await self.answer(request, token, offer, f"for what you ask: {request['text']}")
         return offer, told
+
+    def told_price(self, offer: dict) -> float:
+        """What whoever we told of this last has heard: the price for them alone, if there was one, and else everybody's."""
+        return self._told.get(offer["offerId"], offer["price"]["amount"])
 
     def _quote(self, neg: dict, price: float, *, final: bool, accepted: bool = False) -> dict:
         offer = neg["offer"]
@@ -1263,7 +1330,7 @@ class MerchantAgent(AgoraAgent):
         out = []
         for sku, (tok, p) in self.offer_of_sku.items():
             lst = self.listings[sku]
-            if p["expiresAt"] >= now and (lst.kind != PHYSICAL or lst.inventory > 0):
+            if p["expiresAt"] >= now and (lst.kind != PHYSICAL or lst.inventory >= lst.min_quantity):        # (less than a lot is nothing that anybody could buy)
                 out.append((tok, p))
         return out
 
@@ -1310,10 +1377,11 @@ class MerchantAgent(AgoraAgent):
         return ({"type": "card", "id": entry[1]["cardId"]}, entry[0]) if entry else (None, None)
 
     async def propose(self, did: str, url: str, token: str, offer: dict, *, intent_id: str | None = None,
-                      pitch: str = "", anyway: bool = False, public: str | None = None) -> bool:
+                      pitch: str = "", anyway: bool = False, public: str | None = None) -> bool | None:
         """Put one offer in front of one agent. Without grounds to approach it nothing is sent (it would be
         turned away unread, and three such attempts end with being ignored); ``anyway`` is what a spammer does.
-        ``public``: with a price for this agent alone, the offer that everybody can have. It goes along, so that they see both."""
+        ``public``: with a price for this agent alone, the offer that everybody can have. It goes along, so that they see both.
+        Has it been let in? (None: there was no answer at all.)"""
         grounds, evidence = self.grounds_for(did, intent_id)
         if grounds is None and not anyway:
             self.metrics.inc("not_approached_no_grounds")
@@ -1333,9 +1401,12 @@ class MerchantAgent(AgoraAgent):
             data["grounds"] = evidence
         try:
             res = await self.send(url, data)
-        except Exception:  # noqa: BLE001
+        except A2AError:                     # (it is there, and does not want to hear of it)
             self.metrics.inc("push_fail")
             return False
+        except Exception:  # noqa: BLE001
+            self.metrics.inc("push_fail")
+            return None
         ack = self.status_data(res, "agora.proposal.ack") or {}
         if ack.get("feedback"):
             self._record_feedback(ack["feedback"])
@@ -1442,12 +1513,15 @@ class MerchantAgent(AgoraAgent):
         if len(self._made_to_order) > 4096:
             self._made_to_order = {k for k in self._made_to_order if k[2] == day}
             self._made_batches = Counter({k: v for k, v in self._made_batches.items() if k[1] == day})
-        if (not items or cap and self.makes_better(str(cat), text, max_price, qty)) and cap and self.make_listing and cap["kind"] == kind and not cap.get("advises") \
-                and self.price_for(cat) <= 1.15 * max_price and int(cap.get("min_quantity", 1)) <= qty and self.could_make(cat, text, max_price, qty) \
+        wish = self.makes_better(cat, text, max_price, qty) if cap else None
+        if not items and wish is None and cap:           # (it is on offer, and not enough of it)
+            wish = self.best_of(cat, text, max_price, qty)[1]
+        if (not items or wish) and cap and self.make_listing and cap["kind"] == kind and not cap.get("advises") \
+                and self.price_for(cat) <= 1.15 * max_price and self.least_for(cat) <= max_price and int(cap.get("min_quantity", 1)) <= qty and (wish or not self.makes.get(cat)) \
                 and once not in self._made_to_order and self._made_batches[batch] < self.max_made_to_order_per_day:
             self._made_to_order.add(once)
             self._made_batches[batch] += 1   # counted before the batch is made, so two askers at once cannot both slip under the limit
-            tok = await self.produce(cat, kind == INFORMATION, units=max(qty, self.batch_size(cat) or 0) or None, wish=text)
+            tok = await self.produce(cat, kind == INFORMATION, units=max(qty, self.batch_size(cat) or 0) or None, wish=wish)
             if tok is None:
                 self._made_batches[batch] -= 1   # nothing was made (inputs out of stock): the allowance is not spent
             else:
@@ -1516,7 +1590,7 @@ class MerchantAgent(AgoraAgent):
         offers = self.active_offer_tokens()
         by_id = {p["offerId"]: (t, p) for t, p in offers}
         targets = await self.brain.decide(self, {"now": clock.now(), "phase": "target", "offers": offers})
-        jobs = []
+        jobs, asked = [], []
         for d in targets:
             if d.action != "propose" or d.target not in by_id or not d.args.get("url"):
                 continue
@@ -1528,9 +1602,12 @@ class MerchantAgent(AgoraAgent):
                 self.metrics.inc("private_prices")
             jobs.append(self.propose(d.args["to"], d.args["url"], tok, p, intent_id=d.args.get("intentId"),
                                      pitch=d.reason, anyway=bool(d.args.get("anyway")), public=public))
-            if d.args.get("intentId"):
-                self.answered_intents.add(d.args["intentId"])
-        await asyncio.gather(*jobs)
+            asked.append(d.args.get("intentId"))
+            if asked[-1]:
+                self.answered_intents.add(asked[-1])
+        for intent_id, told in zip(asked, await asyncio.gather(*jobs)):
+            if intent_id and told is None:
+                self.not_reached(intent_id)
         report["proposed"] = len(jobs)
         return report
 
@@ -1594,7 +1671,7 @@ class MerchantAgent(AgoraAgent):
         this agent holds, at the address on that card, within their daily limit and shipping region."""
         offers = {p["offerId"]: p for _, p in obs.get("offers", [])}
         demand = self.last_demand or {}
-        out, planned, made = [], Counter(), set()
+        out, planned, made, priced = [], Counter(), set(), set()
         for d in decisions:
             if d.action == "produce" and d.target in self.capabilities:
                 goods = self.capabilities[d.target]["kind"] == PHYSICAL
@@ -1605,7 +1682,10 @@ class MerchantAgent(AgoraAgent):
                 made.add(d.target)
                 d.args["paid"] = bool(d.args.get("paid"))
                 out.append(d)
+            elif d.action in ("reprice", "markdown") and (d.action, d.target) in priced:
+                continue
             elif d.action == "reprice" and d.target in self.capabilities:
+                priced.add((d.action, d.target))
                 try:
                     factor = float(d.args.get("factor", 1.0))
                 except (TypeError, ValueError):
@@ -1613,6 +1693,7 @@ class MerchantAgent(AgoraAgent):
                 d.args["factor"] = min(1.1, max(0.85, factor))  # small steps only
                 out.append(d)
             elif d.action == "markdown" and d.target in self.capabilities and self.may_mark_down(d.target):
+                priced.add((d.action, d.target))
                 try:
                     d.args["factor"] = min(1.0, max(0.85, float(d.args.get("factor", 0.92))))
                 except (TypeError, ValueError):
@@ -1621,7 +1702,7 @@ class MerchantAgent(AgoraAgent):
             elif d.action == "propose" and d.target in offers:
                 offer, to = offers[d.target], d.args.get("to")
                 a = demand.get(offer["category"], {}).get("audience", {}).get(to)
-                if a is None or (to, d.target) in self.proposed or self.sent_today(to) + planned[to] >= a["maxPerDay"]:
+                if a is None or planned[to] or (a["source"] != "intent" and ((to, d.target) in self.proposed or self.sent_today(to) >= a["maxPerDay"])):
                     continue
                 if a["source"] != "intent" and (self.leave_alone(to) or self.sent_lately(to, offer) or self.too_much_for(to, offer)):
                     continue

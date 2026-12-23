@@ -33,7 +33,7 @@ from ..ranking.for_you import (
     build_for_you_pipeline,
     engagement_graph,
     item_tokens,
-    reputation_scores,
+    reputation_seen_by,
 )
 from ..ranking.for_you import DppRerankScorer
 from ..ranking.pipeline import Candidate, CandidatePipeline, Source, TopKScoreSelector
@@ -97,7 +97,7 @@ async def x_retrieve(agent, need=None, k: int = 20, explore: bool = False) -> li
     (``explore``) whatever their taste is said to be."""
     now = clock.now()
     pool = [(oid, tok, p) for oid, (tok, p) in agent.store.offers.items()
-            if not agent.done_with(p) and p["producer"] not in agent.blocked and p["producer"] != agent.did
+            if not agent.done_with(p, need) and p["producer"] not in agent.blocked and p["producer"] != agent.did
             and p["expiresAt"] >= now and within_reach(agent, p, need, explore)
             and (need is None or (p["category"] == need.category and p["kind"] == need.kind and agent.memory.reading(need.need_id, p) != NO))]
     if not pool:
@@ -112,13 +112,13 @@ async def x_retrieve(agent, need=None, k: int = 20, explore: bool = False) -> li
 async def x_safety(agent, items: list[Candidate]) -> dict[str, tuple[str, str | None]]:
     q = _query(agent)
     q.update({"blocked": set(agent.blocked), "region": agent.profile.region, "max_item_price": agent.max_item_price,
-              "reputation": agent.cached("reputation", lambda a: reputation_scores(a.store, a.did, a.following))})
+              "reputation": reputation_seen_by(agent)})
     await ProducerHydrator().hydrate(q, items)
     return {c.offer_id: visibility.evaluate(q, c, agent.visibility_rules) for c in items}
 
 
 async def x_reputation(agent, dids: list[str] | None = None) -> dict[str, float]:
-    rep = agent.cached("reputation", lambda a: reputation_scores(a.store, a.did, a.following))
+    rep = reputation_seen_by(agent)
     return rep if dids is None else {d: rep.get(d, 0.0) for d in dids}
 
 

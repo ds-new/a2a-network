@@ -48,7 +48,7 @@ def could_be(agent, item: Candidate, need) -> bool:
     o, price = item.offer, item.offer["price"]["amount"]
     return (o["kind"] == need.kind and o["category"] == need.category and o["producer"] != agent.did and o["producer"] not in agent.blocked
             and (not need.only_producer or o["producer"] == need.only_producer) and o.get("minQuantity", 1) <= need.quantity
-            and price <= need.max_price * (1.15 if agent.haggle else 1.0) and not agent.done_with(o) and agent.memory.may_ask(o["offerId"])
+            and price <= need.max_price * (1.15 if agent.haggle else 1.0) and not agent.done_with(o, need) and agent.memory.may_ask(o["offerId"])
             and (o["kind"] != PHYSICAL or agent.profile.region in o["shipping"]["regions"]) and (price > 0 or o["offerId"] not in agent.memory.decided))
 
 
@@ -164,7 +164,7 @@ async def search_local(agent, need=None, k: int = 10, explore: bool = False) -> 
     want = text_vector(need.text) if need is not None else None
     scored = []
     for oid, (tok, p) in agent.store.offers.items():
-        if agent.done_with(p) or p["producer"] in agent.blocked or p["expiresAt"] < now:
+        if agent.done_with(p, need) or p["producer"] in agent.blocked or p["expiresAt"] < now:
             continue
         if p["producer"] == agent.did or not within_reach(agent, p, need, explore):
             continue
@@ -485,7 +485,7 @@ async def demand_scan(agent) -> dict[str, dict]:
                                              "source": "subscriber" if did in agent.subscribers else "card"}
     for _, it in agent.store.intents.values():
         cap = agent.capabilities.get(it["category"])
-        if (cap and it["expiresAt"] >= now and cap["kind"] == it["kind"] and it["intentId"] not in agent.answered_intents
+        if (cap and it["expiresAt"] >= now and cap["kind"] == it["kind"] and agent.may_answer(it["intentId"])
                 and it["consumer"] not in agent.blocked_by and it["consumer"] != agent.did
                 and int(cap.get("min_quantity", 1)) <= int(it.get("quantity") or 1)):
             out[it["category"]]["intents"].append(it)

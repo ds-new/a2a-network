@@ -36,11 +36,13 @@ def _log(state_dir: Path, after: int) -> list[dict]:
     out = []
     path = state_dir / st.AHEAD
     if path.exists():
-        for line in path.read_text(encoding="utf-8").splitlines():
+        for i, line in enumerate(path.read_text(encoding="utf-8").splitlines(keepends=True), 1):
+            if not line.endswith("\n"):         # (the process died while it wrote it: nobody has heard of it)
+                break
             try:
                 e = json.loads(line)
             except ValueError:
-                break
+                raise ValueError(f"{path}: line {i} is damaged") from None
             if e["n"] > after:
                 out.append(e)
     return out

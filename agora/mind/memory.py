@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import defaultdict, deque
 
 from .. import clock
-from ..protocol.schema import article, shelf_mark, wording
+from ..protocol.schema import INFORMATION, article, shelf_mark, wording
 
 
 def _counter() -> defaultdict:
@@ -17,16 +17,16 @@ NOT_AGAIN_S = 3 * 86400.0      # what was sent back is not bought again for so l
 
 
 class Recent:
-    """A set that remembers its most recent members only. What an agent has decided about an offer matters
+    """A set that remembers its most recent members only, and since when it has them. What an agent has decided about an offer matters
     while the offer can still turn up; an agent that runs for months must not remember every offer it ever saw."""
 
     def __init__(self, limit: int = 20_000):
         self.limit = limit
         self._items: dict = {}
 
-    def add(self, x) -> None:
+    def add(self, x, at: float | None = None) -> None:
         self._items.pop(x, None)
-        self._items[x] = None
+        self._items[x] = clock.now() if at is None else at
         if len(self._items) > self.limit:
             for old in list(self._items)[: max(1, self.limit // 10)]:
                 del self._items[old]
@@ -34,9 +34,18 @@ class Recent:
     def discard(self, x) -> None:
         self._items.pop(x, None)
 
-    def update(self, items) -> None:
-        for x in items:
-            self.add(x)
+    def since(self, x) -> float:
+        """When it was added last; long ago if it was not, or if nobody knows."""
+        return self._items.get(x, 0.0)
+
+    def written(self) -> dict:
+        """As a node writes it down: the members, oldest first, and beside them since when."""
+        return {"what": list(self._items), "since": [round(t) for t in self._items.values()]}
+
+    def update(self, items, since=()) -> None:
+        since = list(since)
+        for i, x in enumerate(items):
+            self.add(x, since[i] if i < len(since) else 0.0)
 
     def __ior__(self, items) -> "Recent":
         self.update(items)
@@ -63,7 +72,7 @@ class Memory:
         self.seen: dict[str, tuple[float, float]] = {}   # article shown to the principal -> the lowest price it was seen at, and when last
         self.no_deal: dict[str, float] = {}      # offer -> when its seller last would not give us a price for it
         self.passed = Recent(5_000)   # what the agent came across by itself and did not think worth showing: not looked at again
-        self.bought = Recent()    # offers already bought (never bought twice)
+        self.bought = Recent()    # offers already bought for a request (see done_with)
         self.unsafe = Recent()    # offers turned down as unsafe/blocked/untrusted (never reconsidered)
         self.sent_back: dict[str, list[float]] = {}      # what went back (see shelf_mark) -> when, each time
         self.read = Recent()      # hashes of texts the principal has: free ones they were shown, others they bought
@@ -90,12 +99,23 @@ class Memory:
             for old in list(self.sent_back)[:1_000]:
                 del self.sent_back[old]
 
-    def done_with(self, offer: dict) -> bool:
-        """Bought already, or not to be bought (for now)."""
-        if offer["offerId"] in self.bought or offer["offerId"] in self.unsafe:
+    def done_with(self, offer: dict, need=None) -> bool:
+        """Not to be bought (for now), for this request or at all: unsafe, sent back lately, or bought already. That holds for the request it was bought for, and
+        for others that were open then; not for those that came later. An offer stands for everything that its seller has of something: who asks for coffee
+        again on Friday wants another bag of it, and a maker uses up what it has bought and needs the next lot. (What there is to read is bought once.)"""
+        oid = offer["offerId"]
+        if oid in self.unsafe:
+            return True
+        if oid in self.bought and (need is None or offer["kind"] == INFORMATION or need.purpose != "input" and need.created_at <= self.bought.since(oid)):
             return True
         times = self.sent_back.get(shelf_mark(offer)) if self.sent_back else None
         return bool(times) and clock.now() < times[-1] + NOT_AGAIN_S * 4 ** (len(times) - 1)
+
+    def decided_for(self, offer: dict, need) -> bool:
+        """Has it been shown, or turned down, since this was asked for? (What was shown for a request of last week can be the answer to one of today. What there is
+        to read, they have read.)"""
+        oid = offer["offerId"]
+        return oid in self.decided and (offer["kind"] == INFORMATION or need.created_at <= self.decided.since(oid))
 
     def turned_down(self, offer_id: str) -> None:
         """Its seller will not give us a price for this (it is sold out, most of the time)."""

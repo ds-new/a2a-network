@@ -419,7 +419,7 @@ def test_a_process_that_is_gone_does_nothing_any_more():
 
 def test_the_crash_test_notices_a_log_that_is_not_read_back(monkeypatch):
     m, _ = asyncio.run(ct.run_one())
-    monkeypatch.setattr(st.WriteAhead, "entries", lambda self, after: [])
+    monkeypatch.setattr(st.WriteAhead, "entries", lambda self, after, first=False: [])
     some = ct.points(m, how=("after",))[::4]
     wrong = sum(bool(asyncio.run(ct.run_one(f))[1]) for f in some)
     assert wrong >= len(some) // 4

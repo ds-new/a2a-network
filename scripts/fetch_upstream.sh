@@ -13,7 +13,7 @@ DEST="${1:-upstream}"
 mkdir -p "$DEST"
 
 REPOS=(
-  "x-algorithm      https://github.com/xai-org/x-algorithm          706805eb64838b32149655d53aad106794f71122"
+  "x-algorithm      https://github.com/xai-org/x-algorithm          7e15606a396122627075f34345461fa9090c8ac2"
   "the-algorithm    https://github.com/twitter/the-algorithm        c54bec0d4e029fe34926ef3258a86ccacc0d0182"
   "the-algorithm-ml https://github.com/twitter/the-algorithm-ml     b85210863f7a94efded0ef5c5ccf4ff42767876c"
   "a2a-spec         https://github.com/a2aproject/A2A               bdd9c9edfaeb11c33714fee059bd73c65ddda4d9"

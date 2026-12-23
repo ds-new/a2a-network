@@ -88,7 +88,7 @@ def reputation_scores(store, viewer: str, following: set[str]) -> dict[str, floa
             spend[s["buyer"]] += s["amount"]
     for _, e in store.endorsements.values():
         edges.append((e["endorser"], e["producer"], 0.3))
-    edges += [(viewer, f, 0.2) for f in following]
+    edges += [(viewer, f, 0.2) for f in sorted(following)]
     for did in store.offers_by_producer:
         edges.append((did, did, 0.0))  # make every known producer a node
     rep = to_reputation(pagerank(edges, {b: math.sqrt(v) for b, v in spend.items()}))
@@ -113,6 +113,11 @@ def engagement_graph(store) -> dict[str, dict[str, float]]:
 # --------------------------------------------------------------------------- #
 
 
+def reputation_seen_by(agent) -> dict[str, float]:
+    """``reputation_scores`` for this agent, worked out anew when it has heard of something, or follows somebody else than before."""
+    return agent.cached("reputation", lambda a: reputation_scores(a.store, a.did, a.following), of=frozenset(agent.following))
+
+
 class UserContextHydrator(QueryHydrator):
     name = "UserContextHydrator"
 
@@ -131,7 +136,7 @@ class ReputationHydrator(QueryHydrator):
     name = "UserCredHydrator"
 
     async def hydrate(self, q):
-        return {"reputation": q["agent"].cached("reputation", lambda a: reputation_scores(a.store, a.did, a.following))}
+        return {"reputation": reputation_seen_by(q["agent"])}
 
 
 class SimClustersHydrator(QueryHydrator):

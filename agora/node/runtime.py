@@ -58,13 +58,14 @@ from ..protocol.records import sign_instruction
 from ..protocol.schema import INFORMATION, PHYSICAL
 from ..protocol.store import GOSSIP_KINDS
 from ..skills.market import says_more
-from ..skills.wording import ENOUGH_WORDS, asks_more, share_of_words
+from ..skills.wording import asks_more
 from . import store as st
 from .config import Capability, ConfigError, NodeConfig, SellConfig
 from .page import Page, buyers_view, sellers_view
 from .principal import AutoPrincipal, HumanPrincipal
 
 log = logging.getLogger("agora.node")
+NOTHING_MOVED = {"rejected", "failed", "escrow_refused", "payment_refused"}         # what can come of an order for which no money was paid
 
 
 # --------------------------------------------------------------------------- assembling the agent
@@ -138,11 +139,8 @@ def listing_factory(sell: SellConfig, seller: MerchantAgent) -> Callable[[str, b
         if caps[category].kind == INFORMATION and all(p.title in shelf for p in temps):
             return None   # all there is to read is on offer already: the same text again is no news
         t = min(temps, key=lambda p: (p.title in shelf, turn[category, p.title], temps.index(p)))
-        if seller.wish:
-            by_words = {i: share_of_words(seller.wish, category, p) for i, p in enumerate(seller.makes[category])}
-            best = max(by_words, key=by_words.get)
-            if by_words[best] >= ENOUGH_WORDS:
-                t = temps[best]
+        if seller.wish is not None:
+            t = next((p for p in temps if p.title == seller.wish["title"]), t)
         turn[category, t.title] = max(turn.values(), default=0) + 1
         cap = caps[category]
         sku = f"{category}-{os.urandom(4).hex()}"
@@ -459,16 +457,18 @@ class Node:
             agent.peers.setdefault(p.did, p)
         state_path = self.state_dir / st.STATE
         fresh = not state_path.exists()
-        # who keeps other people's money waits for the disk before it says that money has moved
-        self.ahead.durable = isinstance(agent, (BankAgent, EscrowAgent))
         saved = {} if fresh else st.read_json(state_path)
+        known = saved.get("who") or ({"agent": st.read_json(local).get("did")} if (local := self.state_dir / st.LOCAL).exists() else {})
+        for who, did in ({"agent": agent.did, "principal": self.principal_key.did if self.principal_key is not None else None}).items():
+            if known.get(who) not in (None, did):
+                raise ValueError(f"it is the state of {known[who]}, and by {st.IDENTITY} and the settings this is {did}")
         if not fresh:
             self._restore(saved)        # (first whom it knows and what it has asked for: that is what the store keeps more of)
         kept, dropped = self.journal.replay(agent.store, saved.get("asked_for"))
         if fresh:
             self._first_start()
         self._apply_genesis()
-        since = self.ahead.entries(int(saved.get("ahead", 0)))
+        since = self.ahead.entries(int(saved.get("ahead", 0)), first=fresh)
         st.catch_up(agent, since, self._purchase_ended)
         if since:
             log.warning("%s was not shut down properly: %d steps since the last snapshot were read back from the log",
@@ -476,6 +476,12 @@ class Node:
         if isinstance(agent, EscrowAgent):
             agent.patience_s = min(25.0, cfg.limits.answer_seconds / 2)      # with a carrier: less than others have with us
             agent.notice_absence()
+        if self.journal.damaged:
+            log.warning("%s: %d lines of %s could not be read and are left out: offers, cards and records of others, which are to be had again from the network",
+                        cfg.name, self.journal.damaged, st.OBJECTS)
+        if bad := st.damaged_lines(self.state_dir / st.LIBRARY):
+            log.warning("%s: %d lines of %s cannot be read: something that was bought to be read is missing on the page. The file stays as it is; a copy of it may have it",
+                        cfg.name, bad, st.LIBRARY)
         self.journal.tidy()                     # (everything could be read: only now is anything in the directory changed)
         if b is not None and b.profile.exact_words and cfg.model is None and cfg.principal.mode == "auto":
             for n in b.profile.open_needs():
@@ -527,7 +533,7 @@ class Node:
         a = self.agent
         if a is None:
             return
-        data: dict[str, Any] = {"version": 1, "ticks": self.ticks, "saved_at": time.time(),
+        data: dict[str, Any] = {"version": 1, "who": {"agent": a.did, "principal": p.did if (p := self.principal_key) is not None else None}, "ticks": self.ticks, "saved_at": time.time(),
                                 "ledgers": st.snapshot_ledgers(a), "nonces": st.snapshot_replay_guard(a),
                                 "deals": list(self.deals), "ahead": self.ahead.seq,
                                 "genesis": sorted(self.genesis), "tick_errors": self.tick_errors, "asked_for": a.store.asked_for()}
@@ -641,6 +647,12 @@ class Node:
                 "why": o.get("why"), "error": o.get("error"), "escrowId": eid, "offerId": o.get("offerId"),
                 "escrow": order.get("escrow") or (st.settled_by(o["settlement"]) if o.get("settlement") else None)}
             before = next((d for d in self.deals if eid and d.get("escrowId") == eid), None)
+            if before is None and o.get("status") in NOTHING_MOVED:
+                # (tried once more, and nothing came of it again: that is no other purchase. Else the real ones would be out of sight soon)
+                same = next((d for d in self.deals if (d.get("status"), d.get("producer"), d.get("title")) == (entry["status"], entry["producer"], entry["title"])), None)
+                if same is not None:
+                    self.deals.remove(same)
+                    entry["times"] = same.get("times", 1) + 1
             if before is None:
                 self.deals.append(entry)
             else:
@@ -667,7 +679,8 @@ class Node:
     def library(self, last: int) -> list[dict]:
         seen: dict[str, dict] = {}
         for e in st.read_jsonl(self.state_dir / st.LIBRARY):
-            seen[e["escrowId"]] = e          # (delivered twice after a crash, it is still one)
+            if isinstance(eid := e.get("escrowId"), str) and isinstance(e.get("title"), str) and isinstance(e.get("content"), str):
+                seen[eid] = e                # (delivered twice after a crash, it is still one)
         return list(seen.values())[-last:][::-1]
 
     # ------------------------------------------------------------ main loop

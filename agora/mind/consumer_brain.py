@@ -100,7 +100,7 @@ class ConsumerRuleBrain:
                     and skills.has("ask_reviewers")):
                 need.asked_reviewers = True
                 endorsed = [g for g in await skills.call(agent, "ask_reviewers", need=need)
-                            if not agent.done_with(g.offer)]
+                            if not agent.done_with(g.offer, need)]
                 items = self._dedupe(items + endorsed)
                 obs["items"].extend(endorsed)
             if any(self._would_do(agent, it, need) for it in items):
@@ -117,7 +117,7 @@ class ConsumerRuleBrain:
                 if any(self._would_do(agent, g, need) for g in got):
                     break
             known = {it.offer_id for it in items}
-            fresh = [g for g in found if not agent.done_with(g.offer) and g.offer_id not in known]
+            fresh = [g for g in found if not agent.done_with(g.offer, need) and g.offer_id not in known]
             items = self._dedupe(items + fresh)
             obs["items"].extend(fresh)
             looked.append((need, fresh))
@@ -210,7 +210,7 @@ class ConsumerRuleBrain:
 
         # close to a need, and not by its words what was asked for: bought by nobody but the principal
         for need in needs if prof.exact_words or agent.text_reader is not None else []:
-            near = [it for it in ok if it.offer_id not in taken and it.offer_id not in agent.memory.decided
+            near = [it for it in ok if it.offer_id not in taken and not agent.memory.decided_for(it.offer, need)
                     and fits[it.offer_id][0] is need and 0.25 < fits[it.offer_id][1] < self.need_fit_min
                     and it.offer["price"]["amount"] <= need.max_price]
             for it in sorted(near, key=worth, reverse=True)[:min(2, prof.attention_per_tick)]:

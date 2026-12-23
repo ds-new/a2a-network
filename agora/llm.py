@@ -230,12 +230,21 @@ class LLMClient:
         """The text of the model's answer. Raises LLMUnavailable when there is none to be had."""
         self._refuse_while_down()
         async with self._slots:
+            limit = timeout or self.timeout
             if not self.unsure:
-                return await self._chat(messages, temperature, schema, timeout or self.timeout, self.retries)
-            async with self._alone:             # one finds out, once, and the others wait for what he says
+                return await self._chat(messages, temperature, schema, limit, self.retries)
+            since = time.monotonic()
+            try:
+                async with asyncio.timeout(limit):
+                    await self._alone.acquire()         # one finds out, once, and the others wait for what he says
+            except TimeoutError:
+                raise LLMUnavailable("nobody knows yet whether the model is there again") from None
+            try:
                 if self.unsure:
-                    return await self._chat(messages, temperature, schema, timeout or self.timeout, 0)
-            return await self._chat(messages, temperature, schema, timeout or self.timeout, self.retries)
+                    return await self._chat(messages, temperature, schema, max(0.001, limit - (time.monotonic() - since)), 0)
+            finally:
+                self._alone.release()
+            return await self._chat(messages, temperature, schema, max(0.001, limit - (time.monotonic() - since)), self.retries)
 
     def _refuse_while_down(self) -> None:
         if self.down:

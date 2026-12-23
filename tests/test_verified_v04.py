@@ -269,6 +269,7 @@ def test_a_model_cannot_call_a_request_met_that_is_not():
     async def scenario(w):
         shop = shop_of(w)
         alice = w.person("alice", ["coffee", "news"], funds=300.0)
+        alice.profile.exact_words = True
         await w.up()
         need = alice.profile.add_need(text="espresso beans", kind=PHYSICAL, category="coffee", max_price=40.0)
         reading = alice.profile.add_need(text="harvest news", kind=INFORMATION, category="news", max_price=5.0)
@@ -282,7 +283,7 @@ def test_a_model_cannot_call_a_request_met_that_is_not():
         obs = {"items": [essay, note, report], "now": clock.now()}
         say = lambda it, n: LLMBrain._parse({"action": "accept", "target": it.offer_id, "args": {"need": n}})  # noqa: E731
         out = await alice.validate_decisions([say(essay, need.need_id), say(note, reading.need_id), say(report, reading.need_id)], obs)
-        assert [(d.args.get("need"), d.args.get("near")) for d in out] == [(None, None), (reading.need_id, False), (reading.need_id, True)]      # shown all the same; only one of them closes a request, and one would if they bought it
+        assert [(d.args.get("need"), d.args.get("near")) for d in out] == [(reading.need_id, True), (reading.need_id, False), (reading.need_id, True)]      # shown all the same (as something like it, whatever the model calls it); only one of them closes a request
     run(scenario)
 
 

@@ -522,7 +522,8 @@ class ConsumerAgent(AgoraAgent):
         turn = (producer, sig["grounds"]["id"] if source == "intent" else day)
         if self.daily[turn] >= self.profile.max_per_producer_per_day:
             return self._feedback_now(producer, oid, "rate-limit")
-        if oid in self.memory.decided or any(c.offer_id == oid for c in self.queue) or (source != "intent" and not self.memory.is_news(offer)) \
+        asked = next((n for n in self.profile.needs if n.intent_token == data.get("grounds")), None) if source == "intent" else None
+        if (not self.memory.is_news(offer) if asked is None else self.memory.decided_for(offer, asked)) or any(c.offer_id == oid for c in self.queue) \
                 or (alone and (public["price"]["amount"] <= offer["price"]["amount"] or self.store.current(offer) is not None)):       # ("for you alone", and nobody pays more)
             return self._feedback_now(producer, oid, "duplicate")
         if len(self.queue) >= self.max_queue or (
@@ -537,7 +538,7 @@ class ConsumerAgent(AgoraAgent):
         await self.ingest([data["public"] if alone else data["offer"]])
         token, offer = self.store.offers.get(oid) or (data["offer"], offer)      # (the copy that is kept anyway, not one more)
         c = Candidate(oid, token, offer, source, in_network=producer in self.subscriptions,
-                      meta={"from": producer, "pitch": str(sig.get("pitch", ""))[:240]})
+                      meta={"from": producer, "pitch": str(sig.get("pitch", ""))[:240], **({"asked": asked.need_id} if asked is not None else {})})
         self.first_seen.setdefault(oid, source)
         self.queue.append(c)
         self.inbox.append(Received(oid, token, offer, source))
@@ -793,7 +794,8 @@ class ConsumerAgent(AgoraAgent):
         items, queued = [], {c.offer_id for c in self.queue}
         for c in self.queue:
             it = self.as_on_sale_now(c)
-            news = self.memory.is_news(it.offer) or (it.source == "intent" and it.offer_id not in self.memory.decided)
+            asked = self.need_of(it.meta.get("asked"))
+            news = self.memory.is_news(it.offer) or (it.source == "intent" and (it.offer_id not in self.memory.decided if asked is None else not self.memory.decided_for(it.offer, asked)))
             if not news or (it is not c and it.offer_id in queued and c.source in PUSHED):
                 if c.source in PUSHED:     # they have seen it meanwhile, or its seller has sent the new offer, too: no fault of its
                     self.memory.producers[c.producer]["proposed"] -= 1
@@ -850,13 +852,14 @@ class ConsumerAgent(AgoraAgent):
                 if d.action == "accept" and text in self.memory.offered and it.offer_id not in self.memory.decided:
                     d = Decision("reject", d.target, {"reasons": ["duplicate"]}, reason="the same text in another offer")
             if d.action in ("accept", "reject"):
-                if it is None or it.offer_id in self.memory.decided:
+                need = self.need_of(d.args.get("need")) if d.action == "accept" else None
+                if it is None or (it.offer_id in self.memory.decided if need is None else self.memory.decided_for(it.offer, need)):
                     continue
                 self.memory.decided.add(it.offer_id)
                 if d.action == "accept":
                     self.memory.saw(it.offer)
             if d.action == "buy":  # a need can justify buying something seen before, never twice
-                if it is None or self.done_with(it.offer):
+                if it is None or self.done_with(it.offer, self.need_of(d.args.get("need"))):
                     continue
                 self.memory.decided.add(it.offer_id)
                 self.memory.saw(it.offer)
@@ -932,7 +935,7 @@ class ConsumerAgent(AgoraAgent):
         if self.profile.compare_quotes:  # other sellers that could meet the same need
             for oid, worth in d.args.get("alternatives", []):
                 alt = by_id.get(oid)
-                if alt is not None and not self.done_with(alt.offer):
+                if alt is not None and not self.done_with(alt.offer, need):
                     options.append((alt, float(worth)))
         if len(options) > 1:
             it, outcome = await self.buy_best(options, reservation, need.quantity, need=need)
@@ -942,7 +945,7 @@ class ConsumerAgent(AgoraAgent):
         for oid in d.args.get("then", []):        # nobody asked has it any more: on to the next best, today and not tomorrow
             if outcome["status"] != "rejected":
                 break
-            if (nxt := by_id.get(oid)) is not None and not self.done_with(nxt.offer) and self.memory.may_ask(oid):
+            if (nxt := by_id.get(oid)) is not None and not self.done_with(nxt.offer, need) and self.memory.may_ask(oid):
                 it, outcome = nxt, await self.buy(nxt, reservation, need.quantity, need=need)
                 self.memory.decided.add(oid)
         outcome.update(need=need.need_id, via=it.source, why="need", purpose=need.purpose,
@@ -967,7 +970,8 @@ class ConsumerAgent(AgoraAgent):
             "completed": (outcome.get("rating", 4) - 1) / 4.0 + max(0.0, 1.0 - (outcome.get("amount") or 0.0) / limit),
             "refunded": -1.0, "dispute_rejected": -1.0, "undelivered": -0.5, "delivered": None, "returning": None}.get(outcome["status"], 0.0))
         if outcome["status"] in ("completed", "refunded"):
-            self.memory.bought.add(it.offer_id)
+            if it.offer_id not in self.memory.bought:
+                self.memory.bought.add(it.offer_id)
             if outcome["status"] == "completed" and it.kind == INFORMATION:
                 self.memory.read.add(text_of(it.offer))
         report["purchases"].append(outcome)
@@ -1075,9 +1079,12 @@ class ConsumerAgent(AgoraAgent):
         return {o["producer"] for o in self.open_orders.values()
                 if not o.get("busy") and o["reclaimableAt"] is not None and o.get("deliveredAt") is None}
 
-    def done_with(self, offer: dict) -> bool:
-        """Not to be bought, or not now: bought already, sent back lately, or paid for and not here."""
-        return self.memory.done_with(offer) or bool(self.open_orders) and shelf_mark(offer) in self._on_hold()
+    def done_with(self, offer: dict, need=None) -> bool:
+        """Not to be bought (for this request), or not now: bought already, sent back lately, or paid for and not here."""
+        return self.memory.done_with(offer, need) or bool(self.open_orders) and shelf_mark(offer) in self._on_hold()
+
+    def need_of(self, need_id: str | None):
+        return next((n for n in self.profile.needs if n.need_id == need_id), None)
 
     def _wait_for_a_look(self, it: Candidate, d: Decision) -> None:
         self._no_longer_waiting(it.offer)
@@ -1087,6 +1094,13 @@ class ConsumerAgent(AgoraAgent):
                                     "near": bool(d.args.get("near")), "explore": bool(d.args.get("explore")), "at": clock.now()}
         while len(self.unseen) > self.max_unseen:
             self.unseen.popitem(last=False)
+
+    def no_longer(self, category: str | None = None, need_id: str | None = None) -> None:
+        """What waits to be looked at because of something that is over does not wait any more: they never want to see this category again (but for what they have asked for);
+        or a request is met, and this was only something like it."""
+        for oid, w in list(self.unseen.items()):
+            if w.get("near") and w["need"] == need_id if need_id is not None else not w.get("need") and jws_decode_unverified(w["offer"])[1]["category"] == category:
+                del self.unseen[oid]
 
     def awaits_look(self, need_id: str) -> bool:
         """Is something that would meet this need waiting for the principal to look at it?"""
@@ -1261,7 +1275,7 @@ class ConsumerAgent(AgoraAgent):
         result = await self.skills.call(self, name, **kwargs)
         if isinstance(result, list):  # new candidates found by a search skill
             result = [self.as_on_sale_now(c) for c in result]
-            fresh = [c for c in result if c.offer_id not in by_id and not self.done_with(c.offer)]
+            fresh = [c for c in result if c.offer_id not in by_id and not self.done_with(c.offer, kwargs.get("need"))]
             obs["items"].extend(fresh)
             return [self._brief(c) for c in result]
         if isinstance(result, dict):
@@ -1334,8 +1348,8 @@ class ConsumerAgent(AgoraAgent):
                     obs["browse"] = obs.get("browse", 1) - 1
                 # which request is it shown for, whether the model says so or not? If they buy it, or say that this is it, they have what they asked for, and nobody
                 # goes on looking. Without a word from them it closes the request only if it is just that, and is free
-                it, said = by_id[d.target], needs.get(d.args.pop("need", None))
-                fit, n = max(((need_fit(self, it, n), n) for n in ([said] if said is not None else needs.values())), key=lambda x: x[0], default=(0.0, None))
+                it, said = by_id[d.target], d.args.pop("need", None)
+                fit, _, n = max(((need_fit(self, it, n), n.need_id == said, n) for n in needs.values()), key=lambda x: x[:2], default=(0.0, False, None))
                 if fit > 0.25:
                     d.args["need"] = n.need_id
                     d.args["near"] = fit < NEED_FIT_MIN or it.offer["price"]["amount"] > 0
@@ -1548,12 +1562,13 @@ class ConsumerAgent(AgoraAgent):
             seller["refunded"] += 1
             seller["negative"] += status == "reclaimed"
         if status in ("completed", "refunded") and need_id is not None:      # (what the principal picks out may be bought again)
-            self.memory.bought.add(offer["offerId"])
+            self.memory.bought.add(offer["offerId"], at)
         if status == "refunded":
             self.memory.went_back(offer, at)
         need = next((n for n in self.profile.needs if n.need_id == need_id), None)
         if need is not None and need.status != "satisfied" and status == "completed":
             need.status, need.satisfied_by = "satisfied", offer["offerId"]
+            self.no_longer(need_id=need_id)
         else:
             self._reopen_need(need_id)
 

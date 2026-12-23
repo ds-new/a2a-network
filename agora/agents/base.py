@@ -203,13 +203,13 @@ class AgoraAgent:
     def app(self):
         return self.server.app
 
-    def cached(self, key: str, compute: Callable[["AgoraAgent"], Any]) -> Any:
-        """Memoize a derived view until the object store changes."""
+    def cached(self, key: str, compute: Callable[["AgoraAgent"], Any], of: Any = None) -> Any:
+        """Memoize a derived view until the object store changes, or whatever else it is worked out from (``of``)."""
         hit = self._cache.get(key)
-        if hit is not None and hit[0] == self.store.version:
+        if hit is not None and hit[0] == (self.store.version, of):
             return hit[1]
         val = compute(self)
-        self._cache[key] = (self.store.version, val)
+        self._cache[key] = ((self.store.version, of), val)
         return val
 
     def fresh_nonce(self, nonce: str, max_age_s: float = 3600) -> bool:

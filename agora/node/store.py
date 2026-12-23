@@ -22,6 +22,7 @@ snapshot plus the log; what it was in the middle of is finished by the protocol,
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -51,6 +52,7 @@ LIBRARY = "library.jsonl"
 TRAJECTORIES = "trajectories.jsonl"
 LOCK = "lock"
 LOCAL = "local.json"
+SNAPSHOT = "snapshot"        # the line in the log which says that everything up to here is in a snapshot
 
 
 def ensure_dir(path: Path) -> Path:
@@ -99,9 +101,13 @@ def read_json(path: Path) -> Any:
 
 
 def append_json(path: Path, entry: dict) -> None:
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    """One line more, on the disk when this returns. (On a line of its own, also if the one before was not finished when the power went.)"""
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
     try:
-        os.write(fd, (json.dumps(entry, ensure_ascii=False, default=_jsonable) + "\n").encode())
+        size = os.fstat(fd).st_size
+        torn = size > 0 and os.pread(fd, 1, size - 1) != b"\n"
+        os.write(fd, (("\n" if torn else "") + json.dumps(entry, ensure_ascii=False, default=_jsonable) + "\n").encode())
+        os.fsync(fd)
     finally:
         os.close(fd)
 
@@ -112,14 +118,22 @@ def private_file(path: Path) -> Path:
     return path
 
 
+def damaged_lines(path: Path) -> int:
+    """How many lines of such a file cannot be read (but for a last one that was not finished)?"""
+    if not path.exists():
+        return 0
+    return sum(1 for x in path.read_text(encoding="utf-8", errors="replace").split("\n")[:-1] if x.strip()) - len(read_jsonl(path))
+
+
 def read_jsonl(path: Path) -> list[dict]:
-    """The entries of such a file; a line that was not finished is skipped."""
+    """The entries of such a file; a line that was not finished, or is damaged, is skipped."""
     out = []
     if path.exists():
-        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        for line in path.read_text(encoding="utf-8", errors="replace").split("\n"):
             try:
-                out.append(json.loads(line))
-            except ValueError:
+                if isinstance(e := json.loads(line), dict):
+                    out.append(e)
+            except (ValueError, RecursionError):
                 continue
     return out
 
@@ -146,7 +160,15 @@ def load_or_create_identity(state_dir: Path, *, with_principal: bool, seed: str 
     saved there (0600). The returned dict holds secrets: never log it or put it in an API answer."""
     ensure_dir(state_dir)
     path = state_dir / IDENTITY
-    ident: dict = read_json(path) if path.exists() else {}
+    if not path.exists() and any((state_dir / f).exists() for f in (STATE, LOCAL)) and not (seed and (principal_seed or not with_principal)):
+        # (a new one would be somebody else: whatever this one has, money and all, belongs to a name that nobody can sign for any more)
+        raise RuntimeError(f"{path} is missing, and somebody has been running from there: put it back from a copy, or start from an empty directory. Nothing there has been changed")
+    try:
+        ident: dict = read_json(path) if path.exists() else {}
+        if not isinstance(ident, dict) or not all(isinstance(s, str) for s in ident.values()):
+            raise ValueError("no seeds")
+    except (ValueError, RecursionError):
+        raise RuntimeError(f"{path} is damaged: put it back from a copy. Nothing there has been changed") from None
     changed = False
     if not ident.get("agent_seed"):
         ident["agent_seed"] = secrets.token_hex(32)
@@ -226,6 +248,7 @@ class ObjectJournal:
         self._f = None
         self._kept: list[str] | None = None
         self.lines = self.chars = 0
+        self.damaged = 0            # lines that were finished once, and that nobody can read any more
 
     def replay(self, store, asked: dict[str, list] | None = None) -> tuple[int, int]:
         """Re-add every saved token through ``store.add`` (signatures are verified again). ``asked``: which of them are kept because the
@@ -237,15 +260,17 @@ class ObjectJournal:
             return 0, 0
         kept: list[str] = []
         dropped = 0
-        with self.path.open(encoding="utf-8") as f:
+        self.damaged = 0
+        with self.path.open(encoding="utf-8", errors="replace") as f:
             for line in f:
-                line = line.strip()
+                whole, line = line.endswith("\n"), line.strip()
                 if not line:
                     continue
                 try:
                     tok = json.loads(line)
-                except json.JSONDecodeError:   # a torn last line after a crash
+                except (ValueError, RecursionError):
                     dropped += 1
+                    self.damaged += whole       # (else it is the last one, and the process died while writing it)
                     continue
                 try:
                     was = (asked or {}).get(obj.gid.hex()) if isinstance(tok, str) and (obj := parse(tok)) is not None else None
@@ -300,9 +325,9 @@ class WriteAhead:
     """An append-only log of what changed since the last snapshot. Each entry is numbered; the snapshot says up to
     which number it includes, so it does not matter whether a crash comes before or after the log is emptied."""
 
-    def __init__(self, state_dir: Path, *, durable: bool = False):
+    def __init__(self, state_dir: Path, *, durable: bool = True):
         """``durable``: wait for the disk after every entry. Without it an entry survives the death of the
-        process and not a power cut; a node that keeps other people's money should have it on."""
+        process and not a power cut."""
         self.path = ensure_dir(state_dir) / AHEAD
         self.durable = durable
         self.seq = 0            # number of the last entry
@@ -325,9 +350,9 @@ class WriteAhead:
         self.seq += 1
         self.pending += 1
 
-    def entries(self, after: int) -> list[dict]:
-        """What is in the log beyond entry ``after``. A last line that was not finished (the process died while
-        writing it) is cut off: nobody outside had been told of that one.
+    def entries(self, after: int, first: bool = False) -> list[dict]:
+        """What is in the log beyond entry ``after``, or all of it if this is the ``first`` start and there is no snapshot. A last line that was not finished
+        (the process died while writing it) is cut off: nobody outside had been told of that one.
 
         Any other line was finished, and what it says has happened: money has moved, an order has been paid. If one of them cannot be read, or is
         missing, it is not for a program to go on as if it had not: raises ValueError, and the log stays as it is."""
@@ -341,7 +366,10 @@ class WriteAhead:
                     n = int(e["n"])
                 except (ValueError, KeyError, TypeError, RecursionError):
                     raise ValueError(f"line {at} of {self.path.name} is damaged, and what it says has happened") from None
-                if n > after:
+                if e.get("op") == SNAPSHOT:
+                    if first or n > after:
+                        raise ValueError(f"{self.path.name} goes on from a later {STATE} than the one that is there" if not first else f"{STATE} is missing: {self.path.name} goes on from one")
+                elif n > after:
                     if n != last + 1:
                         raise ValueError(f"line {at} of {self.path.name} should be entry {last + 1} and is entry {n}: something that has happened is missing")
                     last = n
@@ -356,9 +384,16 @@ class WriteAhead:
         return out
 
     def empty(self) -> None:
-        """Everything in it is in a snapshot now."""
+        """Everything in it is in a snapshot now. One line stays, which says so: a node whose snapshot has gone, or is an older one, is not to take
+        that for its first start, or for all that has happened."""
         os.ftruncate(self._fd, 0)
         self._size = self.pending = 0
+        with contextlib.suppress(OSError):         # (no room on the disk: it is not needed for anything else)
+            line = (json.dumps({"n": self.seq, "op": SNAPSHOT, "t": clock.now()}) + "\n").encode()
+            if os.write(self._fd, line) == len(line):
+                self._size = len(line)
+            else:
+                os.ftruncate(self._fd, 0)
 
     def close(self) -> None:
         if self._fd >= 0:
@@ -384,7 +419,9 @@ def snapshot_buyer(b) -> dict:
         "needs": [n.written() for n in prof.needs],
         "likes": dict(prof.likes),
         "evidence": {k: list(v) for k, v in prof.evidence.items()},
-        "decided": list(b.memory.decided), "bought": list(b.memory.bought), "unsafe": list(b.memory.unsafe),      # (oldest first)
+        # (oldest first; and beside them since when, which v0.4 does not know)
+        "decided": (d := b.memory.decided.written())["what"], "bought": (g := b.memory.bought.written())["what"], "since": {"decided": d["since"], "bought": g["since"]},
+        "unsafe": list(b.memory.unsafe),
         "sent_back": {m: list(ts) for m, ts in b.memory.sent_back.items()},
         "seen": {a: list(x) for a, x in b.memory.seen.items()}, "found": [list(x) for x in b.found],
         "readings": [[need, text, v] for (need, text), v in b.memory.readings.items()] if b.memory.readings else [],
@@ -428,10 +465,10 @@ def restore_buyer(b, s: dict) -> None:
             prof.stated_likes.add(cat)
         if cat not in s.get("likes", {}):
             prof.likes.pop(cat, None)
-    b.memory.decided |= s.get("decided", [])
+    b.memory.decided.update(s.get("decided", []), s.get("since", {}).get("decided", ()))
     b.memory.seen.update({a: (float(p), float(t)) for a, (p, t) in s.get("seen", {}).items()})
     b.found.extend(tuple(x) for x in s.get("found", []))
-    b.memory.bought |= s.get("bought", [])
+    b.memory.bought.update(s.get("bought", []), s.get("since", {}).get("bought", ()))
     b.memory.read |= s.get("read", [])
     b.memory.readings.update({(need, text): v for need, text, v in s.get("readings", [])})
     b.memory.offered |= s.get("offered", [])
@@ -542,7 +579,7 @@ def snapshot_seller(m) -> dict:
         "offers": {sku: tok for sku, (tok, _) in m.offer_of_sku.items()},
         "sku_of_offer": {o: sku for o, sku in m.sku_of_offer.items() if sku in m.listings},   # (an order can be for an earlier offer)
         "proposed": sorted([list(x) for x in m.proposed]), "blocked_by": sorted(m.blocked_by),
-        "subscribers": dict(m.subscribers), "answered_intents": sorted(m.answered_intents),
+        "subscribers": dict(m.subscribers), "answered_intents": sorted(m.answered_intents), "by_hand": {r: list(x) for r, x in m.by_hand.items()},
         "feedback_stats": {k: _counter_dict(v) for k, v in m.feedback_stats.items()},
         # delivered, not yet paid out: kept so the money can be claimed if the buyer never confirms; and the
         # orders already filled, so that one paid order is never filled twice after a restart
@@ -575,6 +612,7 @@ def restore_seller(m, s: dict) -> None:
     m.blocked_by |= set(s.get("blocked_by", []))
     m.subscribers.update(s.get("subscribers", {}))
     m.answered_intents |= set(s.get("answered_intents", []))
+    m.by_hand.update({r: (sku, price) for r, (sku, price) in s.get("by_hand", {}).items()})
     for k, v in s.get("feedback_stats", {}).items():
         m.feedback_stats[k].update(v)
     m.unsettled.update(s.get("unsettled", {}))
@@ -602,6 +640,9 @@ def seller_catches_up(m, e: dict) -> None:
         m.listings[sku] = _made(Listing, {**e["listing"], "least": e.get("least")})
         m.offer_of_sku[sku] = (e["offer"], payload)
         m.sku_of_offer[payload["offerId"]] = sku
+        for old in e.get("swept", ()):
+            if old in m.listings:
+                m.listings[old].inventory = 0
         m.stock.clear()
         m.stock.update(e["stock"])
     elif e["op"] == "order_taken":

@@ -94,7 +94,7 @@ def farm_of(w, categories=(RAW,), inventory=400):
     farm = w.seller("farm", {c: {"kind": PHYSICAL, "unit_cost": 4.8, "base_price": 8.0, "min_quantity": 30, "trade": True} for c in categories}, None)
     n = iter(range(100_000))
     farm.make_listing = lambda cat, paid, price: dataclasses.replace(thing(f"{cat} {next(n)}", price, category=cat, inventory=inventory, cost=4.8), min_quantity=30, title=f"{cat}, by the lot")
-    farm.brain = ProducerRuleBrain(seed=1)
+    farm.brain, farm.makes = ProducerRuleBrain(seed=1), {c: [{"title": f"{c}, by the lot", "description": "", "tags": []}] for c in categories}
     return farm
 
 
@@ -131,7 +131,6 @@ def test_however_many_ask_for_what_there_is_not_other_things_are_made_all_the_sa
     """Asking is free. A hundred requests for one category that could not be met, and nothing was made in any other."""
     async def scenario(w):
         farm = farm_of(w, (RAW, "raw:tea"))
-        farm.makes = {c: [{"title": f"{c}, by the lot", "description": "", "tags": []}] for c in (RAW, "raw:tea")}
         await w.up()
         for i in range(100):
             farm.store.add(asks(f"something else {i}", f"stranger{i}"))

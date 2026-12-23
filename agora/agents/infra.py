@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import bisect
+import logging
 from collections import defaultdict
 
 from .. import clock, ids
@@ -57,6 +58,8 @@ from ..protocol.schema import (
 )
 from ..protocol.store import label_topic
 from .base import AgoraAgent, Refused, reply
+
+log = logging.getLogger("agora.escrow")
 
 # --------------------------------------------------------------------------- #
 # Bank
@@ -312,12 +315,14 @@ class EscrowAgent(AgoraAgent):
         self._in_hand: set[str] = set()         # ... and those being acted on at this moment: in no snapshot (nobody waits for
                                                 # anything with one of them before what will happen to it is on one of the lists)
         self.receipt_age_s = 30 * 86400.0       # older ones are not taken, so what was done with them can be forgotten
+        self.bank_knows_s = 58 * 86400.0        # so long the bank can be asked once more to pay something out: it knows for sixty days what it has paid
         self._bounced: dict[str, list] = {}     # receipts of payments that were sent back -> [when, how much, why]
         self._returning: dict[str, dict] = {}   # ... and of those that are to go back: decided, and not yet confirmed by the bank
         self.unclaimed_s = 86400.0              # money that came in and that nobody has said a word about goes back after this
         self.forgotten_s = 30 * 86400.0         # an order that nobody comes back to is closed so long after somebody could have closed it
         self._forgotten: list[str] = []
         self._being_paid: set[str] = set()       # contracts for which the bank has been asked just now, and has not answered yet
+        self._for_a_person: set[str] = set()     # ... and those which nobody but a person can sort out: said once
         self.patience_s = 10.0       # with a carrier that is asked about a parcel: less than whoever waits for our answer has with us
         self._read_until = self._read_at = 0.0  # the bank's statement: up to when, and when it was read last
         self.absence_s = 12 * 3600.0       # away for longer than this (switched off, asleep), it could not be told anything ...
@@ -583,10 +588,14 @@ class EscrowAgent(AgoraAgent):
             c = self.contracts.get(eid)
             if c is None or c["status"] != "settling" or eid in self._being_paid:     # (whoever has asked the bank just now sees to it. A
                 continue                                                    # second order beside the first, and its "no" would mean nothing)
-            if clock.now() - c["plan"]["at"] > self.receipt_age_s:
+            if clock.now() - c["plan"]["at"] > self.bank_knows_s:
                 # the bank remembers what it paid for a limited time. Asked after that, it would pay again: this
                 # one is for the person who runs the escrow
                 self.metrics.inc("settlements_for_the_operator")
+                if eid not in self._for_a_person:
+                    self._for_a_person.add(eid)
+                    log.error("%s: order %s was to be paid out %.0f days ago (%s), and the bank has never confirmed it. Whether the money has moved is on the bank's statement; "
+                              "if it is asked again now, it may pay twice. Somebody has to look at it", self.name, eid, (clock.now() - c["plan"]["at"]) / 86400.0, c["plan"]["final"])
                 continue
             try:
                 await self._carry_out(eid)

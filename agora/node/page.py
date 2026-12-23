@@ -131,6 +131,7 @@ class Page:
         if need is None or need.status not in ("open", "expired"):
             raise NoSuchThing("no such need, or an order for it is under way")
         need.status = "expired"
+        self.buyer.no_longer(need_id=need.need_id)
         return {"need": {**need.brief(), "status": need.status}}
 
     async def react(self, body: dict) -> dict:
@@ -212,6 +213,8 @@ class Page:
         if not isinstance(body.get("avoid", False), bool):
             raise ConfigError("body.avoid", "expected true or false")
         p.say(cat, like=like, avoid=body.get("avoid", False), forget=like is None and not body.get("avoid"))
+        if body.get("avoid"):
+            self.buyer.no_longer(cat)
         await self.buyer.share_card()            # others learn of it from the next card
         return {"likes": {c: round(w, 2) for c, w in p.likes.items()}, "dislikes": sorted(p.dislikes)}
 
@@ -229,7 +232,9 @@ class Page:
             raise ConfigError("body.category", f"not a capability of this node: {cat!r}")
         if "title" in body:
             offer, told = await self._new_thing(s, _Table(body, "body"), s.capabilities[cat]["kind"])
-            return {"offer": _offer_brief(s, offer), "told": told, "_created": True}
+            # (they are told a price; is it one that they said they would pay?)
+            asked, their = (s.store.intents.get(str(body.get("for") or "")) or (None, None))[1], s.told_price(offer)
+            return {"offer": _offer_brief(s, offer), "told": told, "tooDear": bool(asked) and their > asked["maxPrice"], "_created": True}
         tok = await s.produce(cat, paid=bool(body.get("paid", s.capabilities[cat]["kind"] == INFORMATION)))
         if tok is None:
             raise NoSuchThing(f"nothing was made: inputs are out of stock ({dict(s.stock)}), or it is on offer already")
