@@ -35,6 +35,7 @@ import numpy as np
 
 from .. import clock
 from ..a2a.card import skill
+from ..a2a.client import ALL_THE_TIME, patience_of_its_own
 from ..a2a.types import A2AError, TaskState, find_data
 from ..crypto import KeyPair, jws_decode_unverified, text_hash
 from ..mind.brain import LOOKING_ON, Decision, LLMBrain, reply_schema
@@ -901,8 +902,12 @@ class ConsumerAgent(AgoraAgent):
                                for url, toks in feedback.items()))
         return report
 
-    async def _buy_for_need(self, it: Candidate, d: Decision, report: dict, feedback: dict,
-                            by_id: dict[str, Candidate]) -> None:
+    async def _buy_for_need(self, *a) -> None:
+        with patience_of_its_own():
+            await self._do_buy_for_need(*a)
+
+    async def _do_buy_for_need(self, it: Candidate, d: Decision, report: dict, feedback: dict,
+                               by_id: dict[str, Candidate]) -> None:
         need = next((n for n in self.profile.needs if n.need_id == d.args.get("need")), None)
         if need is None or not need.is_open():
             return
@@ -961,17 +966,11 @@ class ConsumerAgent(AgoraAgent):
                 need.status, need.satisfied_by = "satisfied", it.offer_id
             if need.satisfied_by == it.offer_id:      # (known since the order was closed: see order_ended)
                 report["needs_satisfied"].append(need.need_id)
-            self.memory.producers[it.producer]["bought_ok"] += 1
             self.profile.learn(it.offer["category"], 1.0)
             reasons = ["need-match"]
-        elif outcome["status"] == "refunded":
-            self.memory.producers[it.producer]["refunded"] += 1
-            reasons = None
         else:
-            if outcome["status"] == "undelivered":
-                # the seller was told the money is in escrow and neither delivered nor cancelled. The money
-                # comes back after the escrow's waiting time (meanwhile: see ``_on_hold``)
-                self.memory.producers[it.producer]["negative"] += 1
+            # (if the seller was told that the money is in escrow and neither delivered nor cancelled, the money comes back after the
+            # escrow's waiting time; meanwhile see ``_on_hold`` and ``owes_us``)
             reasons = None
         if reasons and it.source in FEEDBACK_SOURCES:
             feedback[it.offer["producerUrl"]].append(
@@ -1055,6 +1054,11 @@ class ConsumerAgent(AgoraAgent):
                 out.add(o["mark"])
         return out
 
+    def owes_us(self) -> set[str]:
+        """Sellers that have been told that they are paid, and have not delivered. It may still come."""
+        return {o["producer"] for o in self.open_orders.values()
+                if not o.get("busy") and o["reclaimableAt"] is not None and o.get("deliveredAt") is None}
+
     def done_with(self, offer: dict) -> bool:
         """Not to be bought, or not now: bought already, sent back lately, or paid for and not here."""
         return self.memory.done_with(offer) or bool(self.open_orders) and shelf_mark(offer) in self._on_hold()
@@ -1087,10 +1091,6 @@ class ConsumerAgent(AgoraAgent):
                 outcome = await self.buy(it, r.reservation)
                 outcome.update(reservation=r.reservation, via=it.source, why="principal")
                 report["purchases"].append(outcome)
-                if outcome["status"] == "completed":
-                    self.memory.producers[it.producer]["bought_ok"] += 1
-                if outcome["status"] == "refunded":
-                    self.memory.producers[it.producer]["refunded"] += 1
             if outcome["status"] in ("completed", "refunded", "delivered"):
                 acts.add("purchase")
             if outcome["status"] == "refunded":
@@ -1153,12 +1153,12 @@ class ConsumerAgent(AgoraAgent):
             raise ProtocolError("no open order by that id")
         self._order_changed(eid, verdict=[bool(ok), max(1, min(5, int(rating))) if ok else 1])
         self._asked_at.pop(eid, None)      # now, not when its turn comes
-        return await self.settle_waiting()
+        return await self.settle_waiting(eid)
 
-    async def settle_waiting(self) -> list[tuple[Candidate, dict]]:
-        """Follow up open orders now, and book what comes of it as a step does."""
+    async def settle_waiting(self, only: str | None = None) -> list[tuple[Candidate, dict]]:
+        """Follow up open orders (or this one) now, and book what comes of it as a step does."""
         report: dict = {"purchases": [], "needs_satisfied": [], "forwards": 0, "shown": []}
-        closed = await self.follow_up_orders()
+        closed = await self.follow_up_orders(only)
         for it, outcome in closed:
             need = next((n for n in self.profile.needs if n.need_id == outcome.get("need")), None)
             if need is not None:
@@ -1513,14 +1513,21 @@ class ConsumerAgent(AgoraAgent):
                                      "units": o["quantity"] if o["kind"] == PHYSICAL else 1, "unitPrice": o["unitPrice"]})
             self.open_orders.pop(eid, None)
             self._asked_at.pop(eid, None)
-            self.order_ended(offer, ctx.get("need"), status)
+            self.order_ended(o, status)
             if status == "completed" and ctx.get("purpose") == "input" and self.on_input is not None:
                 self.on_input(offer["category"], o["quantity"] if o["kind"] == PHYSICAL else 1, float(o["unitPrice"]))
 
-    def order_ended(self, offer: dict, need_id: str | None, status: str, at: float | None = None) -> None:
-        """What the end of an order (which is off the list) means for the thing, and for the need it was for. Now, and not when
-        whoever closed the order gets to it: until then a snapshot may be written, with no order in it and the need still open, and
+    def order_ended(self, o: dict, status: str, at: float | None = None) -> None:
+        """What the end of an order (which is off the list) means: for the thing, for its seller, and for the need it was for. Now, and not
+        when whoever closed the order gets to it: until then a snapshot may be written, with no order in it and the need still open, and
         after a restart it would be bought a second time. (Also what the log means that is read after a crash.)"""
+        offer, need_id = jws_decode_unverified(o["offer"])[1], (o.get("ctx") or {}).get("need")
+        seller = self.memory.producers[o["producer"]]
+        if status == "completed":
+            seller["bought_ok"] += 1
+        elif status in ("refunded", "reclaimed"):       # sent back; or paid and never served
+            seller["refunded"] += 1
+            seller["negative"] += status == "reclaimed"
         if status in ("completed", "refunded") and need_id is not None:      # (what the principal picks out may be bought again)
             self.memory.bought.add(offer["offerId"])
         if status == "refunded":
@@ -1621,7 +1628,8 @@ class ConsumerAgent(AgoraAgent):
                 return {**base, "status": "fund_refused", "amount": amount, "escrowId": eid}
             if funded != "funded":
                 raise ProtocolError("the escrow did not take the payment, and did not return it either")
-            fulfil = await self._tell_funded(neg["url"], neg["seller"], neg["tid"], eid, checkout_token)
+            with patience_of_its_own(ALL_THE_TIME):        # (what we cut short would look like a seller that does not deliver)
+                fulfil = await self._tell_funded(neg["url"], neg["seller"], neg["tid"], eid, checkout_token)
             if fulfil is not None:
                 delivered = True
                 return await self._conclude(eid, fulfil, c)
@@ -1781,7 +1789,7 @@ class ConsumerAgent(AgoraAgent):
             self._order_changed(eid, deliveredAt=order.get("deliveredAt") or now, decideBy=max(due, now + min(12 * 3600.0, self.confirm_within_s)))
         return (True, 4) if now > order["decideBy"] else None
 
-    async def follow_up_orders(self) -> list[tuple[Candidate, dict]]:
+    async def follow_up_orders(self, only: str | None = None) -> list[tuple[Candidate, dict]]:
         """Orders paid into escrow that did not come to a close in the buying flow itself: the seller's
         answer was lost, the seller forgot the order, or the seller went away.
 
@@ -1791,7 +1799,7 @@ class ConsumerAgent(AgoraAgent):
         closed, now = [], clock.now()
         for eid, o in list(self.open_orders.items()):
             escrow = self.escrows.get(o["escrow"])
-            if o.get("busy") or escrow is None or (o.get("returning") and now - self._asked_at.get(eid, 0.0) < 600.0):
+            if only not in (None, eid) or o.get("busy") or escrow is None or (o.get("returning") and now - self._asked_at.get(eid, 0.0) < 600.0):
                 continue
             self._asked_at[eid] = now
             try:
@@ -1929,7 +1937,6 @@ class ConsumerAgent(AgoraAgent):
     async def _took_back(self, o: dict, settlement: str) -> dict:
         """The money for an order that was never delivered is back."""
         await self.ingest([settlement])
-        self.memory.producers[o["producer"]]["refunded"] += 1   # paid and never served: that is about the seller, and not about the thing
         self.metrics.inc("deals_reclaimed")
         return {"status": "reclaimed", "settlement": settlement}
 

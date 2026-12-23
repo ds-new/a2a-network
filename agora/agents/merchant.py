@@ -48,7 +48,7 @@ from ..mind.producer_brain import ProducerRuleBrain
 from ..mind.skills import SkillRegistry
 from ..protocol.mandates import verify_checkout_chain
 from ..protocol.negotiation import SellerPolicy
-from ..protocol.records import (make_content, sign_instruction, verify_checkout_signature, verify_instruction,
+from ..protocol.records import (NO_WORD, make_content, sign_instruction, verify_checkout_signature, verify_instruction,
                                 verify_settlement)
 from ..protocol.schema import (
     INFORMATION,
@@ -1002,14 +1002,20 @@ class MerchantAgent(AgoraAgent):
                     orders = list((self.status_data(res, "agora.escrow.statuses") or {}).get("orders", []))
                 except Exception:  # noqa: BLE001  the escrow could not be reached: next tick
                     continue
+                silent: set[str | None] = set()      # carriers that did not answer the escrow: about one order is enough to find that out
                 for o in orders:
                     try:
-                        claimed += await self._follow_up(escrow, o)
-                    except Exception:  # noqa: BLE001  this one next tick (its carrier does not answer, say), and the others now
-                        continue
+                        claimed += await self._follow_up(escrow, o, silent)
+                    except Exception as exc:  # noqa: BLE001  this one next tick, and the others now
+                        if NO_WORD in str(exc):
+                            silent.add(self._carrier_of(o.get("escrowId")))
         return claimed
 
-    async def _follow_up(self, escrow: Peer, o: dict) -> int:
+    def _carrier_of(self, eid: str | None) -> str | None:
+        o = self._orders.get(eid) if eid is not None else None
+        return (jws_decode_unverified(o["checkout"])[1].get("shipping") or {}).get("carrier") if o is not None else None
+
+    async def _follow_up(self, escrow: Peer, o: dict, silent: set) -> int:
         eid, status = o.get("escrowId"), o.get("status")
         u = self.unsettled.get(eid)
         if u is None:
@@ -1023,7 +1029,7 @@ class MerchantAgent(AgoraAgent):
                 self._orders[eid]["noted"] = True
         elif isinstance(o.get("claimableAt"), (int, float)) and o["claimableAt"] > max(u["claimableAt"], clock.now()):
             u["claimableAt"] = o["claimableAt"]      # the buyer is sending it back: the escrow waits for the parcel
-        elif status == "funded" and clock.now() >= u["claimableAt"]:
+        elif status == "funded" and clock.now() >= u["claimableAt"] and (not silent or self._carrier_of(eid) not in silent):
             instr = sign_instruction(self.key, {"type": "agora.claim", "escrowId": eid})
             st = self.status_data(await self.send(escrow.rpc_url, {"type": "agora.escrow.claim", "instruction": instr}),
                                   "agora.settlement")

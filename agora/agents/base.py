@@ -21,6 +21,7 @@ from typing import Any, Awaitable, Callable
 from .. import __version__, clock
 from ..a2a.card import build_agent_card, card_extension, sign_agent_card, skill, verify_agent_card
 from ..a2a.client import A2AClient
+from ..a2a.egress import machine_at
 from ..a2a.server import A2AServer, RequestContext, TaskHandle
 from ..a2a.types import (Role, TaskNotCancelableError, TaskState, data_part, find_data, make_message,
                          text_part)
@@ -57,6 +58,7 @@ class Peer:
     topics: frozenset | None = frozenset()   # what it said it carries (None: everything)
     pinned: bool = False                     # a service or someone the principal named: never dropped
     fails: int = 0                           # times in a row it could not be reached
+    machine: str = ""                        # where its card was when we read it (it stays that: later answers can come from anywhere)
 
     def overlap(self, topics: set[str] | None) -> int:
         return overlap(self.topics, topics)
@@ -144,7 +146,6 @@ class AgoraAgent:
         self.known_topics: OrderedDict[str, None] = OrderedDict()        # topics heard of (to explore, and to hide among)
         self.carry: set[str] | None | str = "auto"   # topics to carry: worked out from what the agent does, or set by hand
         self.max_peers_per_host: int | None = None   # a node on the open network sets this: many names, one machine ...
-        self.machine_of: Callable[[str], str] = _host        # ... and this: which one it is, by the address behind the name
         self.keep_tasks_s = 86400.0                  # how long a finished task can still be read
         self.store.known, self.store.owner = self.knows, self.did
         self.rng = random.Random(rng_seed)
@@ -340,7 +341,7 @@ class AgoraAgent:
             known.pinned = known.pinned or pinned
             return None
         try:
-            card = await self.client.fetch_card(base_url)
+            card, address = await self.client.fetch_card_from(base_url)
             did = verify_agent_card(card)
             params = (card_extension(card, EXT_MARKET) or {}).get("params") or {}
             roles, url = params.get("roles", []), A2AClient.rpc_url_of(card)
@@ -349,13 +350,15 @@ class AgoraAgent:
             # (signed is not the same as sensible: anybody can sign anything)
             if not is_texts(roles, 10, 40) or not is_text(url, 500) or not is_text(card.get("name"), 200, empty=True):
                 raise ValueError("the card says strange things")
+            if self.max_peers_per_host is not None and not pinned and _host(url) != _host(base_url):
+                raise ValueError("the card is not where the agent is")       # (else forty agents of one machine can have forty addresses)
         except Exception as exc:  # noqa: BLE001  not reachable, not signed, or not a card
             log.debug("discover %s failed: %s", base_url, exc)
             self.nobody_there[base_url] = clock.now()      # not tried again for a while, nor passed on: else an address
             while len(self.nobody_there) > MAX_HINTS:      # where nobody is would go round among the agents for ever
                 self.nobody_there.popitem(last=False)
             return None
-        peer = Peer(did, base_url, url, list(roles), card["name"], topics=said, pinned=pinned)
+        peer = Peer(did, base_url, url, list(roles), card["name"], topics=said, pinned=pinned, machine=machine_at(address) if address else _host(base_url))
         self._add_peer(peer)
         return peer
 
@@ -379,7 +382,7 @@ class AgoraAgent:
         self.peers[peer.did] = peer
         loose = [p for p in self.peers.values() if not p.pinned and p is not peer]
         if self.max_peers_per_host is not None and not peer.pinned:
-            here = [p for p in loose if self.machine_of(p.base_url) == self.machine_of(peer.base_url)]
+            here = [p for p in loose if p.machine == peer.machine]
             if len(here) >= self.max_peers_per_host:
                 del self.peers[self.net_rng.choice(here).did]
                 return

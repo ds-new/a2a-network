@@ -46,7 +46,7 @@ from ..agents.consumer import ConsumerAgent
 from ..agents.infra import BankAgent, EscrowAgent, LabelerAgent, LogisticsAgent
 from ..agents.merchant import Listing, MerchantAgent
 from ..agents.prosumer import ProsumerAgent
-from ..crypto import KeyPair
+from ..crypto import KeyPair, jws_decode_unverified
 from ..llm import LLMClient
 from ..mind.brain import Brain, LLMBrain
 from ..mind.consumer_brain import ConsumerRuleBrain
@@ -92,13 +92,14 @@ async def resolve_services(cfg: NodeConfig, http, *, wait_s: float | None = None
     found: dict[str, Peer] = {}
     deadline = time.monotonic() + (cfg.service_wait_s if wait_s is None else wait_s)
     probe = AgoraAgent("probe", port=1, seed=os.urandom(16).hex(), http=http)
+    probe.client.max_response = cfg.limits.response_kb * 1024
     while True:
-        for u in urls:
-            if u not in found:
-                probe.peers.clear()
-                peer = await probe.discover(u)
-                if peer is not None:
-                    found[u] = peer
+        async def look(u: str) -> None:        # (at the same time: one of them that is slow keeps no other from being found)
+            if (peer := await probe.discover(u)) is not None:
+                found[u] = peer
+        probe.peers.clear()
+        probe.client.deadline_s = min(cfg.limits.answer_seconds, max(1.0, deadline - time.monotonic()))
+        await asyncio.gather(*(look(u) for u in urls if u not in found))
         missing = [u for u in urls if u not in found]
         if not missing:
             break
@@ -340,10 +341,12 @@ class Node:
             trust.load_verify_locations(cafile=str(cfg.tls.ca))
         self.egress: egress.Egress | None = None
         self.http_own: httpx.AsyncClient | None = None       # for those this node's owner named, so that no stranger can be in the way
+        # (an agent that thinks before it answers says nothing meanwhile: that is what it has the time for)
+        patience = httpx.Timeout(cfg.limits.answer_seconds, connect=min(30.0, cfg.limits.answer_seconds))
         if http is not None:
             self.http = http
         elif cfg.is_local:      # a network on one machine: everybody is at an address of this machine
-            self.http, self.http_own = (httpx.AsyncClient(timeout=30, trust_env=False, verify=trust, follow_redirects=False,
+            self.http, self.http_own = (httpx.AsyncClient(timeout=patience, trust_env=False, verify=trust, follow_redirects=False,
                                                           limits=httpx.Limits(max_connections=n, max_keepalive_connections=16)) for n in (64, 32))
         else:
             private = cfg.limits.private_peers
@@ -352,8 +355,8 @@ class Node:
                     private = egress.reach(urlsplit(cfg.base_url).hostname or "") == "private"
                 except ValueError:      # a name, not an address
                     private = False
-            self.http, self.egress = egress.client(trust, named=cfg.named, private=private)
-            self.http_own, _ = egress.client(trust, named=cfg.named, private=private, connections=32)
+            self.http, self.egress = egress.client(trust, named=cfg.named, private=private, timeout=patience)
+            self.http_own, _ = egress.client(trust, named=cfg.named, private=private, timeout=patience, connections=32)
         self.state_dir = st.ensure_dir(cfg.state_dir)
         self.agent: AgoraAgent | None = None
         self.principal_key: KeyPair | None = None
@@ -432,8 +435,6 @@ class Node:
             agent.client.keep_for(cfg.named, self.http_own)
         if not cfg.is_local:
             agent.max_peers_per_host = cfg.limits.peers_per_host   # names are free, machines are not
-            if self.egress is not None:
-                agent.machine_of = self.egress.machine_of
         if (b := buy_face(agent)) is not None:
             b.on_content = self._keep_content
         for p in self.services.all():
@@ -451,11 +452,12 @@ class Node:
             self._restore(saved)
         self._apply_genesis()
         since = self.ahead.entries(int(saved.get("ahead", 0)))
-        st.catch_up(agent, since)
+        st.catch_up(agent, since, self._purchase_ended)
         if since:
             log.warning("%s was not shut down properly: %d steps since the last snapshot were read back from the log",
                         cfg.name, len(since))
         if isinstance(agent, EscrowAgent):
+            agent.patience_s = min(25.0, cfg.limits.answer_seconds / 2)      # with a carrier: less than others have with us
             agent.notice_absence()
         agent.on_stored = self.journal.append   # every object that enters the store is written to disk
         agent.note = self.ahead.append          # and so is every step that must not be lost, before it takes effect
@@ -624,6 +626,17 @@ class Node:
                 self.deals.append(entry)
             else:
                 before.update({k: v for k, v in entry.items() if v is not None})
+
+    def _purchase_ended(self, eid: str, o: dict, status: str, at: float) -> None:
+        """An order was closed after the last snapshot (so the log says): on the list of purchases, too."""
+        deal = next((d for d in self.deals if d.get("escrowId") == eid), None)
+        if deal is None:
+            offer = jws_decode_unverified(o["offer"])[1]
+            self.deals.append(deal := {
+                "t": round(at, 3), "producer": o["producer"], "producerName": "", "category": offer["category"], "kind": o["kind"], "title": offer["title"],
+                "quantity": o["quantity"], "unitPrice": o["unitPrice"], "amount": o["amount"], "purpose": (o.get("ctx") or {}).get("purpose"),
+                "why": "need" if (o.get("ctx") or {}).get("need") else "principal", "error": None, "escrowId": eid, "offerId": offer["offerId"]})
+        deal.update(status=status, escrow=o["escrow"])
 
     # ------------------------------------------------------------ what was bought to be read
     def _keep_content(self, eid: str, offer: dict, content: str) -> None:

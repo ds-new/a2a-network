@@ -85,6 +85,7 @@ def verify_content(token: str) -> dict:
 # --------------------------------------------------------------- settlements
 
 UNCONFIRMED = "delivered-unconfirmed"   # why an order was paid out whose buyer was silent after the delivery
+NO_WORD = "the carrier cannot be asked just now"      # (how an escrow says that it will not decide before it has heard the carrier)
 
 
 def make_settlement(escrow: KeyPair, *, escrow_id: str, checkout_token: str, status: str, reason: str,

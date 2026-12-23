@@ -29,6 +29,7 @@ from ..protocol.mandates import (
     verify_payment_chain,
 )
 from ..protocol.records import (
+    NO_WORD,
     UNCONFIRMED,
     make_delivery,
     make_label,
@@ -917,7 +918,7 @@ class EscrowAgent(AgoraAgent):
             if c["status"] != "funded" or c["delivered_at"] is not None:
                 raise ProtocolError("the order was delivered: confirm it, or dispute it with evidence")
             if not sure and clock.now() < self._reclaimable_at(c) + self.ask_carrier_s:
-                raise ProtocolError("the carrier cannot be asked just now whether this order was delivered: try again later")
+                raise ProtocolError(f"{NO_WORD} whether this order was delivered: try again later")
         # A refund counts against the seller, so it takes the seller's own signature that it had the order: the lock.
         # Without one, all that is known is that somebody paid. Else a rival could pay, tell the seller nothing, take
         # its money back a day later, and repeat that until the seller's record is ruined, for free
@@ -948,7 +949,7 @@ class EscrowAgent(AgoraAgent):
             if clock.now() < self._claimable_at(c):
                 raise ProtocolError("too early: the buyer is sending it back")      # it has said so while the carrier was asked, or the carrier says so
             if back is None and clock.now() < self._claimable_at(c) + self.ask_carrier_s:
-                raise ProtocolError("the carrier cannot be asked just now whether the parcel came back: try again later")
+                raise ProtocolError(f"{NO_WORD} whether the parcel came back: try again later")
         done = await self._pay_out(eid, UNCONFIRMED)
         self.metrics.inc("claimed")
         return done
@@ -1006,7 +1007,7 @@ class EscrowAgent(AgoraAgent):
             if c["status"] != "funded":
                 raise ProtocolError("only the seller can cancel an order that is not settled yet")
             if not sure:
-                raise ProtocolError("the carrier cannot be asked just now whether this order was delivered: try again later")
+                raise ProtocolError(f"{NO_WORD} whether this order was delivered: try again later")
         if c["delivered_at"] is not None and not knows:
             raise ProtocolError("the order was delivered")
         amount = co["total"]["amount"]

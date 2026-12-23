@@ -17,6 +17,7 @@ do not need it: they use an invite (``ConsumerAgent.invite``).
 
 from __future__ import annotations
 
+import asyncio
 import math
 from collections import Counter
 from dataclasses import dataclass, field
@@ -30,6 +31,8 @@ from ..protocol.social import (SEEKING, OneTimeKey, make_social_card, plain_note
 from .base import reply
 
 RECEIVED = {"type": "agora.friend.received"}
+TELL_AT_ONCE = 4              # so many acceptances that did not get through are tried again in one round, all at the same time
+SAME_PERSON_A_DAY = 3         # so often somebody whom our principal wants to meet can ask in a day (their agent may have lost what it had)
 FORGET_S = 30 * 86400.0       # after this long the same person may be suggested, or may ask, once more
 ANSWER_WITHIN_S = 14 * 86400.0
 
@@ -191,13 +194,10 @@ class SocialLife:
                 del table[h]
         for did in [d for d, t in self.asked.items() if now - t > FORGET_S]:
             del self.asked[did]
-        for h in list(self.granted):              # an acceptance that did not get through is tried again
-            try:
-                report["friends"] += await self._send_acceptance(h)
-            except Exception:  # noqa: BLE001  one that cannot be sent keeps nobody else waiting, and nothing will come of it
-                self.granted.pop(h, None)
-                self._keep_note()
-                self.agent.metrics.inc("social_errors")
+        # acceptances that did not get through are tried again: those whose turn was longest ago, and at the same time, so that
+        # however many of them do not answer, a round takes no longer than one answer may
+        waiting = sorted(self.granted, key=lambda h: self.granted[h].get("tried", 0.0))[:TELL_AT_ONCE]
+        report["friends"] += sum(await asyncio.gather(*(self._try_again(h) for h in waiting)))
         report["new_people"] = await self.look_around()
         self._suggest(now)
         for did, s in list(self.suggestions.items()):
@@ -209,6 +209,16 @@ class SocialLife:
             if verdict is not None:
                 report["accepted"] += await self.answer_request(h, verdict)
         return dict(report)
+
+    async def _try_again(self, h: str) -> bool:
+        self.granted[h]["tried"] = clock.now()
+        try:
+            return await self._send_acceptance(h)
+        except Exception:  # noqa: BLE001  one that cannot be sent keeps nobody else waiting, and nothing will come of it
+            self.granted.pop(h, None)
+            self._keep_note()
+            self.agent.metrics.inc("social_errors")
+            return False
 
     def _suggest(self, now: float) -> None:
         busy = {r["from"] for r in self.incoming.values()} | {o["to"] for o in self.outgoing.values()}
@@ -261,7 +271,8 @@ class SocialLife:
         mutual = next((h for h, o in self.outgoing.items() if o["to"] == who), None)
         if (card is None or card["agent"] != who or who in self.blocked or who in self.agent.friends
                 or not OneTimeKey.usable(r.get("key")) or len(self.incoming) >= 50
-                or (mutual is None and who in self.asked and who not in self.suggestions)):
+                or (mutual is None and who in self.asked and who not in self.suggestions)
+                or (mutual is not None and not self._once_more(("asks", who), SAME_PERSON_A_DAY))):
             return reply(RECEIVED)
         score, shared = self.match(card)
         entry = {"from": who, "url": card["agentUrl"], "card": card, "note": plain_note(r.get("note")), "key": r["key"],
@@ -285,6 +296,8 @@ class SocialLife:
         r = self.incoming.pop(h, None)
         if r is None or not yes:
             return False
+        for old in [o for o, g in self.granted.items() if g["to"] == r["from"]]:      # (they ask anew: that is the one they wait for)
+            del self.granted[old]
         self.granted[h] = {"to": r["from"], "url": r["url"], "key": OneTimeKey().dump(), "their_key": r["key"],
                            "at": clock.now()}
         self._keep_note()
@@ -305,7 +318,8 @@ class SocialLife:
         finally:
             self._on_its_way.discard(h)
         if res is None or h not in self.granted:
-            return False                 # not reachable just now: tried again at the next tick. (Or our principal has blocked them meanwhile)
+            return False                 # not reachable just now: tried again at the next tick. (Or our principal has blocked them
+                                         # meanwhile, or they have asked anew, and that is answered by itself)
         del self.granted[h]
         d = a.status_data(res, "agora.friend.ok")
         if d is None:

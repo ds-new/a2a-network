@@ -100,8 +100,7 @@ class Egress(httpcore.AsyncNetworkBackend):
         self.refused = 0
         # looking up a name takes a thread until the answer is there, and names whose server never answers cost nothing: they
         # have threads of their own, so that they do not take up those with which the bank is looked up
-        self.threads = ThreadPoolExecutor(32, thread_name_prefix="names")       # (more than can be asked for by strangers at a time)
-        self.called: dict[str, str] = {}         # name -> the address it was called at last
+        self.threads = ThreadPoolExecutor(64, thread_name_prefix="names")       # (more than can be asked for by strangers at a time)
         self.look_up = lambda host, port: socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
 
     async def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
@@ -120,24 +119,10 @@ class Egress(httpcore.AsyncNetworkBackend):
             raise httpcore.ConnectError(f"{host} is not an address to be called because somebody says so")
         for i, address in enumerate(good):
             try:
-                stream = await self.inner.connect_tcp(address, port, **kw)
+                return await self.inner.connect_tcp(address, port, **kw)
             except (httpcore.ConnectError, httpcore.ConnectTimeout):
                 if i == len(good) - 1:
                     raise
-                continue
-            self.called.pop(host.lower(), None)
-            if len(self.called) >= 10_000:
-                del self.called[next(iter(self.called))]
-            self.called[host.lower()] = address
-            return stream
-
-    def machine_of(self, url: str) -> str:
-        """Which machine a URL leads to, as far as it has been called: names cost nothing, and all of them can lead to one."""
-        host = at(url)[0]
-        try:
-            return network_of(str(undressed(self.called.get(host, host))), local=True)
-        except ValueError:       # a name that has not been called
-            return host
 
     async def connect_unix_socket(self, path, timeout=None, socket_options=None):
         raise httpcore.ConnectError("no agent lives in a file")
@@ -146,7 +131,12 @@ class Egress(httpcore.AsyncNetworkBackend):
         await self.inner.sleep(seconds)
 
 
-def client(verify: ssl.SSLContext, *, named: Iterable[str], private: bool = False, timeout: float = 30.0,
+def machine_at(address: str) -> str:
+    """Whose machine an address is, as far as can be said: names cost nothing, and all of them can lead to one."""
+    return network_of(str(undressed(address)), local=True)
+
+
+def client(verify: ssl.SSLContext, *, named: Iterable[str], private: bool = False, timeout: "float | httpx.Timeout" = 30.0,
            connections: int = 64, idle: int = 16) -> "tuple[httpx.AsyncClient, Egress]":
     """An HTTP client that calls nobody but whom ``Egress`` lets it."""
     guard = Egress(httpcore.AnyIOBackend(), named=named, private=private)
@@ -158,4 +148,4 @@ def client(verify: ssl.SSLContext, *, named: Iterable[str], private: bool = Fals
     return httpx.AsyncClient(transport=transport, timeout=timeout, trust_env=False, follow_redirects=False), guard
 
 
-__all__ = ["Egress", "client", "reach"]
+__all__ = ["Egress", "client", "machine_at", "reach"]

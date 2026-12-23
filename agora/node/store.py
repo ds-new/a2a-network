@@ -445,7 +445,7 @@ def restore_buyer(b, s: dict) -> None:
         b.open_payment = m["payment"]
 
 
-def buyer_catches_up(b, e: dict) -> None:
+def buyer_catches_up(b, e: dict, on_end=None) -> None:
     """One entry of the log, applied to a buy drive that was restored from the snapshot before it."""
     if e["op"] == "order":
         b.open_orders.setdefault(e["id"], {}).update(e["set"])
@@ -456,10 +456,11 @@ def buyer_catches_up(b, e: dict) -> None:
         if n is not None and all(x.need_id != n["need_id"] for x in b.profile.needs):
             b.profile.needs.append(Need(**n))
     elif e["op"] == "order_over":
-        from ..crypto import jws_decode_unverified  # noqa: PLC0415
         o = b.open_orders.pop(e["id"], None)
         if o is not None:           # (every order was written down when it was paid for)
-            b.order_ended(jws_decode_unverified(o["offer"])[1], e.get("need"), e["status"], e["t"])
+            b.order_ended(o, e["status"], e["t"])
+            if on_end is not None:
+                on_end(e["id"], o, e["status"], e["t"])
     elif e["op"] == "friend":
         if e["url"] is None:
             b.friends.pop(e["did"], None)
@@ -474,8 +475,9 @@ def buyer_catches_up(b, e: dict) -> None:
         b.social.catch_up(e["set"])
 
 
-def catch_up(agent, entries: list[dict]) -> None:
-    """Bring an agent that was restored from its snapshot to where its process was when it died."""
+def catch_up(agent, entries: list[dict], on_end=None) -> None:
+    """Bring an agent that was restored from its snapshot to where its process was when it died. ``on_end``: is told of every
+    purchase that came to its end after the snapshot (id, order, status, when)."""
     from ..agents.infra import BankAgent, EscrowAgent, LogisticsAgent  # noqa: PLC0415
 
     buyer, seller = (getattr(agent, "buyer", None), getattr(agent, "seller", None))
@@ -491,7 +493,7 @@ def catch_up(agent, entries: list[dict]) -> None:
             carrier_catches_up(agent, e)
         else:
             if buyer is not None:
-                buyer_catches_up(buyer, e)
+                buyer_catches_up(buyer, e, on_end)
             if seller is not None:
                 seller_catches_up(seller, e)
     if buyer is not None:

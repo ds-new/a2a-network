@@ -30,7 +30,10 @@ class Patience:
     """How long one round of an agent has been waiting for strangers (for several of them at a time: once), and how long it
     waits for the next one. A round asks dozens of them, and any number of names and ports cost nothing: if each took all the time
     an answer may take, the round would last for hours. So once it has waited as long as ten answers may take, the others get a
-    sixth of it each. Nobody is marked as slow: whose address it is, only the one who is there can say."""
+    sixth of it each. Nobody is marked as slow: whose address it is, only the one who is there can say.
+
+    A purchase has a patience of its own (``patience_of_its_own``): what has been waited for while looking around must not be missing
+    where there is something to buy. And whoever has been paid has all the time an answer may take (``ALL_THE_TIME``)."""
 
     def __init__(self) -> None:
         self.waited, self._asked, self._since = 0.0, 0, 0.0
@@ -50,6 +53,20 @@ class Patience:
 
 
 ROUND: ContextVar["Patience | None"] = ContextVar("round", default=None)       # (of the task that goes round, and those it starts)
+ALL_THE_TIME = None
+
+
+@contextlib.contextmanager
+def patience_of_its_own(patience: "Patience | None | type" = Patience):
+    """Within a round: what is done now is not cut short by what has been waited for before. Outside of one, nothing changes."""
+    if ROUND.get() is None:
+        yield
+        return
+    before = ROUND.set(patience() if isinstance(patience, type) else patience)
+    try:
+        yield
+    finally:
+        ROUND.reset(before)
 
 
 class A2AClient:
@@ -82,10 +99,16 @@ class A2AClient:
         return headers
 
     async def fetch_card(self, base_url: str, *, verify: bool = True, expected_did: str | None = None) -> dict:
-        card = json.loads(await self._request("GET", base_url.rstrip("/") + AGENT_CARD_PATH))
+        return (await self.fetch_card_from(base_url, verify=verify, expected_did=expected_did))[0]
+
+    async def fetch_card_from(self, base_url: str, *, verify: bool = True, expected_did: str | None = None) -> tuple[dict, str | None]:
+        """The card, and the address of the machine that gave it to us (None where there is no network in between). It is that of
+        the connection the card came through: whom a name leads to at another time is for its owner to say, and can be anybody."""
+        came_from: list[str] = []
+        card = json.loads(await self._request("GET", base_url.rstrip("/") + AGENT_CARD_PATH, came_from=came_from))
         if verify:
             verify_agent_card(card, expected_did)
-        return card
+        return card, (came_from or [None])[0]
 
     async def call(self, rpc_url: str, method: str, params: dict, *, extensions: list[str] | None = None,
                    auth: str | None = None) -> Any:
@@ -121,7 +144,7 @@ class A2AClient:
         except TimeoutError as exc:
             raise httpx.ReadTimeout(f"no complete answer within {within:g} seconds") from exc
 
-    async def _read(self, method: str, url: str, **kw) -> bytes:
+    async def _read(self, method: str, url: str, came_from: list[str] | None = None, **kw) -> bytes:
         """With ``max_response`` set, a response that is larger is not read to its end."""
         http = self._kept[1] if self._kept is not None and at(url) in self._kept[0] else self.http
         if self.max_response is None:
@@ -129,6 +152,8 @@ class A2AClient:
             resp.raise_for_status()
             return resp.content
         async with http.stream(method, url, **kw) as resp:
+            if came_from is not None and (line := resp.extensions.get("network_stream")) is not None and (there := line.get_extra_info("server_addr")):
+                came_from.append(str(there[0]))
             resp.raise_for_status()
             chunks, size = [], 0
             async for chunk in resp.aiter_bytes():

@@ -477,7 +477,8 @@ def test_a_need_is_met_in_the_same_stroke_that_closes_its_order():
                 seen.append(json.loads(json.dumps(st.snapshot_buyer(mei), default=st._jsonable)))
             return await send(url, msg, *a, **kw)
         mei.client.send_message = meanwhile
-        await mei.judge(first, True)
+        mei._order_changed(first, verdict=[True, 5])
+        await mei.settle_waiting()                       # (the one it is about, and then the other)
         (snap,) = [s for s in seen if first not in s["open_orders"]][:1]
         assert [n["status"] for n in snap["needs"]] == ["satisfied", "pending"] and list(snap["open_orders"]) == [second]
         await mei.judge(second, False)

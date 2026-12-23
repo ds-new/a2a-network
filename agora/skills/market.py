@@ -126,10 +126,10 @@ async def trust(agent, items: list[Candidate]) -> dict[str, float]:
     dids = sorted({it.producer for it in items})
     await agent.refresh_records(dids)
     rep = await agent.skills.call(agent, "x_reputation", dids=dids) if agent.skills.has("x_reputation") else {}
-    now = clock.now()
+    now, waits_for = clock.now(), agent.owes_us()
     out = {}
     for d in dids:
-        t = 0.5 * agent.memory.trust(d) + 0.5 * track_record(agent.store.merchant_stats(d))
+        t = 0.5 * agent.memory.trust(d) * (0.65 if d in waits_for else 1.0) + 0.5 * track_record(agent.store.merchant_stats(d))
         if d in rep:
             t = 0.6 * t + 0.4 * (0.3 + 0.7 * rep[d])
         for lab in agent.store.labels_for(d, agent.labelers, now):
