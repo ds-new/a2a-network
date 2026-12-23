@@ -20,6 +20,7 @@ from agora.mind.trajectory import Trajectories
 from agora.net import MemoryNetwork
 from agora.protocol.schema import verify_offer
 from agora.ranking.pipeline import Candidate
+from agora.sim.claude_api import misfit
 from agora.sim.mock_llm import MockLLM as Endpoint
 from agora.sim.run import run_world
 from agora.sim.world import SimConfig
@@ -87,6 +88,33 @@ def test_llm_brain_calls_a_skill_then_decides_and_is_validated():
         assert log["electronics"]["action"] == "reject" and log["electronics"]["by"] == "rule"
         assert not alice.metrics.counters.get("deals_completed")
     run(scenario)
+
+
+def test_a_name_out_of_a_list_counts_whatever_its_capitals():
+    """Up to Claude 5.5 the server holds the model to the names in a list, but for their capitals (its documentation says so). "Reject" was no decision at all."""
+    def first(messages):
+        return '{"call": {"skill": "Trust", "args": {}}}'
+
+    def second(messages):
+        assert "unknown skill" not in messages[-1]["content"]
+        ids = items_by_category(messages)
+        return json.dumps({"decisions": [{"action": "Accept", "target": ids["coffee"], "reason": "she loves coffee"},
+                                         {"action": "Reject", "target": ids["electronics"], "reasons": ["Low-Trust"], "reason": "nobody knows them"}]})
+
+    async def scenario(w):
+        shop, spam, alice = w["shop"], w["spam"], w["alice"]
+        alice.brain = llm_brain(mock := MockLLM([first, second]))
+        await shop.ingest([await alice.share_card()])
+        shop.brain.news_only = False
+        await shop.step()
+        await slip_in(alice, spam)
+        report = await alice.step()
+        log = {e["title"].split()[0]: e for e in alice.decision_log}
+        assert len(mock.requests) == 2 and {k: (log[k]["action"], log[k]["by"]) for k in ("coffee", "electronics")} == {"coffee": ("accept", "llm"), "electronics": ("reject", "llm")}
+        assert report["reasons"]["low-trust"] == 1
+    run(scenario)
+    schema = {"type": "object", "properties": {"action": {"type": "string", "enum": ["buy", "too-expensive"]}}}
+    assert misfit({"action": "Too-Expensive"}, schema) is None and misfit({"action": "sell"}, schema)
 
 
 def test_llm_cannot_override_the_principals_hard_constraints():

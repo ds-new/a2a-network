@@ -211,10 +211,11 @@ def test_what_the_rules_do_is_not_taken_for_what_a_model_does_that_does_not_answ
     """With a wrong key the test of reading said "claude-sonnet-5-5 reads: 8%", and a whole week was run: nobody had been asked anything."""
     refuses = lambda ask: Response(json.dumps({"type": "error", "error": {"type": "authentication_error", "message": "invalid x-api-key"}}), status_code=401)  # noqa: E731
     week = ["agora-sim", "--words", "--llm", "--consumers", "4", "--rounds", "1", "--transport", "memory", "--out", str(tmp_path / "week")]
-    served["answer"] = refuses
-    assert words.main(["--cases", "3", "--llm"]) == 2
-    got = capsys.readouterr()
-    assert "claude-sonnet-5-5 does not answer: HTTP 401" in got.err and "invalid x-api-key" in got.err and got.out == ""
+    for served["answer"], why in ((lambda ask: json.dumps({"requests": [], "steers": "none"}), "the answer does not have the format asked for"), (refuses, "does not answer: HTTP 401")):
+        assert words.main(["--cases", "3", "--llm"]) == 2
+        got = capsys.readouterr()
+        assert "claude-sonnet-5-5 does not answer: " in got.err and why in got.err and got.out == ""
+    assert "invalid x-api-key" in got.err
     monkeypatch.setattr(sys, "argv", week)
     assert sim_main() == 2 and "does not answer: HTTP 401" in capsys.readouterr().err and not (tmp_path / "week").exists()
     # it is there, and what it does not answer is said: the second request never, the third the second time it is asked
@@ -230,7 +231,7 @@ def test_what_the_rules_do_is_not_taken_for_what_a_model_does_that_does_not_answ
     served["answer"] = reads
     assert words.main(["--cases", "3", "--llm"]) == 0
     got = capsys.readouterr()
-    assert "| claude-sonnet-5-5 reads " in got.out and got.out.endswith("claude-sonnet-5-5 reads: for 1 of these 3 there was no answer, and the rules decided alone.\n")
+    assert "| claude-sonnet-5-5 reads " in got.out and "claude-sonnet-5-5 reads: for 1 of these 3 there was no answer, and the rules decided alone. Why: HTTP 401: " in got.out
     assert got.err == "" and asked[second] == asked[third] == 2
     assert sim_main() == 0 and "== models and rules" in (said := capsys.readouterr().out) and "were not answered" not in said
     asked.clear()

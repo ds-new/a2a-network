@@ -225,11 +225,12 @@ class LLMBrain:
 
     async def _skill(self, agent, call: dict, obs: dict) -> Any:
         """What a skill said. A call that makes no sense gets an answer too: that it made none."""
-        args = call.get("args")
-        if self.shadow and agent.skills.asks_others(str(call.get("skill", ""))):
+        args, name = call.get("args"), str(call.get("skill", ""))
+        name = name if agent.skills.has(name) else name.lower()
+        if self.shadow and agent.skills.asks_others(name):
             return {"error": "you are only looking on: decide by what is known already"}
         try:
-            return await agent.llm_skill_call(str(call.get("skill", "")), dict(args) if isinstance(args, dict) else {}, obs)
+            return await agent.llm_skill_call(name, dict(args) if isinstance(args, dict) else {}, obs)
         except Exception as exc:  # noqa: BLE001
             return {"error": f"{type(exc).__name__}: {exc}"[:200]}
 
@@ -250,12 +251,13 @@ class LLMBrain:
     @classmethod
     def _parse(cls, d: dict[str, Any]) -> Decision:
         """A decision as the model wrote it, reduced to what a decision consists of. (The code that carries decisions
-        out should not have to expect a list where a name belongs, nor settings the model was never offered.)"""
+        out should not have to expect a list where a name belongs, nor settings the model was never offered. Up to Claude 5.5, a name out of
+        a list that the server holds the model to can come back with other capitals, says its documentation.)"""
         given = {**d, **d["args"]} if isinstance(d.get("args"), dict) else d
         args = {k: given[k] for k, kind in cls.ARGS.items() if isinstance(given.get(k), kind)}
         reasons = d.get("reasons", given.get("reasons"))
         if isinstance(reasons, (list, tuple)):
-            args["reasons"] = [str(r) for r in reasons][:8]
+            args["reasons"] = [str(r).lower() for r in reasons][:8]
         target = d.get("target")
-        return Decision(action=str(d.get("action", "")), target=target if isinstance(target, str) else None, args=args,
+        return Decision(action=str(d.get("action", "")).lower(), target=target if isinstance(target, str) else None, args=args,
                         reason=str(d.get("reason", ""))[:300])

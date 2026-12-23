@@ -311,7 +311,8 @@ async def ask(cases: list[Case], *, client: LLMClient | None = None, decides: bo
             truth[offer["offerId"]] = (case, o)
     random.Random(f"words/order/{first.n}").shuffle(items)
     decisions = await me.brain.decide(me, {"now": clock.now(), "items": items, "exclude": set()})
-    alone = bool(me.metrics.counters.get("llm_fallbacks", 0)) or me.text_reader is not None and not me.text_reader.answering      # (it asks a second time)
+    alone = me.metrics.counters.get("llm_fallbacks", 0) or me.text_reader is not None and not me.text_reader.answering      # (a reader asks a second time)
+    why = alone and next((e["error"] for e in me.memory.events if e["kind"] == "llm_fallback"), "what it said was no answer to the question")
     rows = []
     for need_id, case in needs.items():
         d = next((d for d in decisions if d.action == "buy" and d.args.get("need") == need_id), None)
@@ -322,7 +323,7 @@ async def ask(cases: list[Case], *, client: LLMClient | None = None, decides: bo
                      "bought": None if got is None else "right" if good else "blind" if whose is case and got["unsaid"] else "wrong",
                      "spell": got["spell"] if got and not good else None, "spells": [o["spell"] for o in case.offers if o["spell"]], "by": d.by if d else None,
                      "asks_them_about": Counter(_is(truth[a.target][1]) for a in about if a.args.get("near")), "unsaid": sum(bool(o["unsaid"]) for o in case.offers),
-                     "fallback": alone, "need": case.need["text"]})
+                     "fallback": why or False, "need": case.need["text"]})
     return rows
 
 
@@ -378,11 +379,11 @@ def a_model_answers(ap: argparse.ArgumentParser) -> bool:
         ap.error("--llm needs a model: set AGORA_LLM_PROVIDER=anthropic and put your key into ANTHROPIC_API_KEY, or set AGORA_LLM_BASE_URL (and AGORA_LLM_MODEL), "
                  "or start python -m agora.sim.mock_llm")
 
-    async def silent() -> str:
+    async def silent() -> str | bool:
         client = LLMClient(cfg, timeout=CLAUDE["timeout_s"] if cfg["provider"] == "anthropic" else 60.0)
         try:
             (row,) = await run(1, client=client)
-            return "" if not row["fallback"] else client.trouble or "what it says is no answer to what it is asked"
+            return row["fallback"] and (client.trouble or row["fallback"])
         finally:
             await client.aclose()
     if (why := asyncio.run(silent())):
@@ -413,8 +414,8 @@ def main(argv: list[str] | None = None) -> int:
     results = asyncio.run(go())
     print(table(results))
     for who, rows in results.items():
-        if (lost := sum(r["fallback"] for r in rows)):
-            print(f"\n{who}: for {lost} of these {len(rows)} there was no answer, and the rules decided alone.")
+        if (lost := Counter(r["fallback"] for r in rows if r["fallback"])):
+            print(f"\n{who}: for {lost.total()} of these {len(rows)} there was no answer, and the rules decided alone. Why: " + "; ".join(f"{why} ({n})" for why, n in lost.most_common(3)))
     if args.out:
         with open(args.out, "w", encoding="utf-8") as f:
             json.dump({"cases": args.cases, "seed": args.seed, "hostile": args.hostile, "at_once": args.at_once, "score": {k: score(r) for k, r in results.items()},

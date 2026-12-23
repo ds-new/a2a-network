@@ -6,6 +6,7 @@ documentation of December 2026 says about the requests we make:
 
   https://platform.claude.com/docs/en/api/messages/create          fields, roles
   https://platform.claude.com/docs/en/build-with-claude/structured-outputs/schema-rules     what a schema may contain
+  https://platform.claude.com/docs/en/build-with-claude/structured-outputs/earlier-models   ... and how it is up to Claude 5.5
   https://platform.claude.com/docs/en/build-with-claude/effort     levels
   https://platform.claude.com/docs/en/api/errors                   statuses, headers
 
@@ -95,7 +96,7 @@ def misfit(value: Any, schema: dict, where: str = "answer") -> str | None:
            "number": lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)}
     if kinds and not any(is_[k](value) for k in ([kinds] if isinstance(kinds, str) else kinds)):
         return f"{where} should be {kinds}, and is {json.dumps(value, ensure_ascii=False)[:60]}"
-    if "enum" in schema and value not in schema["enum"]:
+    if "enum" in schema and value not in schema["enum"] and not (isinstance(value, str) and value.lower() in [str(x).lower() for x in schema["enum"]]):     # (up to 5.5: but for capitals)
         return f"{where} should be one of {', '.join(map(str, schema['enum']))}, and is {json.dumps(value, ensure_ascii=False)[:60]}"
     if isinstance(value, dict):
         props = schema.get("properties", {})
