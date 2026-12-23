@@ -100,7 +100,7 @@ def _writable(text: str) -> str:
     return text.encode("utf-8", "replace").decode("utf-8")
 
 
-BEGINNINGS = ("skantapi03", "skantadmin01", "sksvcacct", "skproj", "skorv1")          # of keys, as ``_bare`` writes them: everybody's begin like that
+BEGINNINGS = ("skantapi03", "skantadmin01", "skantoat01", "sksvcacct", "skproj", "skorv1")          # of keys, as ``_bare`` writes them: everybody's begin like that
 
 
 def _bare(x: str) -> str:
@@ -215,7 +215,8 @@ class LLMClient:
         self._own = None
         self.failures, self.resting_until, self.unsure = 0, 0.0, False       # (unsure: it had stopped answering, and since then nobody has had an answer)
         key = _bare(self.cfg["api_key"])         # what gives it away: eight characters of it with a letter and a digit among them, which no word has; or any twelve
-        self._mixed = {p for i in range(len(key) - 7) if re.search("[a-z]", p := key[i:i + 8]) and re.search("[0-9]", p) and not any(p in b for b in BEGINNINGS)}
+        own = next((key[len(b):] for b in BEGINNINGS if key.startswith(b)), key)
+        self._mixed = {p for i in range(len(own) - 7) if re.search("[a-z]", p := own[i:i + 8]) and re.search("[0-9]", p)}
         self._long = {key[i:i + 12] for i in range(len(key) - 11)}
         self.stats: Counter = Counter()      # requests, retries, failed, declined, refused_while_down, prompt_tokens, completion_tokens ...
         self.seconds: list[float] = []       # how long the last answers took
@@ -263,8 +264,8 @@ class LLMClient:
                     wait = got.wait if got.wait is not None else 0.0 if got.there else self.backoff_s * 2 ** attempt * (0.5 + random.random())
                     if attempt < retries and wait:
                         await asyncio.sleep(wait)
-        except TimeoutError:
-            got = Answer(None, f"no answer within {timeout:g} s{f' (before that: {got.why})' if got.why else ''}", there=False)
+        except TimeoutError:         # (if it has answered before, and only not what was asked, it is there)
+            got = Answer(None, f"no answer within {timeout:g} s{f' (before that: {got.why})' if got.why else ''}", there=got.there)
         if got.there:                     # the service is there; it is this question that it has no answer to
             self.failures, self.unsure = 0, False
             self.stats["declined"] += 1

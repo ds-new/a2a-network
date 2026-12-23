@@ -83,15 +83,17 @@ class ProducerRuleBrain:
         for cat in list(scores):
             cap = agent.capabilities[cat]
             if cap["kind"] == PHYSICAL and int(cap.get("min_quantity", 1)) == 1:
-                if agent.unsold_units(cat) >= agent.wanted_units(cat):
+                if agent.unsold_units(cat) >= agent.wanted_units(cat) and agent.wished_for(cat) is None:
                     del scores[cat]
+            elif agent.has_it_all(cat):
+                del scores[cat]
         if scores:
             best = max(scores, key=scores.get)
             d = demand[best]
             info = agent.capabilities[best]["kind"] == INFORMATION
             wholesale = not info and int(agent.capabilities[best].get("min_quantity", 1)) > 1
-            make = scores[best] > 0 and (not wholesale or agent.active_count(best) < 2 or bool(d["intents"])
-                                         or (not unreached[best] and self.rng.random() < 0.5))
+            make = scores[best] > 0 and (not wholesale or agent.wants_another_lot(best)
+                                         or (not unreached[best] and agent.active_count(best) < agent.most_lots and self.rng.random() < 0.5))
             if make:
                 paid = info and (bool(d["intents"]) or self.rng.random() < 0.35)
                 out.append(Decision("produce", best, {"paid": paid},

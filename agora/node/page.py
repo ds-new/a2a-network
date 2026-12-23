@@ -244,15 +244,15 @@ class Page:
                 raise ConfigError(f"body.{name}", f"at most {most} characters")
         price = t.num("price", lo=0.0 if kind == INFORMATION else 0.01, hi=1_000_000.0)
         common = dict(sku=f"{cat}-{os.urandom(4).hex()}", kind=kind, title=title, description=text or title, category=cat, tags=[cat], list_price=round(price, 2))
+        least = t.num("least", price, lo=0.01, hi=price) if price else None          # (nothing said about less: then there is no less)
         if kind == PHYSICAL:
-            least = t.num("least", round(price / 1.1, 2), lo=0.01, hi=price)
             listing = Listing(cost=least / (1 + s.min_margin), least=least, inventory=t.num("pieces", 1, lo=1, hi=1_000_000, integer=True),
                               ship_regions=list(self.node.cfg.sell.regions), **common)
         else:
             content = t.str("content")
             if len(content) > 60_000:
                 raise ConfigError("body.content", "at most 60000 characters")
-            listing = Listing(content=content, teaser=(text or title)[:140] if price else None, **common)
+            listing = Listing(content=content, least=least, teaser=(text or title)[:140] if price else None, **common)
         return await s.put_on_offer(listing, t.str("for", None))
 
 

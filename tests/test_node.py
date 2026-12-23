@@ -229,8 +229,9 @@ def test_object_store_survives_restart(tmp_path):
         with (tmp_path / st.OBJECTS).open("a") as f:
             f.write('"torn')   # a crash mid-line
         fresh = ObjectStore({sv.escrows[0].did})
-        kept, dropped = st.ObjectJournal(tmp_path).replay(fresh)
-        assert kept == 4 and dropped == 1
+        kept, dropped = (journal := st.ObjectJournal(tmp_path)).replay(fresh)
+        assert kept == 4 and dropped == 1 and (tmp_path / st.OBJECTS).read_text().endswith('"torn')      # (as it was, until everything else could be read, too)
+        journal.tidy()
         assert set(fresh.offers) == set(agent.store.offers) and len(fresh.offers) == 2
         assert set(fresh.capability_cards) == set(agent.store.capability_cards)
         assert set(fresh.interest_cards) == set(agent.store.interest_cards)

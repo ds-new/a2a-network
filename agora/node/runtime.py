@@ -57,6 +57,7 @@ from ..mind.trajectory import Trajectories
 from ..protocol.records import sign_instruction
 from ..protocol.schema import INFORMATION, PHYSICAL
 from ..protocol.store import GOSSIP_KINDS
+from ..skills.market import says_more
 from ..skills.wording import ENOUGH_WORDS, asks_more, share_of_words
 from . import store as st
 from .config import Capability, ConfigError, NodeConfig, SellConfig
@@ -129,6 +130,7 @@ def listing_factory(sell: SellConfig, seller: MerchantAgent) -> Callable[[str, b
     caps: dict[str, Capability] = {c.category: c for c in sell.capabilities}
     turn: Counter = Counter()
     seller.makes_to_wish = True
+    seller.makes = {c: [{"title": p.title, "description": p.description, "tags": p.tags} for p in sell.products if p.category == c] for c in caps}
 
     def make(category: str, paid: bool, price: float) -> Listing | None:
         temps = [p for p in sell.products if p.category == category]
@@ -137,8 +139,7 @@ def listing_factory(sell: SellConfig, seller: MerchantAgent) -> Callable[[str, b
             return None   # all there is to read is on offer already: the same text again is no news
         t = min(temps, key=lambda p: (p.title in shelf, turn[category, p.title], temps.index(p)))
         if seller.wish:
-            by_words = {i: share_of_words(seller.wish, category, {"title": p.title, "description": p.description, "tags": p.tags})
-                        for i, p in enumerate(temps)}
+            by_words = {i: share_of_words(seller.wish, category, p) for i, p in enumerate(seller.makes[category])}
             best = max(by_words, key=by_words.get)
             if by_words[best] >= ENOUGH_WORDS:
                 t = temps[best]
@@ -475,6 +476,11 @@ class Node:
         if isinstance(agent, EscrowAgent):
             agent.patience_s = min(25.0, cfg.limits.answer_seconds / 2)      # with a carrier: less than others have with us
             agent.notice_absence()
+        self.journal.tidy()                     # (everything could be read: only now is anything in the directory changed)
+        if b is not None and b.profile.exact_words and cfg.model is None and cfg.principal.mode == "auto":
+            for n in b.profile.open_needs():
+                if n.purpose == "use" and says_more(n):
+                    log.warning("%s: without a model that reads, and with nobody to ask (mode = \"auto\"), %r is bought only from who calls it exactly that", cfg.name, n.text)
         agent.on_stored = self.journal.append   # every object that enters the store is written to disk
         agent.note = self.ahead.append          # and so is every step that must not be lost, before it takes effect
         self.opened = True

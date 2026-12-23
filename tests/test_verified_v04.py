@@ -282,7 +282,7 @@ def test_a_model_cannot_call_a_request_met_that_is_not():
         obs = {"items": [essay, note, report], "now": clock.now()}
         say = lambda it, n: LLMBrain._parse({"action": "accept", "target": it.offer_id, "args": {"need": n}})  # noqa: E731
         out = await alice.validate_decisions([say(essay, need.need_id), say(note, reading.need_id), say(report, reading.need_id)], obs)
-        assert [d.args.get("need") for d in out] == [None, reading.need_id, None]      # shown all the same; only one of them closes a request
+        assert [(d.args.get("need"), d.args.get("near")) for d in out] == [(None, None), (reading.need_id, False), (reading.need_id, True)]      # shown all the same; only one of them closes a request, and one would if they bought it
     run(scenario)
 
 

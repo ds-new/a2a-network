@@ -155,7 +155,8 @@ def test_an_order_for_an_input_follows_the_settings_when_they_change():
         need = maker.request_input(RAW)
         assert need.text == "green coffee beans wholesale"
         del maker.inputs_cfg[RAW]["text"]
-        assert maker.request_input(RAW) is need and need.text == RAW
+        now = maker.request_input(RAW)
+        assert now is not need and now.text == RAW and not need.is_open() and maker.request_input(RAW) is now
     run(scenario)
 
 

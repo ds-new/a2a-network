@@ -333,7 +333,7 @@ def test_the_log_numbers_its_entries_and_survives_a_torn_line(tmp_path):
     finally:
         os.write = real
     again.append("f", {})
-    assert [(e["n"], e["op"]) for e in again.entries(0)] == [(4, "d"), (5, "f")]
+    assert [(e["n"], e["op"]) for e in again.entries(3)] == [(4, "d"), (5, "f")]
     again.close()
 
 

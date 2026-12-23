@@ -92,11 +92,11 @@ config error: input[0].category: 'raw:tea' is not an input of any capability
 
 **[buy.social]**：写了才交友，不写就谁也不找、谁也不答。`adult = true`（必须）、`seeking`（friends / activity-partner / professional / language-exchange）、`languages`、`about`、`tags`、`contact`（只在两边都点头之后加密交给对方）。
 
-**[[input]]**（既买又卖的）：`category`、`kind`、`lot`、`reorder_point`、`text`、`max_price`、`opening_stock`。`text` 不写，就是这个品类里哪家的都行；写了，没有大模型的节点只向名字和它一个字符都不差的那一样自动补货，别的拿给你看。
+**[[input]]**（既买又卖的）：`category`、`kind`、`lot`、`reorder_point`、`text`、`max_price`、`opening_stock`。`text` 不写，就是这个品类里哪家的都行；写了，没有大模型的节点只向名字和它一个字符都不差的那一样自动补货，别的拿给你看。原料涨价时跟着涨，最多到 `input_price` 的两倍；想定得更低，写 `max_price`。
 
 **[principal]**：`mode`（auto / human）、`confirm_within_hours`（48，最多 71：再晚卖家就能申领了）、`rating`、`like_threshold`（auto 用）。
 
-**[model]**：一个替你读的语言模型。你要的是「电磁炉能用的平底锅，不要特氟龙」，它去读每一份报价，看哪一份是；你在卖东西的话，它也替你看别人要的是不是你有的。价格上限、信不信得过、买不买，还是代码管。不写这一节，智能体只看字面：它挑出最像的给你看，自己不下单，除非你写的就是品类的名字，或者和东西的名字一个字符都不差。
+**[model]**：一个替你读的语言模型。你要的是「电磁炉能用的平底锅，不要特氟龙」，它去读每一份报价，看哪一份是；你在卖东西的话，它也替你看别人要的是不是你有的。价格上限、信不信得过、买不买，还是代码管。不写这一节，智能体只看字面：它挑出最像的给你看，自己不下单，除非你写的就是品类的名字，或者和东西的名字一个字符都不差。没有模型，又没有人可问（`mode = "auto"`），别的需求就一直开着；启动时日志里会说是哪几条。
 
 用 Claude，先把 API key 放进环境变量 `ANTHROPIC_API_KEY`，再写两行：
 
@@ -114,7 +114,8 @@ provider = "anthropic"        # 用 claude-sonnet-5-5；要换别的就再写一
 | json | Claude 是 schema | 让服务器保证回答的格式：schema / object / off |
 | calls_per_day | 200 | 一天最多问几次，买和卖合起来算。均着用：一开始可以用四分之一，其余的随时间放出来，等着的一起读。所以没有人能靠不停地送新东西把它在中午之前用光 |
 | max_items | 24 | 一次最多给它看几份 |
-| timeout_s | 60，Claude 120 | 等多久 |
+| concurrency | 4 | 同时最多问几个 |
+| timeout_s | 60，Claude 120 | 一个问题最多等多久，重试几次都算在里面；`concurrency` 个位置都占着时，排队的时间不算 |
 | record | false | 把它看到什么、说了什么、后来怎样写进 `trajectories.jsonl` |
 | looks_on | false | 只旁观：照样问它、记下来，但照规则办。想先看看它靠不靠得住，用这个（要同时开 record） |
 | decides | false | 买不买、给你看什么也由它定（仍在代码允许的范围内）。问的次数约是只读的八倍，测下来没有更好 |
@@ -142,6 +143,10 @@ provider = "anthropic"        # 用 claude-sonnet-5-5；要换别的就再写一
 ## 5. 被杀、断网、磁盘满：账要对得上
 
 **读不回来就不启动，也不动磁盘上的东西。** 状态目录里有读不懂的内容，节点报错退出，说明是哪里，原样留着；老版本写的、新版本不认识的字段跳过去。（问别人要来的商品，在写下快照之前被杀，重启后会再问一次。）
+
+`ahead.jsonl` 里只有没写完的最后一行会自动去掉：写它的时候就被杀了，外面还没有人听说过它。别的行坏了或者少了一行，说的是已经发生的事（钱付出去了，货发走了），节点停下来等人处理：先把整个目录拷一份，再换回好的备份；没有备份，又认了这笔损失，就把报错里那一行和它后面的都删掉。银行和托管不要这样做，删了账就对不上。
+
+**换新版本、退回旧版本。** v0.4 的目录，这一版直接接着用；这一版写过的目录，v0.4 也读得懂，不认识的内容放在旁边。换之前把目录拷一份总是对的：退回去之后，只有这一版才有的东西（只给一个人的价、读过的结果）就没有了。
 
 **先写下来，再去做，最后才回答。** 动账、接单、发货、付款，每一步先追加进 `ahead.jsonl`（银行和托管还要等磁盘确认），再改内存，再告诉对方。写不下来就当没发生，拒绝这次请求；磁盘满了节点不退出，腾出空间接着跑。为什么这样就够、断在中间怎么接上，见 `docs/ARCHITECTURE.md` 第 14 节。
 
@@ -206,7 +211,7 @@ curl -s -H "Authorization: Bearer $TOKEN" $LOCAL/local/need \
 | `POST /local/complain` | 事后发现不对，记到卖家的记录上 |
 | `POST /local/taste`、`/local/unblock` | 改口味、放回来 |
 | `POST /local/person`、`/local/invite`、`/local/join` | 交友：见或不见、拉黑，发邀请、用邀请 |
-| `POST /local/offer` | 卖方按模板再上一批：`{category}`。写上 `title`、`price`（可以再写 `description`、`pieces`、`least` 最低多少肯卖；文章写 `content`），就是上架一样配置里没有的东西；`for` 写一条求购的编号，做好了马上告诉那个人 |
+| `POST /local/offer` | 卖方按模板再上一批：`{category}`。写上 `title`、`price`（可以再写 `description`、`pieces`；文章写 `content`），就是上架一样配置里没有的东西。`least` 是最低多少肯卖，不写就按 `price`，不还价；`for` 写一条求购的编号，做好了马上告诉那个人，他出不起 `price` 而你肯再低的，就给他一个只给他的价 |
 
 ## 8. 本地网络
 

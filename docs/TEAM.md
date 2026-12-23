@@ -115,7 +115,7 @@
 | 第七次独立验收 | agora-verifier，又一个新的 | 只查第六次之后的修复：12 个问题，2 个严重，`docs/reports/v0.5-verification-7.md` | 全部处理了；两个严重的都是上一次的修复带进来的 |
 | 第八次独立验收 | agora-verifier，又一个新的 | 只查第七次之后的修复：16 个问题，2 个严重，`docs/reports/v0.5-verification-8.md` | 全部处理了；停掉已经在跑的正式实验，重新冻结 |
 | 第九次独立验收 | agora-verifier，又一个新的 | 只查第八次之后的修复：13 个问题，1 个严重（一直都在：启动失败会清空账本），`docs/reports/v0.5-verification-9.md` | 全部处理了；实验又重新开始 |
-@@TENTH@@
+| 第十次独立验收 | agora-verifier，又一个新的 | 查第九次之后的修复，和前九次都没有走到的地方：14 个问题，3 个严重，都在没有人走到过的地方，`docs/reports/v0.5-verification-10.md` | 全部处理了；对照实验不受影响，每组各取一个种子核对过 |
 | 结果 | 负责人 | @@EXPERIMENTS@@ | README |
 
 学到的几点：

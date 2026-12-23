@@ -10,7 +10,7 @@ reacts to what the agent shows. Stated dislikes are never overridden by learning
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 
 from .. import clock, ids
 from ..crypto import KeyPair
@@ -37,6 +37,10 @@ class Need:
     purpose: str = "use"            # "use" | "input" (feeds the agent's own production) | "sample" (to test and report on)
     asked_reviewers: bool = False   # evidence has been asked for once
     found: dict = field(default_factory=dict)    # what a model that reads made of the offers it was shown last: how many, how many are it, why
+
+    def written(self) -> dict:
+        """As a node writes it down: without what is found out again with the next round, and what v0.4 would stop at."""
+        return {k: v for k, v in asdict(self).items() if k != "found"}
 
     def is_open(self, now: float | None = None) -> bool:
         now = clock.now() if now is None else now

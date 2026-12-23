@@ -28,7 +28,7 @@ import hashlib
 import json
 import math
 from collections import Counter, OrderedDict, defaultdict, deque
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import dataclass, field, replace
 from typing import NamedTuple, Protocol
 
 import numpy as np
@@ -1332,10 +1332,13 @@ class ConsumerAgent(AgoraAgent):
                     if obs.get("browse", 1) <= 0 or self.finds_left(it.producer) <= 0 or (strange and self.strangers_left(1, found=True) <= 0):
                         continue
                     obs["browse"] = obs.get("browse", 1) - 1
-                if "need" in d.args:      # "and this is what they asked for" closes the request: only if it is, and is free
-                    n, it = needs.get(d.args["need"]), by_id[d.target]
-                    if n is None or it.offer["price"]["amount"] > 0 or need_fit(self, it, n) < NEED_FIT_MIN:
-                        del d.args["need"]
+                # which request is it shown for, whether the model says so or not? If they buy it, or say that this is it, they have what they asked for, and nobody
+                # goes on looking. Without a word from them it closes the request only if it is just that, and is free
+                it, said = by_id[d.target], needs.get(d.args.pop("need", None))
+                fit, n = max(((need_fit(self, it, n), n) for n in ([said] if said is not None else needs.values())), key=lambda x: x[0], default=(0.0, None))
+                if fit > 0.25:
+                    d.args["need"] = n.need_id
+                    d.args["near"] = fit < NEED_FIT_MIN or it.offer["price"]["amount"] > 0
             if d.action == "buy":  # the model may only buy for an open need, of the right kind, near its price
                 n, it = needs.get(d.args.get("need")), by_id[d.target]
                 if (n is None or it.offer["kind"] != n.kind or it.offer["category"] != n.category
@@ -1508,7 +1511,7 @@ class ConsumerAgent(AgoraAgent):
             order["ctx"] = {"need": need.need_id, "why": "need", "purpose": need.purpose, "via": order["source"]}
         # (with the need itself: it may be younger than the last snapshot)
         self.note("order", {"id": eid, "set": {k: v for k, v in order.items() if k != "busy"},
-                            "need": asdict(need) if need is not None else None})
+                            "need": need.written() if need is not None else None})
         self.open_orders[eid] = order
         if need is not None:
             need.status = "pending"

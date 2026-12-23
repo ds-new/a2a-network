@@ -28,7 +28,6 @@ import os
 import secrets
 import tempfile
 from collections import Counter, defaultdict
-from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -225,14 +224,15 @@ class ObjectJournal:
     def __init__(self, state_dir: Path):
         self.path = ensure_dir(state_dir) / OBJECTS
         self._f = None
+        self._kept: list[str] | None = None
         self.lines = self.chars = 0
 
     def replay(self, store, asked: dict[str, list] | None = None) -> tuple[int, int]:
         """Re-add every saved token through ``store.add`` (signatures are verified again). ``asked``: which of them are kept because the
         agent had asked for them, as the store said when the node was last written down (``ObjectStore.asked_for``).
 
-        Returns (accepted, dropped). The file is then rewritten with the accepted tokens only, so it
-        does not keep garbage that would be rejected at every start."""
+        Returns (accepted, dropped). The file stays as it is until ``tidy``."""
+        self._kept = None
         if not self.path.exists():
             return 0, 0
         kept: list[str] = []
@@ -256,9 +256,15 @@ class ObjectJournal:
                     kept.append(tok)
                 else:
                     dropped += 1
-        atomic_write(self.path, "".join(json.dumps(t) + "\n" for t in kept))
+        self._kept = kept
         self.lines, self.chars = len(kept), sum(map(len, kept))
         return len(kept), dropped
+
+    def tidy(self) -> None:
+        """Write the file again with what was accepted, so that it does not keep garbage that would be rejected at every start."""
+        if self._kept is not None:
+            atomic_write(self.path, "".join(json.dumps(t) + "\n" for t in self._kept))
+            self._kept = None
 
     def compact_if_large(self, store, slack: int = 5_000, slack_chars: int = 32_000_000) -> bool:
         """Rewrite the file with what the store still holds, once most of it is about things that are gone."""
@@ -321,26 +327,31 @@ class WriteAhead:
 
     def entries(self, after: int) -> list[dict]:
         """What is in the log beyond entry ``after``. A last line that was not finished (the process died while
-        writing it) is cut off: nobody outside had been told of that one."""
-        out, good = [], 0
+        writing it) is cut off: nobody outside had been told of that one.
+
+        Any other line was finished, and what it says has happened: money has moved, an order has been paid. If one of them cannot be read, or is
+        missing, it is not for a program to go on as if it had not: raises ValueError, and the log stays as it is."""
+        out, good, last = [], 0, after
         with open(self.path, "rb") as f:
-            for line in f:
+            for at, line in enumerate(f, 1):
+                if not line.endswith(b"\n"):
+                    break
                 try:
                     e = json.loads(line)
                     n = int(e["n"])
-                    if not line.endswith(b"\n"):
-                        break
-                except (ValueError, KeyError, TypeError):
-                    break
-                good += len(line)
-                self.seq = max(self.seq, n)
+                except (ValueError, KeyError, TypeError, RecursionError):
+                    raise ValueError(f"line {at} of {self.path.name} is damaged, and what it says has happened") from None
                 if n > after:
+                    if n != last + 1:
+                        raise ValueError(f"line {at} of {self.path.name} should be entry {last + 1} and is entry {n}: something that has happened is missing")
+                    last = n
                     out.append(e)
+                good += len(line)
         if good < self._size:
-            log.warning("%s: %d bytes at the end could not be read and were cut off", self.path, self._size - good)
+            log.warning("%s: %d bytes at the end, a line that was not finished, were cut off", self.path, self._size - good)
             os.ftruncate(self._fd, good)
             self._size = good
-        self.seq = max(self.seq, after)
+        self.seq = last
         self.pending = len(out)
         return out
 
@@ -370,7 +381,7 @@ def _counter_dict(c) -> dict:
 def snapshot_buyer(b) -> dict:
     prof = b.profile
     return {
-        "needs": [asdict(n) for n in prof.needs],
+        "needs": [n.written() for n in prof.needs],
         "likes": dict(prof.likes),
         "evidence": {k: list(v) for k, v in prof.evidence.items()},
         "decided": list(b.memory.decided), "bought": list(b.memory.bought), "unsafe": list(b.memory.unsafe),      # (oldest first)
@@ -521,7 +532,8 @@ def snapshot_seller(m) -> dict:
     return {
         "stock": _counter_dict(m.stock), "input_cost": dict(m.input_cost), "price_factor": dict(m.price_factor),
         "batches": _counter_dict(m.batches), "sold_units": _counter_dict(m.sold_units), "selling_since": dict(m.selling_since),
-        "listings": {sku: asdict(lst) for sku, lst in m.listings.items()}, "consumer_stats": [[*k, _counter_dict(v)] for k, v in m.consumer_stats.items()],
+        "listings": {sku: lst.written() for sku, lst in m.listings.items()}, "least": {sku: lst.least for sku, lst in m.listings.items() if lst.least is not None},
+        "consumer_stats": [[*k, _counter_dict(v)] for k, v in m.consumer_stats.items()],
         "crowded": {d: list(x) for d, x in m.crowded.items()}, "tick_no": m.tick_no,
         "feedback_from": sorted([list(x) for x in m._feedback_from]), "last_markdown": dict(m.last_markdown),
         "subscriber_cards": dict(m.subscriber_cards),
@@ -553,7 +565,7 @@ def restore_seller(m, s: dict) -> None:
     offers = s.get("offers", {})
     m.sku_of_offer.update(s.get("sku_of_offer", {}))
     for sku, d in s.get("listings", {}).items():
-        m.listings[sku] = _made(Listing, d)
+        m.listings[sku] = _made(Listing, {**d, "least": s.get("least", {}).get(sku)})
         tok = offers.get(sku)
         if tok:   # our own signature: its payload is what we signed (ObjectStore re-verified it at replay)
             payload = jws_decode_unverified(tok)[1]
@@ -587,7 +599,7 @@ def seller_catches_up(m, e: dict) -> None:
 
     if e["op"] == "published":
         sku, payload = e["listing"]["sku"], jws_decode_unverified(e["offer"])[1]
-        m.listings[sku] = _made(Listing, e["listing"])
+        m.listings[sku] = _made(Listing, {**e["listing"], "least": e.get("least")})
         m.offer_of_sku[sku] = (e["offer"], payload)
         m.sku_of_offer[payload["offerId"]] = sku
         m.stock.clear()
