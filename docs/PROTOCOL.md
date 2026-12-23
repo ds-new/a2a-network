@@ -78,6 +78,8 @@
 - 收到时：`for` 不是自己的、没附公开的、公开的那张不是同一件货，都不收；不比公开价低的，当「已经知道」退回。
 - 之后：别人用不了（询价时按请求的签名人核对）；它不进任何智能体的对象库，也不经 gossip 转交；转发给朋友的是公开的那张。公开价后来降到它以下，就按公开价。
 
+**不自己找的人除外。** 兴趣卡上写着 `looks: false` 的，是说他的智能体不会自己去找：公开的东西对他也是新的，卖方照样拿来，规矩和别的上门一样。没有写就是会自己找。人把 `browse` 关掉，他的卡上就有这一项；企业不逛，但缺什么会自己去买，所以不写。
+
 同一件货一天最多上门一次（对方在求购的除外）。对方说过「太贵」的，一周之内不再拿同样贵的来：降到那个价的 95% 以下，或者对方的新卡把上限提到了这个价以上，才再来（按「实体或信息 + 品类」记）。前 6 次「太贵」不算卖方的过失，再往后就算，贵到进不了门的也一样计数。
 
 ### 2.3 查询
@@ -186,7 +188,7 @@
 |---|---|---|
 | `agora.offer+jws` | `producer` | `offerId`, `kind`(physical/information), `title`, `description`, `category`, `tags`, `price{amount,currency}`, `referral{bps,maxDepth}`, `createdAt`, `expiresAt`, `sku?`；实体另有 `inventory`, `shipping{regions,days}`；信息另有 `license`，免费带 `content`，付费带 `contentHash` 和 `teaser`。可选：`for`、`insteadOf`（只给一个人的价，见 2.2）、`minQuantity`（起订量）、`trade`（别人生产用的投入，不给最终用户看）、`about{producer, category, score, offerId?, settlement?}`（这是一篇评测，见第 8 节） |
 | `agora.capability+jws` | `agent` | `capId`, `agentUrl`, `categories{品类: {kind, priceFrom, leadDays, madeToOrder, minQuantity, advises?, trade?}}`, `regions[]`, `issuedAt`, `expiresAt`（默认 72 小时，最长 7 天），最多 12 个品类。供给卡：我能供应什么 |
-| `agora.interest+jws` | `agent` | `cardId`, `agentUrl`, `kinds[]`, `categories{品类: 权重}`, `avoid[]`, `priceMax{品类: 价格}`, `maxPerDay`, `maxQuantity`, `trade`, `region`, `disclosure`, `for?`（开给谁；`public` 的卡没有这一项）, `issuedAt`, `expiresAt`（默认 72 小时）。兴趣卡：我愿意收什么 |
+| `agora.interest+jws` | `agent` | `cardId`, `agentUrl`, `kinds[]`, `categories{品类: 权重}`, `avoid[]`, `priceMax{品类: 价格}`, `maxPerDay`, `maxQuantity`, `trade`, `region`, `disclosure`, `for?`（开给谁；`public` 的卡没有这一项）, `looks?`（只有不自己找的写，值是 `false`）, `issuedAt`, `expiresAt`（默认 72 小时）。兴趣卡：我愿意收什么 |
 | `agora.intent+jws` | `consumer` | `intentId`, `consumerUrl`, `text`, `kind`, `category`, `maxPrice`, `quantity`, `region`, `trade`, `expiresAt` |
 | `agora.endorsement+jws` | `endorser` | `endorsementId`, `offerId`, 根节点带 `offer`(令牌)，非根节点带 `parent`(上级背书令牌), `comment?` |
 | `agora.feedback+jws` | `from` | `to`, `offerId`, `decision`(accept/reject/purchased), `reasons[]`（第 5 节）, `at`；卖方只计入自己推过或答复过这张 Offer 的智能体发来的，同一智能体对同一张 Offer 的同一种 `decision` 只计一次 |
@@ -371,7 +373,7 @@ v0.5 的节点和 v0.4 的能互通：
 |---|---|
 | gossip 用 `sieve`、`packed` | v0.4 的节点不认识 `sieve`，会以为对方什么都没有，于是多送；它发来的 `have`、`objects` 照样看得懂。应当两边都升级 |
 | 只给一个人的价（`for`、`public`） | v0.4 的买方不认识 `for`：照样能按这个价买，但会把这张 Offer 收进对象库再转交。拿到的人用不了，v0.5 的节点也不再转 |
-| 卖方不再拿公开的 Offer 上门 | v0.4 的卖方还会来，照旧按依据和注意力处理 |
+| 卖方不再拿公开的 Offer 上门，除非对方的卡上写着 `looks: false` | v0.4 的卖方还会来，照旧按依据和注意力处理；v0.4 的卡上没有这一项，当作会自己找；v0.4 的节点读得懂带这一项的卡 |
 
 和 v0.3 不兼容：
 

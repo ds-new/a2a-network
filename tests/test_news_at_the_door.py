@@ -14,7 +14,7 @@ from agora import clock
 from agora.agents.merchant import Listing
 from agora.crypto import SignatureError
 from agora.mind.producer_brain import ProducerRuleBrain
-from agora.protocol.schema import INFORMATION, PHYSICAL, ProtocolError, make_offer, verify_offer
+from agora.protocol.schema import INFORMATION, PHYSICAL, ProtocolError, make_offer, verify_interest_card, verify_offer
 from agora.protocol.store import ObjectStore
 from agora.ranking.pipeline import Candidate
 
@@ -39,7 +39,7 @@ def essay(price=6.0, sku="e1", category="travel"):
 
 async def at_the_door(w, *, most=40.0, price=45.0, cost=15.0, like="coffee", listing=None, **kw):
     """A shop, and somebody whose card says what is the most they would pay. Neither finds the other by itself."""
-    shop, alice = shop_of(w), w.person("alice", [like], funds=300.0, browse=False)
+    shop, alice = shop_of(w), w.person("alice", [like], funds=300.0)
     alice.profile.price_max, alice.profile.info_price_max = {"coffee": most}, most
     shop.capabilities.setdefault(like, {"kind": INFORMATION, "unit_cost": 0.0, "base_price": price})
     await w.up()
@@ -47,6 +47,32 @@ async def at_the_door(w, *, most=40.0, price=45.0, cost=15.0, like="coffee", lis
     await shop.publish(listing or beans(price, cost))
     shop.make_listing = None
     return shop, alice
+
+
+# ------------------------------------------------------------------------------------------------ to whom
+
+
+def test_what_everybody_can_have_is_news_to_those_who_do_not_look():
+    """Without this, nobody came to them any more: the other half of the first principle, and half as many of their wishes were met."""
+    async def scenario(w):
+        shop, looks, waits, never = shop_of(w), w.person("looks", ["coffee"]), w.person("waits", ["coffee"], browse=False), w.person("never", ["coffee"])
+        never.brain.pull = False
+        firm = w.person("firm", ["coffee"], browse=False, trade=True)           # (goes and gets what it runs out of, and has no use for anything else)
+        people = [looks, waits, never, firm]
+        await w.up()
+        cards = [await p.share_card() for p in people]
+        assert [verify_interest_card(c).get("looks") for c in cards] == [None, False, False, None]
+        await shop.ingest(cards)
+        await shop.publish(beans(25.0))
+        shop.make_listing = None
+        for _ in range(3):                                                         # (once, and not again every day)
+            await shop.step()
+            clock.get_clock().advance(DAY)
+            await shop.ingest([await p.share_card() for p in people])
+        assert [[c.offer["price"]["amount"] for c in p.queue] for p in people] == [[], [25.0], [25.0], []]
+        assert shop.count("proposals") == 2 and shop.count("private_prices") == 0
+        assert [s["offerId"] for s in (await waits.step())["shown"]] == [shop.active_offer_tokens()[0][1]["offerId"]]
+    run(scenario)
 
 
 # ------------------------------------------------------------------------------------------------ when, and at what price

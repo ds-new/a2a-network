@@ -516,9 +516,10 @@ def checkout_hash(token: str) -> str:
 def make_interest_card(key: KeyPair, *, agent_url: str, kinds: list[str], categories: dict[str, float],
                        avoid: list[str], price_max: dict[str, float], max_per_day: int, region: str | None,
                        disclosure: str = "public", ttl_hours: float = 72.0, max_quantity: int = 2,
-                       trade: bool = False, info_price_max: float | None = None, for_did: str | None = None) -> str:
+                       trade: bool = False, info_price_max: float | None = None, for_did: str | None = None, looks: bool = True) -> str:
     """``for_did``: a card that is not public is made out to the one agent it is given to. Nobody else can use it,
-    and nobody can be approached on the strength of a card that somebody passed on."""
+    and nobody can be approached on the strength of a card that somebody passed on. ``looks``: False if this agent does not look
+    for things by itself; then what everybody can have is news to it, and worth a call."""
     if disclosure not in DISCLOSURE:
         raise ProtocolError(f"unknown disclosure {disclosure!r}")
     t = clock.now()
@@ -533,6 +534,8 @@ def make_interest_card(key: KeyPair, *, agent_url: str, kinds: list[str], catego
         payload["infoPriceMax"] = round(float(info_price_max), 2)
     if for_did is not None and disclosure != "public":
         payload["for"] = for_did
+    if not looks:
+        payload["looks"] = False
     return make_signed("interest", payload, key, "cardId")
 
 
@@ -557,6 +560,7 @@ def verify_interest_card(token: str) -> dict:
         and is_count(p["maxPerDay"], 0) and p["disclosure"] in DISCLOSURE and is_count(p.get("maxQuantity", 1))
         and (p.get("region") is None or is_text(p["region"], 80))
         and (p.get("infoPriceMax") is None or is_amount(p["infoPriceMax"])) and (p.get("for") is None or is_did(p["for"]))
+        and p.get("looks") in (None, True, False)
         and _validity_ok(p, "issuedAt", "expiresAt", "interest")))
     return p
 

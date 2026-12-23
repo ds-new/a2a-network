@@ -649,7 +649,7 @@ class ConsumerAgent(AgoraAgent):
         """Our interest card, for one other agent to use. A public one is the same for everybody. Any other is made out to
         the agent that gets it (a seller we follow, a friend's agent, so that it knows what to pass on to us): nobody
         else can use it. None for a private principal."""
-        return self.profile.interest_card(self.key, self.rpc_url, for_did=did)
+        return self.profile.interest_card(self.key, self.rpc_url, for_did=did, pull=getattr(self.brain, "pull", True))
 
     def new_friend(self, did: str, url: str, card=None, code: str | None = None) -> None:
         self.note("friend", {"did": did, "url": url, "code": code})

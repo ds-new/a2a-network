@@ -482,7 +482,7 @@ async def demand_scan(agent) -> dict[str, dict]:
                 out[cat]["audience"][did] = {"url": card["agentUrl"], "weight": w,
                                              "priceMax": {k: card_price_cap(card, k, cat) for k in (PHYSICAL, INFORMATION)},
                                              "maxPerDay": card["maxPerDay"], "region": card.get("region"),
-                                             "source": "subscriber" if did in agent.subscribers else "card"}
+                                             "source": "subscriber" if did in agent.subscribers else "card", **({"waits": True} if card.get("looks") is False else {})}
     for _, it in agent.store.intents.values():
         cap = agent.capabilities.get(it["category"])
         if (cap and it["expiresAt"] >= now and cap["kind"] == it["kind"] and agent.may_answer(it["intentId"])

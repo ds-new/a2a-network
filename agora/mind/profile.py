@@ -147,7 +147,9 @@ class UserProfile:
             return {c: round(w, 1) for c, w in ranked[:4]}
         return {c: round(w, 2) for c, w in ranked[:8]}
 
-    def interest_card(self, key: KeyPair, agent_url: str, for_did: str | None = None) -> str | None:
+    def interest_card(self, key: KeyPair, agent_url: str, for_did: str | None = None, pull: bool = True) -> str | None:
+        """``pull``: does the agent go and get what is asked for? (It always does, but in a comparison.) A person's agent also looks around for what may please,
+        unless it is told not to; a business has no use for that, and goes and gets what it runs out of."""
         if self.disclosure == "private":
             return None
         cats = self.card_categories()
@@ -156,7 +158,7 @@ class UserProfile:
                                   price_max={c: self.price_ceiling(PHYSICAL, c) for c in cats},
                                   max_per_day=self.max_per_producer_per_day, region=self.region,
                                   disclosure=self.disclosure, max_quantity=self.max_quantity, trade=self.trade,
-                                  info_price_max=self.info_price_max, for_did=for_did)
+                                  info_price_max=self.info_price_max, for_did=for_did, looks=pull and (self.browse or self.trade))
 
     # ------------------------------------------------------------ from words
     @classmethod

@@ -129,8 +129,8 @@ class ProducerRuleBrain:
                     price = agent.price_for_request(agent.store.intents[a["intentId"]][1], offer)
                 else:
                     price = agent.private_price(offer, (a.get("priceMax") or {}).get(offer["kind"]))
-                if self.news_only and a["source"] != "intent" and price == offer["price"]["amount"]:
-                    continue           # their agent has it from the network, or can look it up: that is no reason to ring the bell
+                if self.news_only and a["source"] != "intent" and price == offer["price"]["amount"] and not a.get("waits"):
+                    continue           # their agent has it from the network, or can look it up: that is no reason to ring the bell. (Unless it does not look: then it is news)
                 if a["source"] != "intent" and (agent.leave_alone(did) or agent.sent_lately(did, offer) or agent.too_much_for(did, offer, price)):
                     continue
                 st = agent.consumer_stats[(did, cat)] if self.learn else {"accept": 0, "reject": 0}
