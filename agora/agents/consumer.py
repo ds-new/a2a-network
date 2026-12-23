@@ -762,7 +762,7 @@ class ConsumerAgent(AgoraAgent):
 
     async def publish_intent(self, need) -> str:
         token = make_intent(self.key, consumer_url=self.rpc_url, text=need.text, kind=need.kind,
-                            category=need.category, max_price=need.max_price, quantity=need.quantity,
+                            category=need.category, max_price=need.says, quantity=need.quantity,
                             region=self.profile.region, trade=need.purpose == "input" or self.profile.trade)
         need.intent_token = token
         await self.ingest([token])

@@ -37,6 +37,12 @@ class Need:
     purpose: str = "use"            # "use" | "input" (feeds the agent's own production) | "sample" (to test and report on)
     asked_reviewers: bool = False   # evidence has been asked for once
     found: dict = field(default_factory=dict)    # what a model that reads made of the offers it was shown last: how many, how many are it, why
+    told: float | None = None       # the limit that others hear, where the real one would tell them more than what we would pay (see ProsumerAgent.request_input)
+
+    @property
+    def says(self) -> float:
+        """The limit as others hear it."""
+        return self.max_price if self.told is None else self.told
 
     def is_open(self, now: float | None = None) -> bool:
         now = clock.now() if now is None else now
@@ -46,7 +52,7 @@ class Need:
 
     def brief(self) -> dict:
         out = {"id": self.need_id, "text": self.text, "kind": self.kind, "category": self.category,
-               "maxPrice": self.max_price, "attempts": self.attempts}
+               "maxPrice": self.says, "attempts": self.attempts}
         if self.quantity != 1:
             out["quantity"] = self.quantity
         if self.only_producer:

@@ -167,7 +167,7 @@ def test_strangers_who_invent_requests_use_up_half_of_the_days_questions_at_most
             others.append(len(m.asked))
             assert reader.counts and reader._calls[1] == len(m.asked)
             clock.get_clock().advance(1800)
-        assert [others[i] for i in (0, 1, 23, 47)] == [1, 2, 5, 8], others                                     # half of what there is by then, at any time of the day
+        assert [others[i] for i in (0, 1, 23, 47)] == [1, 2, 4, 7], others                                     # half of what there is by then, at any time of the day
         assert any(r["asks"] == "jasmine pearls" for r in m.asked[at]["requests"]) and len(m.asked[at]["requests"]) == 12
         assert (it["intentId"], wording(shop.active_offer_tokens()[-1][1])) in shop.answers
     run(scenario)

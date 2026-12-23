@@ -463,7 +463,7 @@ class ObjectStore:
 
     def _keep_within_limits(self, newest: Parsed) -> None:
         n, most = self._by_author[newest.by], self.per_author[newest.kind]
-        if n > most and newest.author != self.owner and (n > 10 * most or not self.known(newest.author)):
+        if n > most and newest.author != self.owner and n > (most := 10 * most if self.known(newest.author) else most):
             # (what was asked for does not count, and has a limit of its own: a shop that has forty things can have the one we want)
             for _ in range(n - most - sum(1 for _, o in self._asked.values() if o.by == newest.by)):
                 oldest = (min((o for k in self.offers_by_producer[newest.author] if (o := self._objects[("offer", k)]).gid not in self._asked), key=lambda o: o.issued)

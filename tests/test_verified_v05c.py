@@ -25,7 +25,7 @@ from agora.mind.trajectory import Trajectories
 from agora.protocol import packing
 from agora.protocol.packing import Known, sieve, unpack
 from agora.protocol.records import sign_instruction, verify_instruction
-from agora.protocol.schema import INFORMATION, PHYSICAL, TYP, make_endorsement, make_intent, make_offer, verify_capability_card, verify_interest_card
+from agora.protocol.schema import INFORMATION, PHYSICAL, TYP, make_endorsement, make_intent, make_offer, verify_capability_card, verify_intent, verify_interest_card
 from agora.protocol.store import KEEPS_ASKED_S, PER_AUTHOR, ObjectStore, lot_of
 from agora.ranking import retrieval
 
@@ -241,11 +241,16 @@ def test_what_a_seller_publishes_does_not_say_what_it_costs():
 def test_what_a_maker_asks_for_does_not_say_what_its_work_costs():
     async def scenario(w):
         roaster = w.maker("roaster", stock=0)
+        await w.up()
         s = roaster.seller
-        most = roaster._input_price_limit(RAW)
-        exact = s.price_for("coffee") / (1 + s.min_margin) - s.capabilities["coffee"]["unit_cost"]
-        assert 0.94 * exact - 0.01 <= most < exact - 0.005
-        assert s.nobody_knows("inputs of coffee") != s.nobody_knows("coffee")                          # (the same one twice would be one unknown in two equations)
+        exact = round(s.price_for("coffee") / (1 + s.min_margin) - s.capabilities["coffee"]["unit_cost"], 2)
+        need = roaster.request_input(RAW)
+        assert need.max_price == exact and 0.94 * exact - 0.01 <= need.brief()["maxPrice"] < exact
+        it = verify_intent(await roaster.buyer.publish_intent(need))
+        assert it["maxPrice"] == need.brief()["maxPrice"] == need.says
+        assert s.nobody_knows(f"inputs: {RAW}") != s.nobody_knows("coffee")                            # (the same one twice would be one unknown in two equations)
+        mine = roaster.buyer.profile.add_need(text="a mug", kind=PHYSICAL, category="home", max_price=9.0)
+        assert mine.brief()["maxPrice"] == 9.0                                                         # (a person's limit says nothing but itself)
     run(scenario)
 
 
