@@ -1,6 +1,6 @@
-# Agora 协议参考（v0.4）
+# Agora 协议参考（v0.5）
 
-这份文档写的是**现在的**协议。每一版改了什么，见 `CHANGELOG.md`；和 v0.3 不兼容的地方集中在第 9 节。
+这份文档写的是**现在的**协议。每一版改了什么，见 `CHANGELOG.md`；和 v0.4、v0.3 不同的地方集中在第 9 节。
 
 ## 1. A2A v1.0 绑定
 
@@ -41,16 +41,16 @@
 | type | 发给 | 主要字段 | 返回 |
 |---|---|---|---|
 | `agora.hello` | 任意 | `from`, `base`, `want{topics, kinds}`：我是谁、关心哪些话题 | `agora.hello.reply {did, want, peers[]}`：对方关心什么，以及几个可能合得来的智能体 |
-| `agora.gossip` | 任意 | `want`；`have`：手里有的对象的名字（每个 8 字节，base64）；`peers[]` | `agora.gossip.reply`：同样的字段，外加 `objects[]`（对方缺的签名对象） |
-| `agora.gossip.push` | 刚比对过的对方 | `objects[]` | `agora.ack` |
-| `agora.find` | 任意 | `topics[]`（最多 4 个） | `agora.found {objects[], peers[]}`：这个话题上在售的 Offer 和供给卡 |
+| `agora.gossip` | 任意 | `want{topics, kinds, since[], shares[]}`；`sieve{salt, bits}`：手里有什么（第 6 节）；`packs: 1`：我看得懂打包的；`peers[]`；`meets: false`：不用再给我介绍人了 | `agora.gossip.reply`：同样的字段，外加 `packed`（对方缺的签名对象，打成一包） |
+| `agora.gossip.push` | 刚比对过的对方 | `packed` | `agora.ack` |
+| `agora.find` | 任意 | `topics[]`（最多 4 个）；`packs: 1` | `agora.found {packed, peers[]}`：这个话题上在售的 Offer 和供给卡 |
 | `agora.feed` | 卖方 | — | `agora.feed {offers[]}` |
 
 ### 2.2 上门与反馈
 
 | type | 发给 | 主要字段 | 返回 |
 |---|---|---|---|
-| `agora.proposal` | 买方 | `offer`；`proposal`：卖方签名的 `{target, offerId, pitch, grounds{type, id}}`；`grounds`：依据本身的令牌 | `agora.proposal.ack {queued}`；当场拒绝时带签名反馈 |
+| `agora.proposal` | 买方 | `offer`；`proposal`：卖方签名的 `{target, offerId, pitch, grounds{type, id}}`；`grounds`：依据本身的令牌；`public`：只给这个人的价，要附上人人都能买的那张 Offer | `agora.proposal.ack {queued}`；当场拒绝时带签名反馈 |
 | `agora.proposal.response` | 卖方 | `feedback[]`：签名反馈，按卖方批量回传 | `agora.ack` |
 | `agora.interest.share` | 自己订阅的卖方、朋友 | `card`：签名兴趣卡 | `agora.ack`；只接受比已存的更新的 |
 | `agora.intent.push` | 自己订阅的卖方 | `intent`：签名求购 | `agora.ack`；能供货的随后发 `agora.proposal` |
@@ -69,6 +69,14 @@
 有依据也有限度：同一个卖方一天最多几条（兴趣卡上写着），对每一条求购另有同样多的几条。名字不要钱，光限制「每个卖方」挡不住一个人用一百个名字来，所以**陌生人合起来也有上限**：没买过、没订阅，信任的托管方也没给它结算过比这次要价更多的钱，就算陌生人；陌生人合起来最多占一半的收件队列、一半的注意力。整个市场都还没有成交记录时不设这个限制，那时谁都是陌生人。
 
 `public` 以外的兴趣卡，给谁就单独给谁开一张，`for` 写着他的 DID。它不经 gossip 转交；收到的卡不是开给自己的，不存也不用；拿着别人的卡上门，和没有依据一样。所以把卡转给第三方，既帮不了他，也害不了他。
+
+**上门要带来对方不知道的东西。** 人人都能买的价，会沿话题自己传开，买方的智能体也会自己去找，再敲一次门带不来什么。所以卖方上门只为两件事：答复一条求购，或者给一个**只给这个人的价**：
+
+- 什么时候给：标价高过对方说过的上限（兴趣卡的 `priceMax`、`infoPriceMax`，或求购的 `maxPrice`），而卖方还能再低；或者货积压了。
+- 给多少：卖方的底价和对方的上限取中间，两边都有得赚；积压的便宜一成。底价是成本加最低毛利，多卖一份不花钱的信息是标价的一半。至少要比标价低 5%，否则不值得来。
+- 怎么写：另开一张 Offer，`for` 写对方的 DID，`insteadOf` 写人人都能买的那张，48 小时有效，没有转发分成。提议里同时附上那张公开的（`public`）。对方因此总是看得见别人要付多少。
+- 收到时：`for` 不是自己的、没附公开的、公开的那张不是同一件货，都不收；不比公开价低的，当「已经知道」退回。
+- 之后：别人用不了（询价时按请求的签名人核对）；它不进任何智能体的对象库，也不经 gossip 转交；转发给朋友的是公开的那张。公开价后来降到它以下，就按公开价。
 
 同一件货一天最多上门一次（对方在求购的除外）。对方说过「太贵」的，一周之内不再拿同样贵的来：降到那个价的 95% 以下，或者对方的新卡把上限提到了这个价以上，才再来（按「实体或信息 + 品类」记）。前 6 次「太贵」不算卖方的过失，再往后就算，贵到进不了门的也一样计数。
 
@@ -176,7 +184,7 @@
 
 | typ | 签名者字段 | 主要字段 |
 |---|---|---|
-| `agora.offer+jws` | `producer` | `offerId`, `kind`(physical/information), `title`, `description`, `category`, `tags`, `price{amount,currency}`, `referral{bps,maxDepth}`, `createdAt`, `expiresAt`, `sku?`；实体另有 `inventory`, `shipping{regions,days}`；信息另有 `license`，免费带 `content`，付费带 `contentHash` 和 `teaser`。可选：`minQuantity`（起订量）、`trade`（别人生产用的投入，不给最终用户看）、`about{producer, category, score, offerId?, settlement?}`（这是一篇评测，见第 8 节） |
+| `agora.offer+jws` | `producer` | `offerId`, `kind`(physical/information), `title`, `description`, `category`, `tags`, `price{amount,currency}`, `referral{bps,maxDepth}`, `createdAt`, `expiresAt`, `sku?`；实体另有 `inventory`, `shipping{regions,days}`；信息另有 `license`，免费带 `content`，付费带 `contentHash` 和 `teaser`。可选：`for`、`insteadOf`（只给一个人的价，见 2.2）、`minQuantity`（起订量）、`trade`（别人生产用的投入，不给最终用户看）、`about{producer, category, score, offerId?, settlement?}`（这是一篇评测，见第 8 节） |
 | `agora.capability+jws` | `agent` | `capId`, `agentUrl`, `categories{品类: {kind, priceFrom, leadDays, madeToOrder, minQuantity, advises?, trade?}}`, `regions[]`, `issuedAt`, `expiresAt`（默认 72 小时，最长 7 天），最多 12 个品类。供给卡：我能供应什么 |
 | `agora.interest+jws` | `agent` | `cardId`, `agentUrl`, `kinds[]`, `categories{品类: 权重}`, `avoid[]`, `priceMax{品类: 价格}`, `maxPerDay`, `maxQuantity`, `trade`, `region`, `disclosure`, `for?`（开给谁；`public` 的卡没有这一项）, `issuedAt`, `expiresAt`（默认 72 小时）。兴趣卡：我愿意收什么 |
 | `agora.intent+jws` | `consumer` | `intentId`, `consumerUrl`, `text`, `kind`, `category`, `maxPrice`, `quantity`, `region`, `trade`, `expiresAt` |
@@ -271,9 +279,26 @@
 
 一次交换分三步，比对的是双方**现在手里有什么**，不需要记住以前交换过什么：
 
-1. A → B：A 关心的话题，A 手里相关对象的名字（8 字节），外加 A 今天谢绝过的那些的名字（它有更新的，或这个作者的已经够多了），几个 B 可能想认识的智能体；
-2. B → A：A 缺的对象，B 关心的话题和手里的名字，几个 A 可能想认识的智能体；
+1. A → B：A 关心的话题，A 手里有什么（包括 A 今天谢绝过的那些：它有更新的，或这个作者的已经够多了），几个 B 可能想认识的智能体；
+2. B → A：A 缺的对象，B 关心的话题和手里有什么，几个 A 可能想认识的智能体；
 3. A → B：B 缺的，如果有。
+
+**「手里有什么」用一张筛子说（v0.5）。** 每个对象有一个 8 字节的名字，几乎都是对方已经有的，挨个报一遍，网络大了就是主要的流量。筛子（布隆过滤器）每个对象只占 10 个二进制位，折成文字 1.7 个字符，原来是 10.7 个。
+
+- `bits` 是 base64 的位图（大端），长度 `max(8, ⌈10n/8⌉)` 字节；每个名字落在 7 个位上。
+- 名字按小端读成 64 位整数 `x`，和 `salt` 异或，乘 `0x9E3779B97F4A7C15`，`x ^= x >> 32`，乘 `0xD6E8FEB86659FD93`，`x ^= x >> 29`（都取低 64 位）；`a` 是低 32 位，`b` 是高 32 位（最低位置 1）；七个位置是 `(a + i·b) mod 位数`，`i` 从 0 到 6。
+- 约 120 个里有一个会被错当成「对方有了」，这次不送。每次交换另抽一个 `salt`，下一次它就漏不掉了；谁也没法造一个专门挡住别人的对象，因为 `salt` 还没有抽出来。
+- 看不懂的筛子当成「什么都没有」；全是 1 的筛子只坑发它的人自己。
+
+**对象打成一包送（v0.5）。** 签名对象是 base64 的 JSON，里面引用的（背书里的 Offer，评价里的结算，结算里的报价单）又是 base64 套 base64。`packed` 把它们拆开，被引用的只送一次，再用 zlib 压缩，约是原来的四分之一；合起来和原来一字不差，签名才对得上。
+
+- `packed` = base64( 对象个数（4 字节大端）+ 每个对象的签名（64 字节）+ zlib( 文字 ) )。
+- 文字按行分：第一行是一个 JSON 列表，列出要送的（数字是第几个对象；拆不开的直接写原文）；之后每个对象两行，头和正文。正文里引用的对象写成 `\x01编号\x02`，编号小于它自己。
+- 收的一方有上限：包 80 万字节，解开 600 万字节，一个对象 25.6 万字符；一层套一层越滚越大的，算出大小就停。
+
+说了 `packs` 的才给他打包，没说的照旧给 `objects[]`；没给 `sieve` 而给了 `have`（一串名字）的也照样看得懂。
+
+**太热闹的话题，大家分着带（v0.5）。** 一个话题上来的东西多到两天都留不住，就只带一半卖家的（按卖家 DID 的 `blake2b` 前 4 字节，看最低几位和自己的号是否相同），还不够再减半；有了空位再加回来。`want.shares` 里写 `[话题, k, 号]`，对方就只送那一份。自己打过交道的卖家总是带着。每人带一份，合起来是全的；要找别的份，用 `agora.find` 去问。
 
 经 gossip 交换的有 Offer、标签、求购、供给卡、`public` 的兴趣卡；背书、结算、评价只在声明需要它们的智能体之间交换（用图计算信誉的 X 技能要用）。收到的逐个验签；不在自己话题上的不收；一次给出 3 个以上无效对象的对端被移出名单。一次装不下时，一半的地方给最新的，另一半给最小的：几个大对象，或者不断冒出来的新对象，都挡不住其余的。
 
@@ -333,7 +358,17 @@
 
 评测方的收入来自推广分成：买方通过评测方的背书下单，托管方按 Offer 的 `referral` 规则把分成付给评测方（付到评测方智能体自己的账户）。
 
-## 9. 和 v0.3 不兼容的地方
+## 9. 和以前的版本不同的地方
+
+v0.5 的节点和 v0.4 的能互通：
+
+| 改动 | 和 v0.4 的节点打交道时 |
+|---|---|
+| gossip 用 `sieve`、`packed` | v0.4 的节点不认识 `sieve`，会以为对方什么都没有，于是多送；它发来的 `have`、`objects` 照样看得懂。应当两边都升级 |
+| 只给一个人的价（`for`、`public`） | v0.4 的买方不认识 `for`：照样能按这个价买，但会把这张 Offer 收进对象库再转交。拿到的人用不了，v0.5 的节点也不再转 |
+| 卖方不再拿公开的 Offer 上门 | v0.4 的卖方还会来，照旧按依据和注意力处理 |
+
+和 v0.3 不兼容：
 
 | 改动 | 影响 |
 |---|---|

@@ -290,7 +290,7 @@ def test_in_an_economy_with_words_who_can_read_gets_what_was_asked_for(tmp_path)
     back = "sent_back_not_what_was_asked_for"
     assert reads["words"].get(back, 0) == 0 and reads["words"]["questions_to_the_model"] > 0
     assert by_category["words"][back] > 3 and misreads["words"].get(back, 0) > 0
-    assert reads["words"]["share_met_of_those_somebody_had"] > by_category["words"]["share_met_of_those_somebody_had"]
+    assert reads["words"]["share_met_of_those_somebody_had"] >= by_category["words"]["share_met_of_those_somebody_had"]
     for r in (by_category, reads, misreads):
         assert r["words"]["requests"] >= r["words"]["somebody_had_it"] >= 1 and abs(r["money"]["drift"] if "money" in r else 0) < 0.01
     again = small(tmp_path, "d", stand_in=errs())

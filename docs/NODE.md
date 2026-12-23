@@ -46,9 +46,12 @@ python -m agora.node.localnet --dir /tmp/agora-me --with-me
 - **门里**：智能体放进来的东西，每件写明为什么（你的需求、你喜欢的品类、朋友转来的、新鲜的）、卖家的记录，以及它自己拿不准的提醒。你可以买（价格上限自己定）、「多来点」「不要」「转给朋友」「别再让他来」；
 - **到货**：钱还在托管方手里，等你看过。「留下」就放款；「退回去」就找承运方退货，这几天卖家领不到钱，承运方收到退件，钱退给你。一直不表态，到页面写明的时间按没问题处理；离线太久、卖家已经可以领款的，页面会直说；
 - **门外**：被挡掉的东西和理由，看得出它挡得对不对；
-- **找东西**：写一条需求，智能体去找、议价、下单。词对不上的它不会自作主张买，只拿来给你看；
+- **找东西**：写一条需求，智能体去找、议价、下单。有大模型替你读的，读过才买；没有的，你说的每个词、每个数字都对得上它才自己买，否则拿来给你看；
+- **你在卖的**：订单、库存、给过几次只给某一个人的价。下面列着**有人在找、你这里还没有的**：你要是有，按「我有」，写上是什么、多少钱，它马上去告诉那个人；也可以随时上架一样新东西，不用改配置；
 - **想认识的人**：见 `[buy.social]`；对方同意了才交换联系方式；
-- 买过的（「和说的不一样」可以事后投诉，记进卖家的公开记录）、读物、你在卖的东西、它眼里你的口味（可以改）。
+- 买过的（「和说的不一样」可以事后投诉，记进卖家的公开记录）、读物、它眼里你的口味（可以改）。
+
+门里的东西如果是**只给你的价**，页面会写明别人要付多少。
 
 `mode = "auto"` 时由固定规则回答：只对委托人明确说过喜欢的品类给正面反应，从不冲动下单，到货按合格处理。它不是在模拟一个人，只是没人时保守地代为处理。
 
@@ -93,7 +96,30 @@ config error: input[0].category: 'raw:tea' is not an input of any capability
 
 **[principal]**：`mode`（auto / human）、`confirm_within_hours`（48，最多 71：再晚卖家就能申领了）、`rating`、`like_threshold`（auto 用）。
 
-**[model]**：用一个语言模型做决定，在代码允许的范围内；不写就用规则。`base_url`（任何 OpenAI 兼容服务，例如 vLLM）、`name`、`api_key_env`（**环境变量的名字**，钥匙本身不进配置）、`json`（schema / object / off）、`calls_per_day`（200）、`concurrency`、`max_items`、`timeout_s`、`record`（把它看到什么、决定什么、结果如何写进 `trajectories.jsonl`，可用于训练）。地址不在本机的必须是 https，或者写明 `allow_plain_http`。
+**[model]**：一个替你读的语言模型。你要的是「电磁炉能用的平底锅，不要特氟龙」，它去读每一份报价，看哪一份是；你在卖东西的话，它也替你看别人要的是不是你有的。价格上限、信不信得过、买不买，还是代码管。不写这一节，智能体只看字面：你说的每个词、每个数字报价里都有，才自己买，否则拿来问你。
+
+用 Claude，先把 API key 放进环境变量 `ANTHROPIC_API_KEY`，再写两行：
+
+```toml
+[model]
+provider = "anthropic"        # 用 claude-sonnet-5-5；要换别的就再写一行 name = "..."
+```
+
+| 键 | 默认 | 说明 |
+|---|---|---|
+| provider | openai | `anthropic` 是 Claude 的接口；`openai` 是大多数别的服务用的那种，例如自己机器上的 vLLM |
+| base_url, name | Claude 不用写 | 服务地址和模型名 |
+| api_key_env | Claude 是 `ANTHROPIC_API_KEY` | **环境变量的名字**，钥匙本身不写进配置 |
+| effort | medium | 只对 Claude 有用：回答之前想多久，low / medium / high / xhigh / max |
+| json | Claude 是 schema | 让服务器保证回答的格式：schema / object / off |
+| calls_per_day | 200 | 一天最多问几次，买和卖合起来算；用完就只看字面 |
+| max_items | 24 | 一次最多给它看几份 |
+| timeout_s | 60，Claude 120 | 等多久 |
+| record | false | 把它看到什么、说了什么、后来怎样写进 `trajectories.jsonl` |
+| looks_on | false | 只旁观：照样问它、记下来，但照规则办。想先看看它靠不靠得住，用这个（要同时开 record） |
+| decides | false | 买不买、给你看什么也由它定（仍在代码允许的范围内）。问的次数约是只读的八倍，测下来没有更好 |
+
+它会看到你在找什么（你的原话）和报价的文字；只读的时候，看不到你的价格上限、喜好和买过什么。地址不在本机的必须是 https，或者写明 `allow_plain_http`。
 
 **[[bank.account]]** `did`、`balance`：只有银行可以写，每个 DID 只开户一次。这是演示里「钱的来源」。**[escrow]** `fee_bps`（50）。**[labeler]** `min_refunds`（2）、`refund_rate`（0.3）。
 

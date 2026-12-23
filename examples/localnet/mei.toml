@@ -42,12 +42,18 @@ about = "Weekend climber, strong coffee, weak at chess and looking to change tha
 tags = ["climbing", "hiking"]
 contact = { email = "mei@example.org" }     # sent, encrypted, only to a person when both have said yes
 
-# A language model may take the agent's decisions, within what the code allows. Without this table the rules do.
-# What she likes and is looking for is sent to it with every question.
+# A language model that reads for her: is this what she asked for? Without this table her agent goes by the words that are the same.
+# It is sent what she asks for and what the offers say; not what she would pay, and not what she likes.
+# With Claude, put your API key into the environment variable ANTHROPIC_API_KEY, and take out the marks before these two lines:
 # [model]
-# base_url = "http://127.0.0.1:8000/v1"     # any OpenAI-compatible server, e.g. vLLM
+# provider = "anthropic"                    # claude-sonnet-5-5, unless you say another name
+#
+# With any OpenAI-compatible server, e.g. vLLM on this machine:
+# [model]
+# base_url = "http://127.0.0.1:8000/v1"
 # name = "Qwen3-8B"
-# api_key_env = "MODEL_KEY"                 # the name of an environment variable; the key itself does not go in here
 # json = "schema"                           # have the server enforce the reply format (off if it cannot)
+#
+# api_key_env = "MODEL_KEY"                 # the name of an environment variable; the key itself does not go in here
 # calls_per_day = 200
-# record = true                             # keep what it saw, decided and what came of it: state/mei/trajectories.jsonl
+# record = true                             # keep what it saw, said and what came of it: state/mei/trajectories.jsonl
