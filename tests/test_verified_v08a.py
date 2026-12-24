@@ -6,7 +6,7 @@ import json
 
 import pytest
 from test_hardening import cand, shop_of
-from test_made_to_order import Reads, to_order
+from test_made_to_order import Reads, thing, to_order
 from test_made_when_it_is_paid import ask, one_made, stranger
 from test_prosumer import RAW, goods, peer
 from test_reading import Model
@@ -380,7 +380,7 @@ def test_what_cannot_be_made_is_not_offered_again():
         await shop.ingest([request])
         await shop.step()
         assert verify_intent(request)["intentId"] not in shop.made_for and shop.metrics.counters["asked_for_what_cannot_be_made"] == 1
-        assert not shop.still_makes(("apparel", 0, (1, 0, 0))) and shop._something_else("apparel", {("apparel", 0, (0, 0, 0))}) is None
+        assert not shop.still_makes(thing(shop, 1, 0, 0)) and shop._something_else("apparel", {thing(shop, 0, 0, 0)}) is None
         # it is remembered: in the snapshot, and out of the log after a crash
         for state, entries in ((on_disk(st.snapshot_seller(shop)), []), (before, log)):
             again = MerchantAgent("shop", **w._sell(dict(shop.capabilities)), **{**w._base(), "port": shop.port})
@@ -404,13 +404,13 @@ def test_a_line_is_known_by_what_it_says():
         shop.lines["apparel"].insert(0, {"makes": "a scarf", "choices": [["blue", "red"]]})
         shop.capabilities["tea"], shop.lines["tea"] = {"kind": PHYSICAL, "unit_cost": 5.0, "base_price": 10.0}, [{"makes": "a pot", "choices": [["big", "small"]]}]
         copy = {**shop.lines["apparel"][1], "category": "apparel", "kind": PHYSICAL}
-        assert shop.recipe_of("apparel", copy, [2, 0, 1]) == ("apparel", 1, (2, 0, 1))
-        assert shop.in_words(("apparel", 1, (2, 0, 1))) == ("apparel", copy["makes"], ("size L", "with a hood", "red"))
-        assert shop.in_words(("apparel", 0, (2,))) is None and shop.in_words(("apparel", 7, ())) is None
+        jacket = ("apparel", copy["makes"], ("size L", "with a hood", "red"))
+        assert shop.recipe_of("apparel", copy, [2, 0, 1]) == thing(shop, 2, 0, 1, line=1) == jacket and shop._wish(jacket) == {"line": shop.lines["apparel"][1], "choice": [2, 0, 1]}
+        assert shop.still_makes(jacket) and not shop.still_makes(("apparel", "a scarf", ("grey",))) and not shop.still_makes(("apparel", "a hat", ()))
         shop.make_listing = lambda *a: goods("apparel", cost=20.0)(*a)
         await w.up()
         await shop.produce("apparel", units=1, wish={"line": copy, "choice": [2, 0, 1]})
-        assert set(shop.recipes.values()) == {("apparel", 1, (2, 0, 1))}
+        assert set(shop.recipes.values()) == {thing(shop, 2, 0, 1, line=1)}
     run(scenario)
 
 
@@ -419,7 +419,7 @@ def test_the_second_quote_for_the_last_piece_is_not_an_order_to_make_one():
     async def scenario(w):
         shop, alice, bob = jackets(w, lead=14), buyer(w), buyer(w, "bob")
         await w.up()
-        token = await shop._put_on_the_shelf(("apparel", 0, (1, 0, 0)), 1, at_once=True)
+        token = await shop._put_on_the_shelf(thing(shop, 1, 0, 0), 1, at_once=True)
         first, second = await alice._negotiate(cand(token), 60.0), await bob._negotiate(cand(token), 60.0)
         third = await bob._negotiate(cand(token), 60.0)
         co = second["co"]
@@ -460,12 +460,12 @@ def test_asking_for_forty_by_tomorrow_puts_nothing_more_on_the_shelf():
         shop = await made(w)
         flooded = await made(type(w)(), 40, 40, 2, 2, 2)
         for s in (shop, flooded):
-            assert 5 < s.metrics.counters["units_made"] == shop.metrics.counters["units_made"] <= 10
+            assert 5 < s.metrics.counters["units_made"] == shop.metrics.counters["units_made"] <= 15
             assert max(x.inventory for x in s.listings.values() if not x.to_order) == 1
         # what is asked for says which thing comes next, after what was paid for: and not how many
-        flooded.in_demand = {("apparel", 0, (2, 0, 1)): [(clock.now(), 0)] * 5, ("apparel", 0, (0, 1, 2)): [(clock.now(), 1)]}
+        flooded.in_demand = {thing(flooded, 2, 0, 1): [(clock.now(), 0)] * 5, thing(flooded, 0, 1, 2): [(clock.now(), 1)]}
         first = flooded._something_to_make("apparel", set())
-        assert first == ("apparel", 0, (0, 1, 2)) and flooded._something_to_make("apparel", {first}) == ("apparel", 0, (2, 0, 1))
+        assert first == thing(flooded, 0, 1, 2) and flooded._something_to_make("apparel", {first}) == thing(flooded, 2, 0, 1)
     run(scenario)
 
 

@@ -536,7 +536,7 @@ class Node:
         if not cfg.is_local:
             agent.max_peers_per_host = cfg.limits.peers_per_host   # names are free, machines are not
         if (b := buy_face(agent)) is not None:
-            b.on_content = self._keep_content
+            b.on_content, b.on_over = self._keep_content, self._order_is_over
         for p in self.services.all():
             p.pinned = True
             agent.peers.setdefault(p.did, p)
@@ -755,6 +755,11 @@ class Node:
         """The list has an end. What goes first is the oldest of what came to nothing: a purchase can still be complained about."""
         if len(self.deals) == self.deals.maxlen and (none := next((d for d in self.deals if d.get("status") in NOTHING_MOVED), None)) is not None:
             self.deals.remove(none)
+
+    def _order_is_over(self, eid: str, o: dict, status: str) -> None:
+        """On the list of purchases, too. (What its maker had called off was "being made" there for good, though the money was back.)"""
+        if (deal := next((d for d in self.deals if d.get("escrowId") == eid), None)) is not None:
+            deal["status"] = status
 
     def _purchase_ended(self, eid: str, o: dict, status: str, at: float) -> None:
         """An order was closed after the last snapshot (so the log says): on the list of purchases, too."""

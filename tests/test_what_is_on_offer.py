@@ -10,7 +10,7 @@ import json
 import pytest
 from test_e2e import run
 from test_hardening import cand
-from test_made_to_order import Reads, to_order
+from test_made_to_order import Reads, thing, to_order
 from test_made_when_it_is_paid import ask, buys, one_made, stranger
 from test_prosumer import RAW
 
@@ -150,12 +150,12 @@ def test_what_was_asked_for_sooner_than_it_can_be_made_is_what_is_made_next():
         late = make_intent(stranger("b"), consumer_url="http://127.0.0.1:9/a2a", text="a winter jacket: with a hood, in L, by tomorrow", kind=PHYSICAL, category="apparel",
                            max_price=60.0, region="SG", needed_by=clock.now() + DAY)
         await shop.ingest([late])
-        assert await shop.make_to_order() == 0 and shop.metrics.counters["asked_for_sooner"] == 1 and shop.in_demand == {("apparel", 0, (1, 0)): [(clock.now(), 0)]}
+        assert await shop.make_to_order() == 0 and shop.metrics.counters["asked_for_sooner"] == 1 and shop.in_demand == {thing(shop, 1, 0): [(clock.now(), 0)]}
         assert not shop.answers.get("x") and shop.made_for == {}
         # so that is what is made for the shelf first, and then it is there for whoever cannot wait
         assert await shop.produce("apparel", at_once=True) is not None
         lst = next(iter(shop.listings.values()))
-        assert lst.description == "size L with a hood" and not lst.to_order and lst.inventory == 1
+        assert lst.description == "size L with a hood" and not lst.to_order and lst.inventory == 2            # (four kinds of jacket, and a batch of five)
         for x in list(shop.listings.values())[1:]:
             x.inventory = 0
         await shop.ingest([in_time])
@@ -174,8 +174,9 @@ def test_the_shelf_holds_one_each_of_several_things_and_is_as_long_as_it_sells()
         assert shop.wanted_units("apparel") == shop.min_batch                                # it opens with a few things
         await shop.produce("apparel", at_once=True)
         shelf = [lst for lst in shop.listings.values() if lst.category == "apparel" and not lst.to_order]
-        assert len(shelf) == 5 == len({x.description for x in shelf}) and all(x.inventory == 1 and x.cost == shop.unit_cost("apparel", alone=True) for x in shelf)
-        assert all(x.list_price == shop.asked_for_one("apparel") for x in shelf) and shop.metrics.counters["units_made"] == 5 and shop.stock[RAW] == 35
+        # (one line, made in one go: a batch, and what a piece of a batch costs)
+        assert len(shelf) == 5 == len({x.description for x in shelf}) and all(x.inventory == 1 and x.cost == shop.unit_cost("apparel") for x in shelf)
+        assert all(x.list_price == shop.price_for("apparel") for x in shelf) and shop.metrics.counters["units_made"] == 5 and shop.stock[RAW] == 35
         assert shop.unsold_units("apparel") == 5 and shop.wanted_units("apparel") == 2         # (as many as it finds out by that nobody wants them)
         # requests alone are no reason for more
         await shop.ingest([ask(stranger(f"s{i}"), text=f"a winter jacket: with a hood, in L, number {i}") for i in range(4)])
@@ -185,10 +186,12 @@ def test_the_shelf_holds_one_each_of_several_things_and_is_as_long_as_it_sells()
             assert (await buys(alice, shop.offer_of_sku[lst.sku][0]))["status"] == "completed"
         assert shop._sold_from_the_shelf("apparel") == 2 and shop.wanted_units("apparel") == 6 > shop.unsold_units("apparel") == 3       # two in a week: six in three
         await shop.produce("apparel", at_once=True)
-        assert shop.unsold_units("apparel") == 6 and shop.metrics.counters["units_made"] == 8
+        assert shop.unsold_units("apparel") == 8 and shop.metrics.counters["units_made"] == 10          # (a batch of it)
+        assert await shop.produce("apparel", at_once=True) is None                              # that is enough, whoever asks
+        assert await shop.produce("apparel", at_once=True, anyway=True) is not None and shop.unsold_units("apparel") == 13             # ... but its principal
         # that is window enough: things to order are shown where there is less on the shelf
         assert await shop.dress_the_window() == 0
-        shop.shows = 8
+        shop.shows = 15
         assert await shop.dress_the_window() == 2
         # what is made to order does not count: it is no reason to have more of anything lying there
         jacket = one_made(shop)
@@ -198,13 +201,13 @@ def test_the_shelf_holds_one_each_of_several_things_and_is_as_long_as_it_sells()
     run(scenario)
 
 
-def test_what_as_many_have_ordered_as_a_batch_holds_is_made_in_a_batch():
+def test_what_as_many_have_ordered_as_a_batch_holds_is_a_batch():
     async def scenario(w):
         shop = w["shop"]
         maker(shop)
         shop.lines["apparel"][0]["choices"] = MANY
-        shop.in_demand[("apparel", 0, (2, 0, 1))] = [(clock.now(), 1)] * 7
-        shop.in_demand[("apparel", 0, (1, 0, 1))] = [(clock.now(), 30)]                       # (one customer, and thirty of it: they have them)
+        shop.in_demand[thing(shop, 2, 0, 1)] = [(clock.now(), 1)] * 7
+        shop.in_demand[thing(shop, 1, 0, 1)] = [(clock.now(), 30)]                       # (one customer, and thirty of it: they have them)
         await shop.produce("apparel", at_once=True)
         (lst,) = shop.listings.values()
         assert (lst.description, lst.inventory, lst.cost, lst.list_price) == ("size L with a hood red", 5, shop.unit_cost("apparel"), shop.price_for("apparel"))
@@ -215,10 +218,10 @@ def test_without_what_it_is_made_from_nothing_is_made_and_what_was_on_show_stays
     async def scenario(w):
         shop = w["shop"]
         maker(shop, stock=1)
-        shop.shows = 1
+        shop.shows, shop.min_batch = 1, 1
         asked: list = []
         shop.on_shortage = lambda what, units: asked.append((what, units))
-        shop.in_demand[("apparel", 0, (0, 1))] = [(clock.now(), 1)]
+        shop.in_demand[thing(shop, 0, 1)] = [(clock.now(), 1)]
         await shop.dress_the_window()
         lst = one_made(shop)
         was = (lst.to_order, lst.lead_days, lst.inventory, lst.list_price)
@@ -249,7 +252,7 @@ def test_a_node_that_goes_down_knows_what_its_things_are_made_from_and_what_was_
         log: list[dict] = []
         shop.note = lambda op, data: log.append({"op": op, "t": clock.now(), **json.loads(json.dumps(data, default=st._jsonable))})
         await shop.step()
-        shop.in_demand[("apparel", 0, (0, 0))] = [(clock.now(), 2)]
+        shop.in_demand[thing(shop, 0, 0)] = [(clock.now(), 2)]
         snap = json.loads(json.dumps(st.snapshot_seller(shop), default=st._jsonable))
         mark = len(log)
         done = await alice.buy(cand(shop.offer_of_sku[one_made(shop).sku][0]), reservation=60.0)

@@ -460,7 +460,7 @@ def snapshot_buyer(b) -> dict:
         # orders paid into escrow and not settled yet: without these a restart would forget money that is owed back
         "open_orders": {eid: {k: v for k, v in o.items() if k != "busy"} for eid, o in b.open_orders.items()},
         "invites": dict(b.invites), "joined": dict(b.joined), "decoys": list(b.decoys), "unseen": list(b.unseen.items()),
-        "shown_at": list(b.shown_at), "strangers_at": list(b.strangers_at), "shown_dear": [[*k, x] for k, x in b._shown_dear.items()],
+        "shown_at": list(b.shown_at), "strangers_at": list(b.strangers_at), "shown_dear": [[*k, x] for k, x in b._shown_dear.items()], "let_down": dict(b.memory.let_down),
         "social": b.social.state() if b.social is not None else None,
     }
 
@@ -517,6 +517,7 @@ def restore_buyer(b, s: dict) -> None:
     b.shown_at.extend(s.get("shown_at") or [])
     b.strangers_at.extend(s.get("strangers_at") or [])
     b._shown_dear.update({(need, what): float(x) for need, what, x in s.get("shown_dear") or []})
+    b.memory.let_down.update(s.get("let_down") or {})
     b.decoys = list(s.get("decoys") or [])
     if b.social is not None and s.get("social"):
         b.social.restore(s["social"])
@@ -536,9 +537,11 @@ def paid_by_the_list(b, deals) -> None:
     an agent that had 10 left would have thought that it had 400, for up to a month after the update: the sixteenth verification.)"""
     from ..agents.consumer import CAME_BACK  # noqa: PLC0415
 
+    # (its list was not told when an order was called off: there it says "undelivered" for good. What did come later is "completed" there)
+    never = {*CAME_BACK, "undelivered", "unsettled"}
     bank = next(iter(b.banks))
     b.paid.extend(sorted((float(d["t"]), float(d["amount"]), bank) for d in deals if d.get("escrowId") and d.get("amount") and d["escrowId"] not in b.open_orders
-                         and d.get("status") not in CAME_BACK))
+                         and d.get("status") not in never))
 
 
 def buyer_catches_up(b, e: dict, on_end=None) -> None:
@@ -556,6 +559,8 @@ def buyer_catches_up(b, e: dict, on_end=None) -> None:
             b.found_out(o)
         if e["set"].get("kept") is False:
             b.not_theirs(o)
+        if e["set"].get("returning"):
+            b._reopen_need((o.get("ctx") or {}).get("need"), o.get("at"), e["t"])
     elif e["op"] == "order_over":
         o = b.open_orders.pop(e["id"], None)
         if o is not None:           # (every order was written down when it was paid for)
@@ -648,11 +653,16 @@ def snapshot_seller(m) -> dict:
     }
 
 
+def _recipe(r) -> tuple:
+    category, makes, words = r
+    return category, makes, tuple(words)
+
+
 def _batch(d: dict) -> dict:
     from ..agents.merchant import Listing  # noqa: PLC0415
 
     r = d.get("recipe")
-    return {"listing": _made(Listing, {**d["listing"], "least": d.get("least")}), "recipe": None if r is None else (r[0], int(r[1]), tuple(int(x) for x in r[2])),
+    return {"listing": _made(Listing, {**d["listing"], "least": d.get("least")}), "recipe": None if r is None else _recipe(r),
             "at": float(d["at"]), "readyAt": float(d["readyAt"])}
 
 
@@ -684,8 +694,8 @@ def restore_seller(m, s: dict) -> None:
     m.answered_intents |= set(s.get("answered_intents", []))
     m.by_hand.update({r: (sku, price) for r, (sku, price) in s.get("by_hand", {}).items()})
     m.made_for.update(s.get("made_for", {}))
-    m.recipes.update({sku: (c, int(k), tuple(int(x) for x in choice)) for sku, (c, k, choice) in s.get("recipes", {}).items()})
-    m.in_demand.update({(c, int(k), tuple(int(x) for x in choice)): [(float(t), int(n)) for t, n in ts] for c, k, choice, ts in s.get("wanted", [])})
+    m.recipes.update({sku: _recipe(r) for sku, r in s.get("recipes", {}).items()})
+    m.in_demand.update({_recipe(r): [(float(t), int(n)) for t, n in ts] for *r, ts in s.get("wanted", [])})
     m.not_made.update({(c, makes, tuple(choice)): float(until) for c, makes, choice, until in s.get("not_made", [])})
     m.workshop.update({bid: _batch(d) for bid, d in s.get("workshop", {}).items()})
     m.asked_words.update(s.get("asked_words", {}))
@@ -721,7 +731,7 @@ def seller_catches_up(m, e: dict) -> None:
         m.offer_of_sku[sku] = (e["offer"], payload)
         m.sku_of_offer[payload["offerId"]] = sku
         if (r := e.get("recipe")) is not None:
-            m.recipes[sku] = (r[0], int(r[1]), tuple(int(x) for x in r[2]))
+            m.recipes[sku] = _recipe(r)
         for old in e.get("swept", ()):
             if old in m.listings:
                 m.listings[old].inventory = 0

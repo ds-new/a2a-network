@@ -76,7 +76,8 @@ class Memory:
         self.passed = Recent(5_000)   # what the agent came across by itself and did not think worth showing: not looked at again
         self.bought = Recent()    # offers already bought for a request (see done_with)
         self.unsafe = Recent()    # offers turned down as unsafe/blocked/untrusted (never reconsidered)
-        self.sent_back: dict[str, list[float]] = {}      # what went back (see shelf_mark) -> when, each time
+        self.sent_back: dict[str, list[float]] = {}      # what went back (see shelf_mark) -> when, each time. And under "off:<producer>": when it had called off orders
+        self.let_down: dict[str, int] = {}       # a need -> how often what was being made for it was called off
         self.read = Recent()      # hashes of texts the principal has: free ones they were shown, others they bought
         self.readings: dict[tuple[str, str], str] = {}   # (a need, the words of an offer) -> "fits", "open" or "no": read once, as neither changes
         self.offered = Recent()   # hashes of texts they were offered: the same one in a new offer is no news (they may still buy it)
@@ -110,7 +111,17 @@ class Memory:
         c = self.producers[producer]
         c["called_off"] += 1
         if c["called_off"] >= 2:
-            self._not_again(producer, at)
+            self._not_again(f"off:{producer}", at)
+
+    def delivered(self, producer: str) -> None:
+        """Something of theirs has come and was kept: what they called off before that is forgotten."""
+        self.producers[producer]["called_off"] = 0
+        self.sent_back.pop(f"off:{producer}", None)
+
+    def was_let_down(self, need_id: str) -> None:
+        self.let_down[need_id] = self.let_down.pop(need_id, 0) + 1
+        while len(self.let_down) > 500:
+            del self.let_down[next(iter(self.let_down))]
 
     def done_with(self, offer: dict, need=None) -> bool:
         """Not to be bought (for now), for this request or at all: unsafe, sent back lately, from somebody who does not deliver, or bought already. That holds for the request it was bought for, and
@@ -124,7 +135,7 @@ class Memory:
         if oid in self.bought and (need is None or offer["kind"] == INFORMATION or need.purpose != "input" and need.created_at <= self.bought.since(oid)):
             return True
         return any((times := self.sent_back.get(mark)) and clock.now() < times[-1] + NOT_AGAIN_S * 4 ** (len(times) - 1)
-                   for mark in ((shelf_mark(offer), offer["producer"]) if self.sent_back else ()))
+                   for mark in ((shelf_mark(offer), f"off:{offer['producer']}") if self.sent_back else ()))
 
     def decided_for(self, offer: dict, need) -> bool:
         """Has it been shown, or turned down, since this was asked for? (What was shown for a request of last week can be the answer to one of today. What there is

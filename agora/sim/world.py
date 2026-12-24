@@ -594,6 +594,7 @@ class World:
         self.buyer_role: dict[str, str] = {}
         self.rounds: list[dict] = []
         self.week_ends: list[dict] = []               # what the makers had made and sold by the end of each week
+        self._over = False                            # (the last round is over: see ``wind_up``)
         self.deals: list[dict] = []
         self.principals: dict[str, object] = {}
         self.need_log: dict[str, dict] = {}
@@ -644,7 +645,7 @@ class World:
     def _who_is_away(self) -> None:
         """Services that are down for a while (``down``): nobody answers at their address."""
         hour = len(self.rounds) * self.cfg.round_hours
-        away = {name for name, since, until in self.cfg.down if since <= hour < until}
+        away = {name for name, since, until in self.cfg.down if since <= hour < until and not self._over}
         services = self.agents[: self.cfg.services]
         self._away = {a.did for a in services if a.name in away}
         if self.cfg.transport == "memory":
@@ -1226,7 +1227,9 @@ class World:
     async def wind_up(self, days: float = 6.0) -> None:
         """After the last round: nobody asks for anything new, looks around or makes anything for the shelf, but what is on order is made and sent, what has arrived is
         tried out, and every order comes to its end. (Before v0.8 a run stopped in the middle of all this. That was no matter while everything was over in the
-        moment it was paid for; now the last days of a run would look worse the longer its orders take.)"""
+        moment it was paid for; now the last days of a run would look worse the longer its orders take. Whatever service was away is back: a run that ended in the middle of
+        that would leave money lying with an escrow.)"""
+        self._over = True
         for _ in range(round(days * 24 / self.cfg.round_hours)):
             if not any(face.open_orders for face in self.buy_faces) and not self.discoveries:
                 break
@@ -1248,6 +1251,8 @@ class World:
             for a in self.agents:
                 await a.idle()
             self.vclock.advance(self.cfg.round_hours * HOUR)
+        if self.week_ends:                            # (what was ordered in the last week, and made after the end of it, is sold)
+            self.week_ends[-1] = self._made_and_sold()
 
     async def run_round(self, r: int) -> dict:
         if not self.rounds:
@@ -1752,10 +1757,11 @@ class World:
                       # a round is the simulation's unit of time: 0 = met in the round the need came up
                       "median_rounds_waited": statistics.median(n["satisfied_round"] - n["round"] for n in sat) if sat else None,
                       "met_in_the_same_round": round(sum(1 for n in sat if n["satisfied_round"] == n["round"]) / len(sat), 3) if sat else None},
-            "persons_surplus": round(sum(x["surplus"] for s in self.rounds for x in s["groups"].values()), 2),
-            "persons_surplus_from_needs": round(sum(x["surplus_need"] for s in self.rounds for x in s["groups"].values()), 2),
-            "persons_surplus_from_browsing": round(sum(x["surplus_browsing"] for s in self.rounds for x in s["groups"].values()), 2),
-            "persons_spent": round(sum(x["spend"] for s in self.rounds for x in s["groups"].values()), 2),
+            # (of all that was ordered, also what came to its end after the last round)
+            "persons_surplus": round(sum(d["worth"] - d["amount"] for d in persons), 2),
+            "persons_surplus_from_needs": round(sum(d["worth"] - d["amount"] for d in persons if d["why"] == "need"), 2),
+            "persons_surplus_from_browsing": round(sum(d["worth"] - d["amount"] for d in persons if d["why"] != "need"), 2),
+            "persons_spent": round(sum(d["amount"] for d in persons), 2),
             "agents_with_both_drives": len(self.both),
             "agents_that_both_sold_and_bought": sum(
                 1 for n in self.both if any(d["seller"] == n.did for d in done) and any(d["buyer"] == n.did for d in done)),

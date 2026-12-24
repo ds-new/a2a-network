@@ -219,7 +219,7 @@ class MerchantAgent(AgoraAgent):
         # nobody could have made by then). category -> days; not said: as long as to order for what is made from lines, else none (what is listed in the settings is taken to be there)
         self.batch_days: dict[str, float] = {}
         self.workshop: dict[str, dict] = {}        # what is being made for the shelf: id -> {"listing", "recipe", "at", "readyAt"}. Its inputs are drawn, and it is on offer when it is ready
-        self.recipes: dict[str, tuple] = {}        # article -> (category, which line, which choices), if it was made from a line
+        self.recipes: dict[str, tuple] = {}        # article -> (category, what the line makes, which choices, all in words), if it was made from a line
         self.in_demand: dict[tuple, list[tuple[float, int]]] = {}     # ... and when it was ordered, and how many (0: only asked for, sooner than it could be made)
         self.not_made: dict[tuple, float] = {}     # what our principal has said cannot be made (category, what it is, which choices, in words) -> until when that is taken for so
         self.price_factor: dict[str, float] = defaultdict(lambda: 1.0)
@@ -463,7 +463,7 @@ class MerchantAgent(AgoraAgent):
             for _ in range(self.shows - len(there)):
                 if (recipe := self._something_else(cat, there)) is None:
                     break                        # (all that there is, or nearly)
-                if await self.produce(cat, units=self.min_batch, wish={"line": self.lines[cat][recipe[1]], "choice": list(recipe[2])}) is None:
+                if await self.produce(cat, units=self.min_batch, wish=self._wish(recipe)) is None:
                     break
                 there.add(recipe)
                 shown += 1
@@ -478,32 +478,41 @@ class MerchantAgent(AgoraAgent):
 
     def _something_to_make(self, category: str, there: set) -> tuple:
         """One thing of all that could be made in this category: what was ordered or asked for most of late, if it is not ``there``, or else any."""
-        lines = self.lines[category]
-        asked = [r for r in self.in_demand if r[0] == category and r not in there and self.in_words(r) is not None and self.still_makes(r)]
-        if asked:                                # (what was paid for comes before what was only asked for: asking costs nothing)
-            return max(asked, key=lambda r: (sum(n > 0 for _, n in self.in_demand[r]), len(self.in_demand[r])))
-        k = self.rng.randrange(len(lines))
-        return category, k, tuple(self.rng.randrange(len(group)) for group in lines[k]["choices"])
+        if asked := self._asked_for(category, there):
+            return asked[0]
+        return self._any_of(category, self.lines[category][self.rng.randrange(len(self.lines[category]))])
+
+    def _asked_for(self, category: str, there: set) -> list[tuple]:
+        """What was ordered or asked for lately, by how many, and is not ``there``. (What was paid for comes before what was only asked for: asking costs nothing.)"""
+        return sorted((r for r in self.in_demand if r[0] == category and r not in there and self.still_makes(r)),
+                      key=lambda r: (self._ordered_by(r), len(self.in_demand[r])), reverse=True)
+
+    def _ordered_by(self, recipe: tuple) -> int:
+        """By how many lately. (Not how many pieces: somebody who has ordered thirty has them.)"""
+        return sum(units > 0 for _, units in self.in_demand.get(recipe, ()))
+
+    def _any_of(self, category: str, line: dict) -> tuple:
+        return self.recipe_of(category, line, [self.rng.randrange(len(group)) for group in line["choices"]])
 
     def _something_else(self, category: str, there: set) -> tuple | None:
         return next((r for _ in range(8) if (r := self._something_to_make(category, there)) not in there and self.still_makes(r)), None)
 
     def recipe_of(self, category: str, line: dict, choice) -> tuple:
-        """(category, which line, which choices), whether the line is ours or a copy of it."""
-        same = (i for i, x in enumerate(self.lines.get(category, ())) if x["makes"] == line["makes"] and x["choices"] == line["choices"])
-        return category, next(same, 0), tuple(choice)
+        """(category, what it is, which choices), as our principal has put it: the number of a line is another one when they add a line to the settings."""
+        return category, line["makes"], tuple(str(group[c]) for c, group in zip(choice, line["choices"]))
 
-    def in_words(self, recipe: tuple) -> tuple | None:
-        """The same as its owner has put it: (category, what it is, which choices). (The numbers mean something else when a line is added to the settings.)"""
-        category, k, choice = recipe
-        lines = self.lines.get(category, ())
-        if k >= len(lines) or len(choice) != len(lines[k]["choices"]) or any(c >= len(group) for c, group in zip(choice, lines[k]["choices"])):
-            return None
-        return category, lines[k]["makes"], tuple(str(group[c]) for c, group in zip(choice, lines[k]["choices"]))
+    def _wish(self, recipe: tuple) -> dict | None:
+        """The line that it is made from and which choices, if there is (still) one."""
+        category, makes, words = recipe
+        for line in self.lines.get(category, ()):
+            groups = [[str(x) for x in group] for group in line["choices"]]
+            if line["makes"] == makes and len(groups) == len(words) and all(w in group for w, group in zip(words, groups)):
+                return {"line": line, "choice": [group.index(w) for w, group in zip(words, groups)]}
+        return None
 
     def still_makes(self, recipe: tuple) -> bool:
-        """Not if our principal has said of the same thing in the last ``not_again_days`` that they cannot make it."""
-        return self.not_made.get(self.in_words(recipe) or (), 0.0) <= clock.now()
+        """Not if our principal has said of the same thing in the last ``not_again_days`` that they cannot make it, or has taken it from their list."""
+        return self.not_made.get(recipe, 0.0) <= clock.now() and self._wish(recipe) is not None
 
     def _sold_from_the_shelf(self, category: str) -> int:
         """Units that somebody took from the shelf in the last ``stock_days``, and not what was made for them. (Nor what our principal has put on offer by hand, as in ``sales_per_day``.)"""
@@ -521,36 +530,57 @@ class MerchantAgent(AgoraAgent):
         """Units that are being made for the shelf."""
         return sum(b["listing"].inventory for b in self.workshop.values() if b["listing"].category == category)
 
-    async def _make_for_the_shelf(self, category: str, at_once: bool = False) -> str | None:
+    async def _make_for_the_shelf(self, category: str, at_once: bool = False, anyway: bool = False) -> str | None:
         """What a maker to order keeps on its shelf (v0.8), for those who cannot wait and those who are only looking. What people ask for differs, so one piece each of
-        five things is as good a shelf as five of one thing is a bad one, though a piece costs more to make alone (``by_the_piece``). First what was ordered lately, or
-        asked for sooner than it could be made, then whatever has not been there; and a batch of what so many have paid for, if the shelf has room for one. (What is only asked for
-        says which thing is made next and not how many: asking costs nothing, and forty pieces do.) (the last offer; None if nothing could be made)"""
-        n, last = max(1, self.wanted_units(category) - self.unsold_units(category) - self.coming_units(category)), None
+        five things is as good a shelf as five of one thing is a bad one. But a piece made alone costs more. So it is a batch of one line (the same jacket), and in it
+        what differs is the choice (sizes, colours): first what was ordered lately, or asked for sooner than it could be made, then whatever is not there. It is made when there
+        is less on the shelf than there should be. (What is only asked for says which thing is made next and not how many: asking costs nothing, and forty pieces do.)
+        (``by_the_piece`` False: all of a batch are the same.) (the last offer; None if nothing could be made, or if nothing is missing)"""
+        last = None
         there = {b["recipe"] for b in self.workshop.values()} | {self.recipes.get(self.sku_of_offer[p["offerId"]]) for _, p in self.active_offer_tokens() if p["category"] == category and not self.listings[self.sku_of_offer[p["offerId"]]].to_order}
-        while n > 0:
-            recipe = self._something_else(category, there)
-            if recipe is None:
+        while (anyway or self.keeps_a_shelf and self.unsold_units(category) + self.coming_units(category) < self.wanted_units(category)) \
+                and (first := self._something_else(category, there)) is not None:
+            batch, anyway = self._a_batch_with(first, there), False
+            together = sum(batch.values())
+            if self._short_of(category, together):
                 break
-            often = sum(units > 0 for _, units in self.in_demand.get(recipe, ()))            # (by how many: somebody who has ordered thirty has them)
-            units = min(self.max_batch, max(self.min_batch, min(often, n))) if min(often, n) >= self.min_batch or not self.by_the_piece else 1
-            token = await self._put_on_the_shelf(recipe, units, at_once)
-            if token is None:
-                break
-            there.add(recipe)
-            n, last = n - units, token
+            for recipe, units in batch.items():
+                if (token := await self._put_on_the_shelf(recipe, units, at_once, together)) is None:
+                    return last
+                there.add(recipe)
+                last = token
         return last
 
-    async def _put_on_the_shelf(self, recipe: tuple, units: int, at_once: bool = False) -> str | None:
-        """So many pieces of one thing. If it is on show already, to order, it is that very article which is there when they are made."""
-        category, line, choice = recipe
+    def _a_batch_with(self, first: tuple, there: set) -> dict[tuple, int]:
+        """What is made together with this: {what: how many pieces}."""
+        category, batch = first[0], {first: max(1, min(self.min_batch, self._ordered_by(first)))}
+        if not self.by_the_piece:
+            return {first: self.min_batch}
+        for r in self._asked_for(category, there | {first}):
+            if r[1] == first[1] and sum(batch.values()) < self.min_batch:
+                batch[r] = max(1, min(self.min_batch - sum(batch.values()), self._ordered_by(r)))
+        line = (self._wish(first) or {})["line"]
+        for _ in range(8 * self.min_batch):
+            if sum(batch.values()) >= self.min_batch:
+                break
+            if (r := self._any_of(category, line)) not in batch and r not in there and self.still_makes(r):
+                batch[r] = 1
+        for r in list(batch) * self.min_batch:   # (a line with fewer choices than that: more than one of each)
+            if sum(batch.values()) >= self.min_batch:
+                break
+            batch[r] += 1
+        return batch
+
+    async def _put_on_the_shelf(self, recipe: tuple, units: int, at_once: bool = False, together: int = 0) -> str | None:
+        """So many pieces of one thing, ``together`` with others. If it is on show already, to order, it is that very article which is there when they are made."""
+        category = recipe[0]
         sku = next((s for s, r in self.recipes.items() if r == recipe and s in self.listings and self.listings[s].to_order and self.offer_of_sku[s][1]["expiresAt"] >= clock.now()), None)
         if sku is None:
-            return await self.produce(category, units=units, wish={"line": self.lines[category][line], "choice": list(choice), "shelf": True}, at_once=at_once)
+            return await self.produce(category, units=units, wish={**(self._wish(recipe) or {}), "shelf": True, "together": together}, at_once=at_once)
         lst = replace(self.listings[sku], to_order=False, lead_days=0, inventory=units, made_already=0,
-                      list_price=self.price_for(category) if units >= self.min_batch else self.asked_for_one(category))
+                      list_price=self.price_for(category) if max(units, together) >= self.min_batch else self.asked_for_one(category))
         with self._drawn():
-            if not self._take_inputs(lst):
+            if not self._take_inputs(lst, together):
                 return None
             self._count_batch(lst)
             return await self._there_now(lst) if at_once or not self.takes_days(category) else self._begin(lst)
@@ -605,8 +635,7 @@ class MerchantAgent(AgoraAgent):
         """Not in the window, not for the shelf, and not for whoever asks for it next; nor under another number, where it was made for several who had asked."""
         if recipe is None:
             return
-        if (words := self.in_words(recipe)) is not None:
-            self.not_made[words] = now + self.not_again_days * 86400.0
+        self.not_made[recipe] = now + self.not_again_days * 86400.0
         for sku in [s for s, r in self.recipes.items() if r == recipe]:
             del self.recipes[sku]
             if (shown := self.listings.get(sku)) is not None and shown.to_order:
@@ -729,28 +758,34 @@ class MerchantAgent(AgoraAgent):
                 units = min(units, int(self.stock[ic] // per))
         return max(0, units)
 
-    def _take_inputs(self, listing: Listing) -> bool:
-        """Draw inputs for a new batch, shrinking the batch to what stock allows; report a shortage otherwise."""
+    def _short_of(self, category: str, units: int) -> bool:
+        """Is there too little to make so many from? Then whoever buys for this agent is told what is missing."""
+        if self.makeable_units(category, units) >= units:
+            return False
+        self.metrics.inc("production_blocked")
+        if self.on_shortage:
+            for ic, per in self.inputs_of(category).items():
+                if (short := per * units - self.stock[ic]) > 0:
+                    self.on_shortage(ic, int(math.ceil(short)))
+        return True
+
+    def _take_inputs(self, listing: Listing, together: int = 0) -> bool:
+        """Draw inputs for a new batch, shrinking the batch to what stock allows; report a shortage otherwise. ``together``: with how many pieces in all it is made in one go."""
         inputs = self.inputs_of(listing.category)
         if not inputs or (listing.kind == INFORMATION and listing.list_price <= 0):
-            if listing.sku in self.recipes and listing.inventory < self.min_batch:
+            if listing.sku in self.recipes and max(listing.inventory, together) < self.min_batch:
                 listing.cost = self.unit_cost(listing.category, alone=True)
             return True   # free information is commentary: it consumes no bought inputs
         wanted = listing.inventory if listing.kind == PHYSICAL else 1
         units = self.makeable_units(listing.category, wanted)
         if units < min(wanted, self.min_batch if listing.kind == PHYSICAL else 1):
-            self.metrics.inc("production_blocked")
-            if self.on_shortage:
-                for ic, per in inputs.items():
-                    short = per * wanted - self.stock[ic]
-                    if short > 0:
-                        self.on_shortage(ic, int(math.ceil(short)))
+            self._short_of(listing.category, wanted)
             return False
         if listing.kind == PHYSICAL:
             listing.inventory = units
         for ic, per in inputs.items():
             self.stock[ic] -= per * units
-        listing.cost = self.unit_cost(listing.category, alone=listing.sku in self.recipes and units < self.min_batch)
+        listing.cost = self.unit_cost(listing.category, alone=listing.sku in self.recipes and max(units, together) < self.min_batch)
         return True
 
     def unsold_units(self, category: str) -> int:
@@ -921,9 +956,11 @@ class MerchantAgent(AgoraAgent):
                         return x, pieces
         return None
 
-    async def produce(self, category: str, paid: bool = False, units: int | None = None, wish: dict | None = None, at_once: bool = False) -> str | None:
+    async def produce(self, category: str, paid: bool = False, units: int | None = None, wish: dict | None = None, at_once: bool = False, anyway: bool = False) -> str | None:
         """Make a new batch of goods (or a new piece of information) and publish it. ``wish``: which of the things we can make.
         Returns None when the inputs it needs are not in stock, and ``BEGUN`` if it takes some days until it is there (``takes_days``; ``at_once``: it is there already).
+        A maker to order makes nothing for a shelf that holds what it should (a question is free, and one an hour made it fifty things in ten days); ``anyway``: its
+        principal has said that they want one more batch.
 
         Goods made to order (``wish`` from a line of ``lines``, v0.7) are not made here: what is published is an offer of the thing, for as many as its
         inputs allow and at most as many as were asked for, and it is made when an order for it is paid (``order_taken``). Until then it has cost its
@@ -932,7 +969,7 @@ class MerchantAgent(AgoraAgent):
             return None
         pieces = 0
         if wish is None and self._goes_by_orders(category):
-            return await self._make_for_the_shelf(category, at_once) if self.keeps_a_shelf else None
+            return await self._make_for_the_shelf(category, at_once, anyway)
         if wish is None:
             wish, pieces = self.wished_for(category) or (None, 0)
         self.wish = wish
@@ -950,7 +987,7 @@ class MerchantAgent(AgoraAgent):
             return await self.publish(listing, made_for=wish.get("for"))
         if units and listing.kind == PHYSICAL:
             listing.inventory = int(units) if wish is not None and wish.get("shelf") else max(1, min(listing.inventory, max(int(units), min(pieces, self.max_batch))))
-        if wish is not None and wish.get("shelf") and listing.inventory < self.min_batch:
+        if wish is not None and wish.get("shelf") and max(listing.inventory, wish.get("together", 0)) < self.min_batch:
             listing.list_price = max(listing.list_price, self.asked_for_one(category))
         with self._drawn():
             return await self._make(listing, at_once, wish)
@@ -958,7 +995,7 @@ class MerchantAgent(AgoraAgent):
     async def _make(self, listing: Listing, at_once: bool, wish: dict | None) -> str | None:
         """It is made of what there is to make it from, and put on offer; or begun, if it takes some days."""
         category = listing.category
-        if not self._take_inputs(listing):
+        if not self._take_inputs(listing, (wish or {}).get("together", 0)):
             self.recipes.pop(listing.sku, None)
             return None
         if listing.kind == PHYSICAL:

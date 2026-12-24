@@ -76,7 +76,7 @@ class ConsumerRuleBrain:
     def _would_do(self, agent, it, need) -> bool:
         """Does it meet the need? Free reading that the principal has seen already does not: it is no news to them. Nor does what has just been tried for it,
         and came to nothing, or what costs more than there is to spend: something that does not may be had next door."""
-        return need_fit(agent, it, need) >= self.need_fit_min and self._is_new(agent, it) and not agent.memory.of_no_use(need, it.offer_id) \
+        return need_fit(agent, it, need) >= self.need_fit_min and self._is_new(agent, it) and not agent.no_use(need, it.offer) \
             and (agent.as_before or agent.memory.may_ask(it.offer_id) and not agent.memory.done_with(it.offer, need)) \
             and (it.offer["price"]["amount"] <= 0 or agent.affordable(it.offer, need.quantity))
 
@@ -192,7 +192,7 @@ class ConsumerRuleBrain:
         taken: set[str] = set()
         for need in needs:
             meets = [it for it in ok if it.offer_id not in taken and fits[it.offer_id][0] is need and fits[it.offer_id][1] >= self.need_fit_min
-                     and self._is_new(agent, it) and not agent.memory.of_no_use(need, it.offer_id) and (agent.as_before or not agent.memory.done_with(it.offer, need))]
+                     and self._is_new(agent, it) and not agent.no_use(need, it.offer) and (agent.as_before or not agent.memory.done_with(it.offer, need))]
             cands = [it for it in meets if it.offer["price"]["amount"] <= 0 or agent.affordable(it.offer, need.quantity)]
             if not cands:
                 for it in meets:        # just what was asked for, and nothing left to pay it with: it waits, and nobody is told no

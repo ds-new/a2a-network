@@ -266,7 +266,7 @@ class Page:
             # (they are told a price; is it one that they said they would pay?)
             asked, their = (s.store.intents.get(str(body.get("for") or "")) or (None, None))[1], s.told_price(offer)
             return {"offer": _offer_brief(s, offer), "told": told, "tooDear": bool(asked) and their > asked["maxPrice"], "_created": True}
-        tok = await s.produce(cat, paid=bool(body.get("paid", s.capabilities[cat]["kind"] == INFORMATION)))
+        tok = await s.produce(cat, paid=bool(body.get("paid", s.capabilities[cat]["kind"] == INFORMATION)), anyway=True)
         if tok is None:
             raise NoSuchThing(f"nothing was made: inputs are out of stock ({dict(s.stock)}), or it is on offer already")
         if tok == BEGUN:                         # (it is on the list of what is to be made for the shelf)
