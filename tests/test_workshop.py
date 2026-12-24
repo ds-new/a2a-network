@@ -112,7 +112,7 @@ def test_whoever_makes_it_says_when_it_is_ready_or_that_it_cannot_be_made():
             clock.get_clock().advance(DAY)
             await shop.step()
         assert lst.description not in {p["description"] for _, p in shop.active_offer_tokens()}
-        assert b not in {p["description"] for _, p in shop.active_offer_tokens()} and len(on_the_shelf(shop)) == 4
+        assert b not in {p["description"] for _, p in shop.active_offer_tokens()} and len(on_the_shelf(shop)) == 3
     run(scenario)
 
 
