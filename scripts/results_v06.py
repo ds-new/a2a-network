@@ -182,8 +182,8 @@ MEASURES = [("share", "满足率", "share of requests met", 3), ("met", "被满�
             ("questions", "卖方问模型的次数", "sellers' questions to the model", 1)]
 
 
-def ten(root: Path, a: str, b: str, na: str, nb: str) -> list[str]:
-    x, y = arm(root / "to-order" / a), arm(root / "to-order" / b)
+def ten(root: Path, a: str, b: str, na: str, nb: str, where: str = "to-order") -> list[str]:
+    x, y = arm(root / where / a), arm(root / where / b)
     seeds = sorted(set(x) & set(y))
     if len(seeds) < 3:
         return []
@@ -253,6 +253,13 @@ def build(root: Path) -> str:
                 "In the simulation a person's appetite for a category is satiated: after buying something else of the kind, what they asked for is worth less when it comes. Whether people are like that, no "
                 "simulation knows. This is the same comparison counted the other way, for reference only."), "",
               *ten(root, "words-needs-keep-their-worth", "to-order-needs-keep-their-worth", L("不定制", "nothing to order"), L("按需定制", "made to order")), ""]
+    at_64 = ten(root, "words", "to-order", L("不定制", "nothing to order"), L("按需定制", "made to order"), where="to-order-64-at-once")
+    if at_64:
+        parts += [L("### 同一组对比的另一次实现：64 个智能体同时行动", "### The same comparison made a second time: 64 agents acting at once"), "",
+                  L("带模型的那几周，同时行动的智能体是 64 个（它们的问题才能成批回答）；上面三张表是 8 个，和 v0.5 一样。同一个种子在这两种设置下是两周不同的市场，所以这是第一张表的另一次实现，"
+                    "不是它的重复。「成立」同样只在这张表内部校正。",
+                    "In the weeks with a model 64 agents act at once (so that their questions can be answered in batches); in the three tables above 8 do, as in v0.5. The same seed gives a different week "
+                    "under each setting, so this is a second realisation of the first table and not a repetition of it. \"Holds\" is corrected within this table alone."), "", *at_64, ""]
     return "\n".join(parts)
 
 

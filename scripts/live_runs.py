@@ -118,7 +118,12 @@ async def week(args, out: Path) -> None:
         worlds.append(self)
         return report(self)
     WM.World.report = keep
-    kw: dict = dict(seed=args.seed, words=True, concurrency=64, to_order=args.to_order, on_the_spot=args.at_a_guess_too, needs_are_needs=args.needs_keep_their_worth)
+    kw: dict = dict(seed=args.seed, words=True, concurrency=64)
+    since_v06 = dict(to_order=args.to_order, on_the_spot=args.at_a_guess_too, needs_are_needs=args.needs_keep_their_worth)
+    if set(since_v06) <= set(SimConfig.__dataclass_fields__):
+        kw.update(since_v06)
+    elif args.to_order is not None or args.at_a_guess_too or args.needs_keep_their_worth:      # this script, taken along to the code of the baseline
+        raise SystemExit("the code this script stands in knows nothing of making to order")
     if args.no_model:
         kw.update(exact_words=args.exact_words, stand_in=None if args.stand_in is None else dict(zip(("takes_wrong", "overlooks", "asks"), [*args.stand_in, 0.0, 0.0, 0.0][:3])))
         rep = await run_world(SimConfig(**kw), out / "report", verbose=True)
