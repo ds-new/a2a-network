@@ -255,7 +255,7 @@ def main() -> int:
     ap.add_argument("--waiting", type=float, default=0.02, metavar="SHARE", help="what a day between asking for a thing and having it takes off its worth")
     ap.add_argument("--shows", type=int, default=3, metavar="N", help="of each category a maker to order shows so many things that are not made yet, and makes for the shelf only what is "
                                                                       "ordered again and again (0: it fills its shelf with whatever comes next, as before v0.8)")
-    ap.add_argument("--shelf", choices=("pieces", "batches", "none"), default="pieces", help="what a maker to order keeps on its shelf: one each of several things, batches of one thing, nothing")
+    ap.add_argument("--shelf", choices=("pieces", "batches", "none", "full"), default="pieces", help="what a maker to order keeps on its shelf: one each of several things, batches of one thing, nothing")
     ap.add_argument("--shelf-days", type=float, default=7.0, help="... and how long that is to last, at the rate at which things were taken from it lately")
     ap.add_argument("--as-before", choices=("all", "makers"), nargs="?", const="all", default="",
                     help="as before v0.8, in the economy as it is now: makers show nothing that they could make, and what is sold out stays on offer; and (all) buyers do not know what they "

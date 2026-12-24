@@ -224,7 +224,8 @@ class SimConfig:
     waiting: float = 0.02         # what a day between asking for a thing and having it takes off its worth
     shows: int = 3                # of each category a maker to order has so many things on show that are not made yet, and makes for the shelf only what is ordered
     #                               again and again (0: as before v0.8, it makes a batch of whatever comes next, and more of it the more is asked for)
-    shelf: str = "pieces"         # what it keeps on its shelf all the same: "pieces", one each of several things; "batches" of one thing; or "none"
+    shelf: str = "pieces"         # what it keeps on its shelf all the same: "pieces", one each of several things; "batches" of one thing; "none";
+                                  # or "full": as before v0.8, batches of whatever comes next, and more of them the more is asked for (and a few things on show as well)
     shelf_days: float = 7.0       # ... and how long that is to last, at the rate at which things were taken from it lately
     says_gone: bool = True        # who sells the last piece of a thing says so (False: it stays on offer until somebody asks for it, as before v0.8)
     banks: int = 1                # everybody has an account at each, with an equal part of their money; the escrows keep theirs at one each, in turn
@@ -659,7 +660,7 @@ class World:
         face.on_publish = self._register_truth
         face.private_prices = self.cfg.private_prices and self.cfg.news_only
         face.shows, face.says_what_is_gone = (0, False) if self.cfg.as_before else (self.cfg.shows, self.cfg.says_gone)
-        face.keeps_a_shelf, face.by_the_piece, face.shelf_days = self.cfg.shelf != "none", self.cfg.shelf == "pieces", self.cfg.shelf_days
+        face.keeps_a_shelf, face.by_the_piece, face.shelf_days, face.follows_sales = self.cfg.shelf != "none", self.cfg.shelf == "pieces", self.cfg.shelf_days, self.cfg.shelf != "full"
         if self.cfg.words:
             face.on_propose = lambda did, offer, request: self.worded.note_answer(self, face, did, offer, request)
             if meta["honest"] and meta["role"] in ("maker", "media", "creator", "reviewer"):

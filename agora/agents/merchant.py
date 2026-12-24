@@ -201,6 +201,7 @@ class MerchantAgent(AgoraAgent):
         self.shows = 3                             # of each category it has lines in: how many things are on show that nobody has asked for, and that are not there yet (0: none)
         self.keeps_a_shelf = True                  # ... and it keeps some of it on a shelf, for those who cannot wait and those who are only looking (False: it makes nothing that nobody has paid for)
         self.by_the_piece = True                   # ... one of each of several things, and not a batch of one
+        self.follows_sales = True                  # (False: a shelf for a day and a half, a batch on top of that, and what is asked for, as makers that do not make to order have it)
         self.shelf_days, self.stock_days = 7.0, 14.0     # how long the shelf is to last, at the rate at which things were taken from it in so many days
         self.recipes: dict[str, tuple] = {}        # article -> (category, which line, which choices), if it was made from a line
         self.in_demand: dict[tuple, list[tuple[float, int]]] = {}     # ... and what was ordered of it, or asked for sooner than it could be made: [(when, how many)]
@@ -392,7 +393,7 @@ class MerchantAgent(AgoraAgent):
 
     def _goes_by_orders(self, category: str) -> bool:
         """Is what it makes in this category made to order, and nothing else (no list of things that it makes by the batch)?"""
-        return bool(self.shows) and self.makes_to_order(category) and not self.makes.get(category)
+        return bool(self.shows) and self.follows_sales and self.makes_to_order(category) and not self.makes.get(category)
 
     def _ordered_lately(self, sku: str) -> int:
         """How many of an article were ordered in the last ``stock_days`` (and did not come back)."""
