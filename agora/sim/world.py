@@ -1559,6 +1559,7 @@ class World:
             "network": self._network(),
             "safety": self._safety(settlements, bad),
             "welfare": self._welfare(settlements),
+            **self._by_round(),
             "weeks": self._weeks(),
             "prices": self._prices(),
             "people": self._people(),
@@ -1601,6 +1602,18 @@ class World:
             "honest_sellers_blocked": sum(len(m.blocked_by) for m in hon),
             "bad_sellers_labelled": sum(1 for m in self.sellers if not self.meta[m.did]["honest"] and m.did in labelled),
         }
+
+    def _by_round(self) -> dict:
+        """Of each request the round in which it came up, whether it was for goods, and after how many hours it was met; and of each round how many things persons bought in it,
+        and what these were worth beyond what they had cost to make. (To see what happens while a service is away.)"""
+        rounds: dict[int, list] = {}
+        for d in self.deals:
+            if d["buyer_role"] == "person" and d["status"] == "completed":
+                r = rounds.setdefault(d["round"], [0, 0.0])
+                r[0] += 1
+                r[1] = round(r[1] + d["worth"] - ((d["cost"] or 0.0) * d["quantity"] if d["kind"] == PHYSICAL else 0.0), 2)
+        return {"requests": [[n["round"], int(n["kind"] == PHYSICAL), round((n["satisfied"] - n["created"]) / HOUR, 1) if "satisfied" in n else None] for n in self.need_log.values()],
+                "bought": {str(k): v for k, v in sorted(rounds.items())}}
 
     def _welfare(self, settlements: dict) -> dict:
         """What the purchases of persons were worth to them beyond what the things cost to make, and who ended up
