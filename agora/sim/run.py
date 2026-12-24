@@ -248,6 +248,20 @@ def summarize(reports: list[dict]) -> dict:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--rounds", type=int, default=0, help="default: 21 rounds of 8 hours, a week (--classic: 12 of 4)")
+    ap.add_argument("--weeks", type=int, default=0, help="so many weeks: persons are paid at the beginning of each")
+    ap.add_argument("--lead-days", type=int, default=3, help="days until what is made to order is ready (0: at once, as in every run before v0.8)")
+    ap.add_argument("--one-off", type=float, default=0.1, metavar="SHARE", help="what a thing costs more to make alone than in a batch, as a share of what it usually sells for")
+    ap.add_argument("--hurry", type=float, default=1 / 3, metavar="SHARE", help="share of the goods that persons need which have to be there within two days")
+    ap.add_argument("--waiting", type=float, default=0.02, metavar="SHARE", help="what a day between asking for a thing and having it takes off its worth")
+    ap.add_argument("--shows", type=int, default=3, metavar="N", help="of each category a maker to order shows so many things that are not made yet, and makes for the shelf only what is "
+                                                                      "ordered again and again (0: it fills its shelf with whatever comes next, as before v0.8)")
+    ap.add_argument("--shelf", choices=("pieces", "batches", "none"), default="pieces", help="what a maker to order keeps on its shelf: one each of several things, batches of one thing, nothing")
+    ap.add_argument("--shelf-days", type=float, default=21.0, help="... and how long that is to last, at the rate at which things were taken from it lately")
+    ap.add_argument("--as-before", action="store_true", help="the makers do as they did before v0.8 (--shows 0, and what is sold out stays on offer), in the economy as it is now")
+    ap.add_argument("--banks", type=int, default=1, help="with an account at each for everybody, and an equal part of their money")
+    ap.add_argument("--carriers", type=int, default=1)
+    ap.add_argument("--down", action="append", default=[], metavar="NAME:FROM-TO", help="a service that is away from that hour to that: escrow-a:168-216, bank:168-216, swiftship:168-216")
+    ap.add_argument("--no-failover", action="store_true", help="nobody goes to another escrow, bank or carrier when the first is away (as before v0.8)")
     ap.add_argument("--consumers", type=int, default=24)
     ap.add_argument("--agents", type=int, default=0,
                     help="size of the whole population: every role scaled in proportion (56 is the default economy)")
@@ -314,6 +328,9 @@ def main() -> int:
                   scammers=not args.no_scammers, llm=args.llm, llm_looks_on=args.llm_looks_on, llm_decides=args.llm_decides, words=args.words, exact_words=args.exact_words,
                   stand_in=None if args.stand_in is None else dict(zip(("takes_wrong", "overlooks", "asks"), args.stand_in)), trajectories=args.trajectories,
                   to_order=args.to_order, on_the_spot=args.at_a_guess_too, needs_are_needs=args.needs_keep_their_worth, say_why=args.say_why,
+                  lead_days=args.lead_days, one_off=args.one_off, hurry=args.hurry, waiting=args.waiting,
+                  shelf=args.shelf, shelf_days=args.shelf_days, shows=0 if args.as_before else args.shows, says_gone=not args.as_before, banks=args.banks, carriers=args.carriers, failover=not args.no_failover,
+                  down=tuple((name, *map(float, when.split("-"))) for name, when in (x.rsplit(":", 1) for x in args.down)),
                   producer_learning=not args.no_producer_learning, seller_push=not args.no_seller_push, news_only=not args.old_doors, private_prices=not args.no_private_prices, publish=not args.no_publishing,
                   buyer_pull=not args.no_buyer_pull, evidence=not args.no_evidence,
                   compare_quotes=not args.no_compare, browse=not args.no_browse, x_fraction=args.x_share,
@@ -323,6 +340,8 @@ def main() -> int:
             cfg = cfg.classic()
         if args.rounds:
             cfg.rounds = args.rounds
+        if args.weeks:
+            cfg.rounds = round(args.weeks * 168 / cfg.round_hours)
         if args.social is not None:
             cfg.social = args.social
         if args.v02_economy:
@@ -359,6 +378,11 @@ def main() -> int:
     for kind in ("physical", "information"):
         for flow, d in sorted(rep["quadrants"][kind].items(), key=lambda kv: -kv[1]["amount"]):
             print(f"{kind:>12} {flow:<24} deals {d['deals']:>3}  units {d['units']:>5}  value {d['amount']}")
+    if len(rep["weeks"]) > 1:
+        print("\n== week by week ==")
+        for x in rep["weeks"]:
+            print(f"{'week ' + str(x['week']):>28}: needs met {x['met']} of {x['needs']} ({x['share_met']}), after {x['hours_until_met']} h; value created {x['value_created']}; "
+                  f"goods made {x['units_made']}, sold {x['units_sold']}, on the shelf {x['units_unsold']} ({x['unsold_at_cost']} at cost)")
     print(f"\n{'supply chain':>28}: {rep['supply_chain']}")
     print(f"{'evidence':>28}: " + str({k: v for k, v in rep['reviewers'].items() if k != 'reviewers'}))
     for r in rep["reviewers"]["reviewers"]:

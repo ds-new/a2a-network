@@ -106,6 +106,7 @@ class ProsumerAgent(AgoraAgent):
         face.known_topics = self.known_topics
         face.client = self.client
         face.fresh_nonce = self.fresh_nonce      # one replay guard: a signed request is accepted once per identity
+        face.silent = self.silent                # who did not answer the one is not there for the other
         face.note = lambda op, data: self.note(op, data)   # one log (looked up when used: a node replaces it later)
         face.server = self.server                # one endpoint: the tasks a drive opens and closes are the agent's
         face.task_owner = self.task_owner        # one table of who opened which task (the endpoint checks steps against it)

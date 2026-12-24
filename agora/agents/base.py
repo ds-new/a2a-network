@@ -24,7 +24,7 @@ from ..a2a.card import build_agent_card, card_extension, sign_agent_card, skill,
 from ..a2a.client import ROUND, A2AClient
 from ..a2a.egress import machine_at
 from ..a2a.server import A2AServer, RequestContext, TaskHandle
-from ..a2a.types import (Role, TaskNotCancelableError, TaskState, data_part, find_data, make_message,
+from ..a2a.types import (A2AError, Role, TaskNotCancelableError, TaskState, data_part, find_data, make_message,
                          text_part)
 from ..crypto import KeyPair
 from ..protocol.packing import Known, pack, sieve, unpack
@@ -121,6 +121,11 @@ class Metrics:
         self.counters[key] = self.counters.get(key, 0.0) + by
 
 
+def by_did(peers: "Peer | list[Peer] | None") -> dict[str, "Peer"]:
+    """One service of a kind, or several: by name, in the order in which their user would have them."""
+    return {p.did: p for p in ([peers] if isinstance(peers, Peer) else peers or ())}
+
+
 def _host(url: str) -> str:
     return url.split("//", 1)[-1].split("/", 1)[0].rsplit(":", 1)[0]
 
@@ -161,6 +166,7 @@ class AgoraAgent:
         self.keep_tasks_s = 86400.0                  # how long a finished task can still be read
         self.store.known, self.store.owner, self.store.lot = self.knows, self.did, lot_of(self.did)
         self._reacting: set[asyncio.Task] = set()      # to what has come in: not while whoever brought it waits
+        self.silent: dict[str, float] = {}             # a bank, an escrow or a carrier we work with that did not answer -> since when (see ``ask``)
         self.rng = random.Random(rng_seed)
         self.net_rng = random.Random(f"{rng_seed}/net")   # whom to gossip with: must not shift the draws decisions are made with
         self.metrics = Metrics()
@@ -338,6 +344,42 @@ class AgoraAgent:
         self.metrics.inc("a2a_sent")
         # (what was said before is not sent back with every answer: we have it)
         return await self.client.send_message(rpc_url, msg, configuration={"historyLength": 0})
+
+    async def ask(self, peer: Peer, data: dict) -> dict:
+        """Put something to a bank, an escrow or a carrier we work with, and keep in mind whether it was there. (An error is an answer: it is there.)"""
+        try:
+            res = await self.send(peer.rpc_url, data)
+        except A2AError:
+            self.silent.pop(peer.did, None)
+            raise
+        except Exception:
+            self.silent.setdefault(peer.did, clock.now())
+            raise
+        self.silent.pop(peer.did, None)
+        return res
+
+    def there(self, peers) -> list[Peer]:
+        """Those of them that answered when they were asked last, in the order given. (All of them, if that is none: somebody has to be asked.)"""
+        peers = list(peers)
+        return [p for p in peers if p.did not in self.silent] or peers
+
+    async def is_there(self, peer: Peer, within_s: float = 5.0) -> bool:
+        """Does it answer? Asked before something is begun that cannot be left halfway."""
+        try:
+            async with asyncio.timeout(within_s):
+                await self.ask(peer, {"type": "agora.hello", "from": self.did, "base": self.base_url, "want": self._want()})
+        except A2AError:
+            return True
+        except Exception:  # noqa: BLE001
+            self.silent.setdefault(peer.did, clock.now())
+            return False
+        return True
+
+    async def look_in(self, peers) -> None:
+        """Once per tick: are the ones that did not answer back again?"""
+        away = [p for p in peers if p.did in self.silent]
+        if away:
+            await asyncio.gather(*(self.is_there(p) for p in away))
 
     @staticmethod
     def status_data(result: dict, type_: str | None = None) -> dict | None:

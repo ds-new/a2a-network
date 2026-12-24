@@ -37,10 +37,11 @@ class Need:
     purpose: str = "use"            # "use" | "input" (feeds the agent's own production) | "sample" (to test and report on)
     asked_reviewers: bool = False   # evidence has been asked for once
     found: dict = field(default_factory=dict)    # what a model that reads made of the offers it was shown last: how many, how many are it, why
+    by: float | None = None         # goods: when they have to be there. What would take longer to make and to send is no answer (v0.8)
 
     def written(self) -> dict:
-        """As a node writes it down: without what is found out again with the next round, and what v0.4 would stop at."""
-        return {k: v for k, v in asdict(self).items() if k != "found"}
+        """As a node writes it down: without what is found out again with the next round, and what v0.4 would stop at (``by`` stands beside it)."""
+        return {k: v for k, v in asdict(self).items() if k not in ("found", "by")}
 
     def is_open(self, now: float | None = None) -> bool:
         now = clock.now() if now is None else now
@@ -55,6 +56,8 @@ class Need:
             out["quantity"] = self.quantity
         if self.only_producer:
             out["onlyProducer"] = self.only_producer
+        if self.by is not None:
+            out["daysLeft"] = round(max(0.0, self.by - clock.now()) / 86400.0, 1)
         return out
 
 
@@ -75,6 +78,7 @@ class UserProfile:
     explore: bool = True                 # may the agent occasionally show something outside stated interests?
     browse: bool = True                  # with attention to spare, does it look for what they might like among all it knows of?
     max_quantity: int = 2                # most units of one thing bought at once (a business buying inputs sets this high)
+    waiting_costs: float = 0.02          # of two that are otherwise as good, the one that is there sooner: what a day of waiting takes off a thing's worth
     max_lead_days: int = 14              # goods that are made when they are ordered: how long this principal will wait for them, and
     #                                      how long their money may be held for that (``shipping.leadDays`` of the offer and the checkout)
     trade: bool = False                  # buys inputs for its own production (raw materials, datasets)
@@ -130,11 +134,11 @@ class UserProfile:
 
     # ------------------------------------------------------------------- needs
     def add_need(self, *, text: str, kind: str, category: str, max_price: float, quantity: int = 1,
-                 ttl_s: float | None = 48 * 3600, only_producer: str | None = None, purpose: str = "use") -> Need:
-        """``max_price`` is per unit; ``quantity`` units are bought in one order."""
+                 ttl_s: float | None = 48 * 3600, only_producer: str | None = None, purpose: str = "use", by: float | None = None) -> Need:
+        """``max_price`` is per unit; ``quantity`` units are bought in one order. ``ttl_s``: for how long the agent looks. ``by``: when it has to be there."""
         need = Need(text=text, kind=kind, category=category, max_price=round(float(max_price), 2),
                     quantity=max(1, int(quantity)), deadline=None if ttl_s is None else clock.now() + ttl_s,
-                    only_producer=only_producer, purpose=purpose)
+                    only_producer=only_producer, purpose=purpose, by=by)
         self.needs.append(need)
         return need
 

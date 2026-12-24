@@ -13,6 +13,7 @@ request but the one for the (empty) page itself needs the bearer token from the 
     POST /local/invite, /local/join {invite}: friends who know each other already
     POST /local/taste           {category, like: 0..1} or {category, avoid: true}; {category} alone takes back what was said
     POST /local/unblock         {did}
+    POST /local/ready           {escrowId}: something that was made to order is ready, sooner than was promised: it is sent now
     POST /local/offer           {category, paid?}: make a batch now; {category, title, price, ...}: something that is not in the settings,
                                 {for: request}: for somebody who asked for it, who is told at once
 
@@ -25,6 +26,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import math
 import os
 import re
 from pathlib import Path
@@ -63,7 +65,7 @@ class Page:
     def app(self) -> Starlette:
         post = {"need": self.need, "need/cancel": self.cancel_need, "react": self.react, "judge": self.judge,
                 "complain": self.complain, "person": self.person, "invite": self.invite, "join": self.join,
-                "taste": self.taste, "unblock": self.unblock, "offer": self.offer}
+                "taste": self.taste, "unblock": self.unblock, "offer": self.offer, "ready": self.ready}
         return Starlette(routes=[
             Route("/local/ui", self.page, methods=["GET"]),
             Route("/local/state", self._guarded(self.state, act=False), methods=["GET"]),
@@ -125,7 +127,7 @@ class Page:
             raise ConfigError("quantity" if most else "category", f"your agent may order at most {most} of one thing at a time (max_quantity "
                               f"under [buy])" if most else "your agent may not order that: it buys inputs only (see [[buy.checkout_item]])")
         need = b.profile.add_need(text=n.text, kind=n.kind, category=n.category, max_price=n.max_price,
-                                  quantity=n.quantity, ttl_s=n.ttl_hours * 3600, purpose=n.purpose)
+                                  quantity=n.quantity, ttl_s=n.ttl_hours * 3600, purpose=n.purpose, by=None if n.within_days is None else clock.now() + n.within_days * 86400.0)
         return {"need": {**need.brief(), "status": need.status}, "_created": True}
 
     async def cancel_need(self, body: dict) -> dict:
@@ -233,6 +235,13 @@ class Page:
         self.buyer.blocked.discard(str(body.get("did")))
         return {"blocked": sorted(self.buyer.blocked)}
 
+    async def ready(self, body: dict) -> dict:
+        from .runtime import sell_face  # noqa: PLC0415
+        s, eid = sell_face(self.node.agent), str(body.get("escrowId"))
+        if s is None or not await s.made_ready(eid):
+            raise NoSuchThing("nothing is being made under that id")
+        return {"escrowId": eid, "sent": (s._orders.get(eid) or {}).get("fulfil") is not None}
+
     async def offer(self, body: dict) -> dict:
         from .runtime import _offer_brief, sell_face  # noqa: PLC0415
         s = sell_face(self.node.agent)
@@ -285,6 +294,7 @@ def _sale(s: MerchantAgent, eid: str, o: dict) -> dict:
     co = jws_decode_unverified(o["checkout"])[1]           # (our own quote)
     return {"title": co["lineItems"][0]["title"], "description": getattr(s.listings.get(o["sku"]), "description", ""), "quantity": o["qty"], "amount": co["total"]["amount"], "at": o["at"],
             "status": "notSent" if o["fulfil"] is None else "cameBack" if o.get("back") else "inEscrow" if eid in s.unsettled else "paidOut",
+            **({"readyAt": o["readyAt"], "escrowId": eid} if s.being_made(o) else {}),
             **({"madeFor": s.asked_words[o["sku"]]} if o["sku"] in s.asked_words else {})}
 
 
@@ -355,12 +365,16 @@ def buyers_view(b: ConsumerAgent, node) -> dict:
         "inbox": [item(oid, w) for oid, w in reversed(b.unseen.items())][:100], "turnedAway": turned,
         "arrived": [arrived(e, o) for e, o in b.open_orders.items() if o.get("deliveredAt") and not o.get("verdict")],
         "goingBack": [arrived(e, o) for e, o in b.open_orders.items() if o.get("returning")],
+        "beingMade": [{**arrived(e, o), "dueAt": o["dueAt"]} for e, o in b.open_orders.items() if b._not_due(o, now)],
+        "away": sorted(names.get(d, d[:20]) for d in b.silent),
         "openOrders": len(b.open_orders), "friends": [{"did": d, "name": names.get(d, "")} for d in b.friends], "people": people,
         "likes": {c: round(w, 2) for c, w in sorted(b.profile.likes.items(), key=lambda kv: -kv[1])[:30]},
         "dislikes": sorted(b.profile.dislikes), "onSale": dict(sorted(on_sale.items())[:200]), "blocked": [{"did": d, "name": names.get(d, "")} for d in sorted(b.blocked)][:100],
         "library": node.library(20), "attentionPerDay": b.profile.attention_per_day,
         "mandates": {"budget": b.budget, "maxItemPrice": b.max_item_price, "maxOrderAmount": b.max_order_amount,
-                     "maxQuantity": b.most_at_once(PHYSICAL, "")}}
+                     "maxQuantity": b.most_at_once(PHYSICAL, ""), "left": round(left, 2) if math.isfinite(left := sum(b.left_at(x) for x in b.open_payments)) else b.budget,
+                     # (when there is less than one thing may cost: from when on there is that much again)
+                     "moreAt": b.more_at(min(b.max_item_price, b.budget / max(1, len(b.open_payments)))) if left < min(b.max_item_price, b.budget) else None}}
 
 
 __all__ = ["Page", "buyers_view"]

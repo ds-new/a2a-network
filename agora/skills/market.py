@@ -14,7 +14,7 @@ from .. import clock
 from ..mind.reading import FITS, NO, OPEN
 from ..mind.skills import Skill
 from ..protocol.records import sign_instruction, verify_settlement
-from ..protocol.schema import INFORMATION, PHYSICAL, card_price_cap, endorsement_chain, verify_offer
+from ..protocol.schema import INFORMATION, PHYSICAL, card_price_cap, endorsement_chain, there_by, to_be_had, verify_offer
 from ..protocol.store import topic
 from ..ranking.pipeline import Candidate
 from ..ranking.retrieval import text_vector
@@ -46,10 +46,10 @@ def could_be(agent, item: Candidate, need) -> bool:
     """All but the words: is it the kind of thing, from somebody who comes into question, to be had by the piece and here, at a price
     that can come down to the limit? And not something the agent is done with."""
     o, price = item.offer, item.offer["price"]["amount"]
-    return (o["kind"] == need.kind and o["category"] == need.category and o["producer"] != agent.did and o["producer"] not in agent.blocked
+    return (o["kind"] == need.kind and o["category"] == need.category and o["producer"] != agent.did and o["producer"] not in agent.blocked and to_be_had(o, need.quantity)
             and (not need.only_producer or o["producer"] == need.only_producer) and o.get("minQuantity", 1) <= need.quantity
             and price <= need.max_price * (1.15 if agent.haggle else 1.0) and not agent.done_with(o, need) and agent.memory.may_ask(o["offerId"])
-            and (o["kind"] != PHYSICAL or (agent.profile.region in o["shipping"]["regions"]
+            and (o["kind"] != PHYSICAL or (agent.profile.region in o["shipping"]["regions"] and there_by(o["shipping"], need.by)
                                             and int(o["shipping"].get("leadDays", 0)) <= agent.profile.max_lead_days))
             and (price > 0 or o["offerId"] not in agent.memory.decided))
 
@@ -66,6 +66,8 @@ def need_fit(agent, item: Candidate, need) -> float:
     if o["producer"] == agent.did or (need.only_producer and o["producer"] != need.only_producer):
         return 0.0
     if o.get("minQuantity", 1) > need.quantity:   # a wholesale lot does not meet a need for one
+        return 0.0
+    if o["kind"] == PHYSICAL and not (there_by(o["shipping"], need.by) and to_be_had(o, need.quantity)):       # nor does what comes when it is too late, or is gone
         return 0.0
     said = agent.memory.reading(need.need_id, o)
     if said == NO or (said is None and agent.text_reader is not None and agent.text_reader.counts and to_read(need)):
@@ -147,7 +149,7 @@ def within_reach(agent, offer: dict, need=None, explore: bool = False) -> bool:
     seller they have seen enough of today? Asked before the best few are taken: what is not to be shown takes up no place."""
     p, price = agent.profile, offer["price"]["amount"]
     if (offer.get("minQuantity", 1) > (need.quantity if need is not None else p.max_quantity)
-            or offer["kind"] == PHYSICAL and p.region not in offer["shipping"]["regions"]):
+            or offer["kind"] == PHYSICAL and (p.region not in offer["shipping"]["regions"] or not to_be_had(offer, need.quantity if need is not None else 1))):
         return False
     if need is not None:        # (what its seller has just said it does not have is not found: the seller is asked, then)
         return price <= need.max_price * (1.15 if agent.haggle else 1.0) and agent.memory.may_ask(offer["offerId"])

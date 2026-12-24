@@ -700,8 +700,10 @@ def test_the_quote_says_whose_word_counts_for_the_parcel():
         await w.up()
         tok = await shop.produce("coffee")
         ours, shop.logistics = shop.logistics, peer(w.escrow)                 # a carrier she does not work with
+        assert (await alice.buy(cand(tok), reservation=40))["status"] == "rejected"      # (she has said which she works with, and the seller has none of them)
+        there, shop.there = shop.there, lambda peers: list(peers) or [shop.logistics]    # one that takes no notice of that
         assert (await alice.buy(cand(tok), reservation=40))["status"] == "walked"
-        shop.logistics = ours
+        shop.logistics, shop.there = ours, there
         assert (await alice.buy(cand(tok), reservation=40))["status"] == "completed"
     run(scenario)
 

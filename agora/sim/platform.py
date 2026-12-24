@@ -216,11 +216,13 @@ async def end_of_round(world, platform: Platform, shown: list[tuple[ConsumerAgen
             platform.store.add_record(res["parts"][0]["data"]["record"], e.did)
     for tok in world.labelers[0].store.recent_tokens("label", 1000):
         platform.store.add(tok)
-    for c in world.consumers:                                   # new tastes show in the demand figures
+    for c in world.consumers:                                   # new tastes show in the demand figures (and nobody's card runs out)
         if c.card_stale():
-            card = await c.share_card()
-            for m in world.sellers:
-                m.store.add(card)
+            await c.share_card()
+        card = platform.store.interest_cards.get(c.did)
+        for m in world.sellers if card is not None else ():
+            if m.store.interest_cards.get(c.did) != card:
+                m.store.add(card[0])
     platform.store.gc()
 
 

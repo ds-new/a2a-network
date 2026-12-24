@@ -10,11 +10,16 @@ Follows github.com/google-agentic-commerce/AP2 @ e1ea56d, docs/ap2/specification
 Profile differences from AP2 (documented in docs/PROTOCOL.md): compact JWS with
 EdDSA and did:key instead of SD-JWT VCs, so there is no selective disclosure;
 ``cnf`` carries ``{"kid": <agent did>}``; ``payment.budget`` is enforced as a
-cumulative spend limit by the credential provider rather than as single use.
+cumulative spend limit by the credential provider rather than as single use, and
+``payment_instrument`` says at which bank the account is (v0.8): each bank counts
+only what is paid there, so a mandate that several would take would be good for its
+budget at each of them.
 The ``vct`` values and constraint type names are AP2's.
 """
 
 from __future__ import annotations
+
+import math
 
 from .. import clock, ids
 from ..crypto import KeyPair, SignatureError, jws_decode_unverified, jws_sign, jws_verify, text_hash
@@ -62,18 +67,23 @@ def open_checkout_mandate(principal: KeyPair, agent_did: str, *, line_items: lis
                   "iat": t, "exp": t + ttl_s}, principal)
 
 
+def _account(holder: str, bank: str | None) -> dict:
+    return {"type": "agora.account", "holder": holder, **({"bank": bank} if bank else {})}
+
+
 def open_payment_mandate(principal: KeyPair, agent_did: str, *, max_amount: float, budget: float,
                          currency: str = "USD", allowed_payees: list[str] | None = None,
-                         ttl_s: float = 7 * 86400) -> str:
+                         ttl_s: float = 7 * 86400, bank: str | None = None) -> str:
+    """``bank``: where the account is that may be paid from. No other bank takes this mandate."""
     t = clock.now()
     constraints: list[dict] = [
         {"type": "payment.amount_range", "min": 0, "max": round(max_amount, 2), "currency": currency},
         {"type": "payment.budget", "max": round(budget, 2), "currency": currency},
     ]
-    if allowed_payees:
+    if allowed_payees is not None:      # (nobody at all, if the list is empty: before v0.8 that was taken for "anybody")
         constraints.append({"type": "payment.allowed_payees", "allowed": allowed_payees})
     return _sign({"vct": VCT_OPEN_PAYMENT, "constraints": constraints, "cnf": {"kid": agent_did},
-                  "payment_instrument": {"type": "agora.account", "holder": principal.did},
+                  "payment_instrument": _account(principal.did, bank),
                   "iat": t, "exp": t + ttl_s}, principal)
 
 
@@ -84,6 +94,15 @@ def standing_mandates(principal: KeyPair, agent_did: str, *, line_items: list[di
     return (open_checkout_mandate(principal, agent_did, line_items=line_items, ttl_s=ttl_s),
             open_payment_mandate(principal, agent_did, max_amount=max_amount, budget=budget,
                                  allowed_payees=allowed_payees, ttl_s=ttl_s))
+
+
+def payment_mandates(principal: KeyPair, agent_did: str, *, max_amount: float, budget: float, payees: dict[str, list[str]],
+                     ttl_s: float = 30 * 86400) -> dict[str, str]:
+    """What an agent may pay from accounts at several banks: a mandate for each, with an equal part of the budget. (Each bank counts what is paid there and
+    nothing else. So the parts have to add up to what the principal has agreed to, or an agent that is not what it seems could spend it once at every bank.)
+    ``payees``: whom it may pay at which bank."""
+    part = math.floor(100 * budget / max(1, len(payees)) + 1e-6) / 100
+    return {bank: open_payment_mandate(principal, agent_did, max_amount=max_amount, budget=part, allowed_payees=who, ttl_s=ttl_s, bank=bank) for bank, who in payees.items()}
 
 
 def renewed(token: str, principal: KeyPair, ttl_s: float = 30 * 86400) -> str:
@@ -112,11 +131,11 @@ def checkout_mandate(agent: KeyPair, checkout_token: str, ttl_s: float = 3600) -
 
 
 def payment_mandate(agent: KeyPair, *, transaction_id: str, payee: str, amount: float, currency: str,
-                    holder: str, ttl_s: float = 3600) -> str:
+                    holder: str, ttl_s: float = 3600, bank: str | None = None) -> str:
     t = clock.now()
     return _sign({"vct": VCT_PAYMENT, "transaction_id": transaction_id, "payee": {"did": payee},
                   "payment_amount": {"amount": round(amount, 2), "currency": currency},
-                  "payment_instrument": {"type": "agora.account", "holder": holder},
+                  "payment_instrument": _account(holder, bank),
                   "iat": t, "exp": t + ttl_s}, agent)
 
 
@@ -130,6 +149,12 @@ def _constraint(p: dict, ctype: str) -> dict | None:
 def most_at_once(rules: list[dict], kind: str, category: str) -> int:
     """How many of one thing these rules let an agent order at a time (0: none at all)."""
     return max((int(r.get("maxQuantity", 1)) for r in rules if r.get("kind") in (None, kind) and r.get("category") in (None, category)), default=0)
+
+
+def budget_of(open_payment: str) -> float | None:
+    """How much a standing mandate lets its agent pay in the time it is made out for (``mandate_term``). None: it does not say."""
+    got = (_constraint(jws_decode_unverified(open_payment)[1], "payment.budget") or {}).get("max")
+    return float(got) if is_amount(got) else None
 
 
 def order_rules(open_checkout: str) -> list[dict]:
@@ -156,8 +181,9 @@ def verify_checkout_chain(open_token: str, closed_token: str, *, merchant: str, 
     return op["iss"], checkout
 
 
-def verify_payment_chain(open_token: str, closed_token: str, *, spent: float = 0.0) -> tuple[str, dict]:
-    """Credential-provider-side check. Returns (principal DID, closed payment payload)."""
+def verify_payment_chain(open_token: str, closed_token: str, *, spent: float = 0.0, bank: str | None = None) -> tuple[str, dict]:
+    """Credential-provider-side check. Returns (principal DID, closed payment payload). ``bank``: who is asking; a mandate for an account at another bank is
+    no good here. (One that names no bank is from before v0.8, and good at the one bank its principal had.)"""
     op = _verify(open_token, VCT_OPEN_PAYMENT)
     agent_did = (op.get("cnf") or {}).get("kid")
     pp = _verify(closed_token, VCT_PAYMENT, expected_kid=agent_did)
@@ -176,6 +202,8 @@ def verify_payment_chain(open_token: str, closed_token: str, *, spent: float = 0
         raise MandateError("payee not allowed")
     if pp["payment_instrument"]["holder"] != op["payment_instrument"]["holder"] or op["payment_instrument"]["holder"] != op["iss"]:
         raise MandateError("payment instrument is not the principal's")
+    if bank is not None and not {op["payment_instrument"].get("bank"), pp["payment_instrument"].get("bank")} <= {None, bank}:
+        raise MandateError("this mandate is for an account at another bank")
     return op["iss"], pp
 
 

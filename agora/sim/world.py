@@ -47,7 +47,7 @@ from ..agents.infra import BankAgent, EscrowAgent, LabelerAgent, LogisticsAgent
 from ..agents.merchant import Listing, MerchantAgent, make_producer_brain
 from ..agents.prosumer import ProsumerAgent
 from ..agents.social import SocialPrefs
-from ..crypto import KeyPair
+from ..crypto import KeyPair, jws_decode_unverified
 from ..llm import llm_config, shared_client
 from ..mind.brain import LLMBrain
 from ..mind.producer_brain import ProducerRuleBrain, SpamBrain
@@ -57,7 +57,7 @@ from ..mind.trajectory import Trajectories
 from ..net import HttpServerGroup, MemoryNetwork, free_port
 from ..protocol import store as object_store
 from ..protocol.records import NOT_AS_DESCRIBED, not_wanted
-from ..protocol.schema import INFORMATION, PHYSICAL
+from ..protocol.schema import INFORMATION, PHYSICAL, days_until_there
 from ..ranking.for_you import reputation_scores
 from ..ranking.pipeline import Candidate
 from ..ranking.visibility import INTERSTITIAL, NOTICE
@@ -215,6 +215,20 @@ class SimConfig:
     #                                of products, each maker has this share (None: nobody makes anything for a request by what it says)
     on_the_spot: bool = False      # ... True: and they still make a batch of whatever comes next when somebody asks for something they have not got (which before was
     #                                all they could do, and is what was asked for one time in six). Ten seeds: the same requests met, and an eighth more unsold
+    # ---- v0.8: time (see World._payday for the money)
+    lead_days: int = 3            # what is made to order is ready so many days after it was paid for (0: at once, as in every run before v0.8)
+    one_off: float = 0.1          # ... and costs so much more to make alone than in a batch, as a share of what such a thing usually sells for
+    hurry: float = 1 / 3          # share of what persons need (goods) that has to be there within two days
+    waiting: float = 0.02         # what a day between asking for a thing and having it takes off its worth
+    shows: int = 3                # of each category a maker to order has so many things on show that are not made yet, and makes for the shelf only what is ordered
+    #                               again and again (0: as before v0.8, it makes a batch of whatever comes next, and more of it the more is asked for)
+    shelf: str = "pieces"         # what it keeps on its shelf all the same: "pieces", one each of several things; "batches" of one thing; or "none"
+    shelf_days: float = 21.0      # ... and how long that is to last, at the rate at which things were taken from it lately
+    says_gone: bool = True        # who sells the last piece of a thing says so (False: it stays on offer until somebody asks for it, as before v0.8)
+    banks: int = 1                # everybody has an account at each, with an equal part of their money; the escrows keep theirs at one each, in turn
+    carriers: int = 1
+    down: tuple = ()              # who is away, and when: (name, from which hour, until which hour)
+    failover: bool = True         # who does not answer is passed over for another (False: whoever comes first on the list is waited for, as before v0.8)
     needs_are_needs: bool = False  # ... and what somebody asked for is worth to them, when it comes, what it was worth when they asked. (Else, as with everything: less,
     #                                if they have bought something else of that category in the meantime. Which of the two is true of people, no simulation knows:
     #                                with this, nothing takes the place of what was asked for; without it, anything of the category does.)
@@ -256,7 +270,11 @@ class SimConfig:
     def agents(self) -> int:
         bad = BAD_ACTORS - (0 if self.reviewers else 1) if self.scammers else 0
         return (self.consumers + self.physical_producers + self.info_producers + self.suppliers + self.data_vendors
-                + self.reviewers + bad + SERVICE_AGENTS)
+                + self.reviewers + bad + self.services)
+
+    @property
+    def services(self) -> int:
+        return SERVICE_AGENTS + self.banks + self.carriers - 2
 
 
 class Principal:
@@ -278,6 +296,8 @@ class Principal:
         self.spent: list[tuple[float, float]] = []            # (when, how much) of what was kept
         self.owned: list[tuple[float, str, str]] = []         # (when, kind, category) of what was kept
         self.worth: dict[str, list[float]] = defaultdict(list)   # offer -> what it was worth when it arrived
+        self.picked_at: dict[str, float] = {}     # what they chose to buy themselves -> when
+        self.agent: ConsumerAgent | None = None   # who acts for them
         self.sent_back: set[str] = set()
         self.disappointed: Counter = Counter()    # seller -> things that arrived broken
         self.rounds_lived = 0
@@ -298,15 +318,21 @@ class Principal:
         return 0.8 if cat in self.favorites else 0.0 if cat in rest[:2] else PRIOR
 
     # ------------------------------------------------------------ money and appetite
+    def on_its_way(self) -> list[tuple[str, str, float]]:
+        """What has been paid for and has not come yet (kind, category, how much). They know of it: who has ordered a jacket does not order another one the next day
+        because the first is still being made, and has less to spend. (Until v0.8 everything came at once, and there was nothing to know.)"""
+        orders = self.agent.open_orders.values() if self.agent is not None and self.world.cfg.budgets else ()
+        return [(o["kind"], jws_decode_unverified(o["offer"])[1]["category"], float(o["amount"])) for o in orders if not o.get("returning")]
+
     def left(self) -> float:
         """What is left of the week's budget."""
         if not self.world.cfg.budgets:
             return math.inf
         since = clock.now() - 7 * 24 * HOUR
-        return self.week - sum(a for t, a in self.spent if t >= since)
+        return self.week - sum(a for t, a in self.spent if t >= since) - sum(a for *_, a in self.on_its_way())
 
-    def appetite(self, kind: str, cat: str) -> float:
-        """How much this person still wants of a category: less right after getting some of it."""
+    def appetite(self, kind: str, cat: str, coming: bool = True) -> float:
+        """How much this person still wants of a category: less right after getting some of it, and with some of it on its way (``coming``)."""
         if not self.world.cfg.budgets:
             return 1.0
         dent, tau = (0.65, 72 * HOUR) if kind == PHYSICAL else (0.3, 24 * HOUR)
@@ -314,14 +340,18 @@ class Principal:
         for t, k, c in self.owned:
             if c == cat and k == kind:
                 out *= 1.0 - dent * math.exp(-(clock.now() - t) / tau)
-        return out
+        return out * (1.0 - dent) ** sum((k, c) == (kind, cat) for k, c, _ in self.on_its_way()) if coming else out
 
     def kept(self, offer: dict, amount: float) -> None:
         """Something arrived and stays. Its worth is what it is worth now: the second pair of shoes this week
         is worth less than the first."""
-        self.worth[offer["offerId"]].append(self.valuation(offer))
+        self.worth[offer["offerId"]].append(self.valuation(offer) * self.after_waiting(self.picked_at.pop(offer["offerId"], None)))
         self.owned.append((clock.now(), offer["kind"], offer["category"]))
         self.spent.append((clock.now(), amount))
+
+    def after_waiting(self, since: float | None) -> float:
+        """What is left of the worth of a thing that comes so long after it was asked for or picked out."""
+        return 1.0 if since is None else max(0.0, 1.0 - self.world.cfg.waiting * (clock.now() - since) / (24 * HOUR))
 
     def worth_of(self, offer: dict) -> float:
         got = self.worth.get(offer["offerId"])
@@ -341,7 +371,7 @@ class Principal:
         if q is None or offer["category"] not in self.affinity:
             return 0.0
         a = self.affinity[offer["category"]]
-        want = self.appetite(offer["kind"], offer["category"])
+        want = self.appetite(offer["kind"], offer["category"], coming=False)          # (when it comes, what counts is what they have)
         if offer["kind"] == PHYSICAL:
             ref = PHYSICAL_CATS[offer["category"]][0]
             if not self.world.cfg.budgets:
@@ -400,12 +430,14 @@ class Principal:
                 r.actions.add(act)
         price = offer["price"]["amount"]
         if offer["kind"] == PHYSICAL:
-            r.reservation = round(min(left, self.worth_about(PHYSICAL, offer["category"])), 2)
+            r.reservation = round(min(left, self.worth_about(PHYSICAL, offer["category"]) * (1.0 - self.world.cfg.waiting * days_until_there(offer["shipping"]))), 2)
             z = 5 * a + 1.5 * (look - 0.5) - 2.5 * max(0.0, price / max(0.01, r.reservation) - 1) - 3.3
             r.wants_buy = rng.random() < 0.4 * want * sigmoid(z) and r.reservation > 1.0
         elif price > 0:
             r.reservation = round(min(left, self.worth_about(INFORMATION, offer["category"])), 2)
             r.wants_buy = price <= r.reservation and rng.random() < 0.5 * want * sigmoid(5 * a + 2 * (look - 0.5) - 3.0)
+        if r.wants_buy:
+            self.picked_at[offer["offerId"]] = clock.now()
         return r
 
     def inspect(self, offer: dict) -> tuple[bool, int]:
@@ -455,8 +487,9 @@ class Principal:
             want = self.appetite(PHYSICAL, cat)
             if want < 0.55 or left < 0.8 * ref:   # has just got some, or cannot afford it this week: not a need
                 return None
+            soon = random.Random(f"{self.world.cfg.seed}/{self.name}/hurry/{self.rounds_lived}").random() < self.world.cfg.hurry
             return {"text": f"need {rng.choice(items)} ({cat})", "kind": PHYSICAL, "category": cat,
-                    "max_price": round(min(left, self.worth_about(PHYSICAL, cat)), 2)}
+                    "max_price": round(min(left, self.worth_about(PHYSICAL, cat)), 2), **({"by": clock.now() + 48 * HOUR} if soon else {})}
         items, _ = INFO_CATS[cat]
         if left < 1.0:
             return None
@@ -538,6 +571,7 @@ class World:
         self.labs: list[ProsumerAgent] = []
         self.buyer_role: dict[str, str] = {}
         self.rounds: list[dict] = []
+        self.week_ends: list[dict] = []               # what the makers had made and sold by the end of each week
         self.deals: list[dict] = []
         self.principals: dict[str, object] = {}
         self.need_log: dict[str, dict] = {}
@@ -558,6 +592,7 @@ class World:
             from . import worded  # noqa: PLC0415  (which is made of what is in this module)
             self.worded = worded
         self.met_before: set[frozenset] = set()       # pairs of persons who knew each other from the start
+        self._away: set[str] = set()                  # services that are down in this round
 
     # ------------------------------------------------------------------ setup
     def _port(self) -> int:
@@ -575,8 +610,19 @@ class World:
         return KeyPair.from_seed(f"agora:{name}").did
 
     def _fund(self, did: str, amount: float) -> None:
-        self.bank.open_account(did, amount)
+        part = round(amount / len(self.banks), 2)
+        for i, b in enumerate(self.banks):
+            b.open_account(did, part if i else round(amount - part * (len(self.banks) - 1), 2))
         self.initial_money += amount
+
+    def _who_is_away(self) -> None:
+        """Services that are down for a while (``down``): nobody answers at their address."""
+        hour = len(self.rounds) * self.cfg.round_hours
+        away = {name for name, since, until in self.cfg.down if since <= hour < until}
+        services = self.agents[: self.cfg.services]
+        self._away = {a.did for a in services if a.name in away}
+        if self.cfg.transport == "memory":
+            self.net.away = {f"127.0.0.1:{a.port}" for a in services if a.did in self._away}
 
     def _has_model(self, name: str) -> bool:
         """(Its own draw: the rest of the world stays as it is without.)"""
@@ -608,6 +654,8 @@ class World:
         face.make_listing = self._factory(face)
         face.on_publish = self._register_truth
         face.private_prices = self.cfg.private_prices and self.cfg.news_only
+        face.shows, face.says_what_is_gone = self.cfg.shows, self.cfg.says_gone
+        face.keeps_a_shelf, face.by_the_piece, face.shelf_days = self.cfg.shelf != "none", self.cfg.shelf == "pieces", self.cfg.shelf_days
         if self.cfg.words:
             face.on_propose = lambda did, offer, request: self.worded.note_answer(self, face, did, offer, request)
             if meta["honest"] and meta["role"] in ("maker", "media", "creator", "reviewer"):
@@ -637,7 +685,7 @@ class World:
         self._fund(owner.key.did, capital)
         self.principals[self._did(owner.name)] = owner
         return dict(
-            principal=owner, principal_key=owner.key, profile=prof, bank=self._bank_peer, escrows=self._escrow_peers,
+            principal=owner, principal_key=owner.key, profile=prof, bank=self._bank_peer, escrows=self._escrow_peers, bank_of=self._bank_of,
             logistics=self._carrier_peer, labelers={self.labelers[0].did}, use_x_skills=False,
             brain=make_consumer_brain(llm=False, explore_rate=0.0, pull=self.cfg.buyer_pull),
             budget=capital * 20, max_item_price=round(top * 2.0, 2),
@@ -671,21 +719,23 @@ class World:
             self.http = httpx.AsyncClient(timeout=60, trust_env=False,
                                           limits=httpx.Limits(max_connections=200, max_keepalive_connections=100))
         kw = {"http": self.http}
-        self.bank = BankAgent("bank", port=self._port(), **kw)
-        self.logistics = LogisticsAgent("swiftship", port=self._port(), confirm_return=self._parcel_came_back,
-                                        confirm_delivery=self._parcel_handed_over, **kw)
-        self._bank_peer, self._carrier_peer = self._peer(self.bank), self._peer(self.logistics)
-        self.escrows = [EscrowAgent(n, port=self._port(), fee_bps=fee, bank=self._bank_peer,
-                                    carriers={self.logistics.did}, **kw)
-                        for n, fee in (("escrow-a", 50), ("escrow-b", 80))]
+        self.banks = [BankAgent("bank" if i == 0 else f"bank-{i + 1}", port=self._port(), **kw) for i in range(cfg.banks)]
+        self.carriers = [LogisticsAgent("swiftship" if i == 0 else f"swiftship-{i + 1}", port=self._port(), confirm_return=self._parcel_came_back,
+                                        confirm_delivery=self._parcel_handed_over, **kw) for i in range(cfg.carriers)]
+        self.bank, self.logistics = self.banks[0], self.carriers[0]
+        self._bank_peer, self._carrier_peer = [self._peer(b) for b in self.banks], [self._peer(x) for x in self.carriers]
+        self.escrows = [EscrowAgent(n, port=self._port(), fee_bps=fee, bank=self._bank_peer[i % cfg.banks],
+                                    carriers={x.did for x in self.carriers}, **kw)
+                        for i, (n, fee) in enumerate((("escrow-a", 50), ("escrow-b", 80)))]
+        self._bank_of = {e.did: e.bank.did for e in self.escrows}
         trusted = {e.did for e in self.escrows}
         self._escrow_peers = [self._peer(e) for e in self.escrows]
         self.labelers = [LabelerAgent("labeler-strict", port=self._port(), min_refunds=2, refund_rate=0.3,
                                       trusted_escrows=trusted, **kw),
                          LabelerAgent("labeler-lenient", port=self._port(), min_refunds=4, refund_rate=0.5,
                                       trusted_escrows=trusted, **kw)]
-        self.agents = [self.bank, self.logistics, *self.escrows, *self.labelers]
-        sell_kw = dict(escrows=self._escrow_peers, logistics=self._carrier_peer)
+        self.agents = [*self.banks, *self.carriers, *self.escrows, *self.labelers]
+        sell_kw = dict(escrows=self._escrow_peers, logistics=self._carrier_peer, ship_days=0)       # (parcels are there at once: see ARCHITECTURE, 17)
 
         def base(seed: int) -> dict:
             return dict(port=self._port(), trusted_escrows=trusted, rng_seed=seed, **kw)
@@ -711,6 +761,7 @@ class World:
                 ref = PHYSICAL_CATS[c][0]
                 caps[c] = {"kind": PHYSICAL, "base_price": round(ref * rng.uniform(0.95, 1.2), 2),
                            "unit_cost": round(ref * (PROCESS_SHARE if with_inputs else PROCESS_SHARE + RAW_SHARE), 2)}
+                caps[c].update(lead_days=cfg.lead_days, one_off=round(ref * cfg.one_off, 2))
                 if with_inputs:
                     caps[c].update(inputs={raw(c): 1}, input_price={raw(c): round(ref * RAW_SHARE, 2)})
             sell = dict(capabilities=caps, brain=self._producer_brain(name, seed=i), regions=regions,
@@ -803,7 +854,7 @@ class World:
                 sell=dict(capabilities={c: {"kind": INFORMATION, "unit_cost": 0.0, "base_price": 0.0, "advises": True}
                                         for c in cats},
                           brain=lab_brain, referral_bps=0, regions=[region], **sell_kw),
-                buy=dict(principal=lab, principal_key=lab.key, profile=prof, bank=self._bank_peer,
+                buy=dict(principal=lab, principal_key=lab.key, profile=prof, bank=self._bank_peer, bank_of=self._bank_of,
                          escrows=self._escrow_peers, logistics=self._carrier_peer, labelers={self.labelers[0].did},
                          use_x_skills=False, brain=make_consumer_brain(llm=False, explore_rate=0.0, pull=cfg.buyer_pull),
                          budget=capital, max_item_price=220.0),
@@ -841,10 +892,11 @@ class World:
             use_x = (i % 2 == 0) if n_x == cfg.consumers / 2 else i < n_x
             prof = p.stated_profile(random.Random(i))
             prof.use_evidence, prof.compare_quotes = cfg.evidence, cfg.compare_quotes
-            buy = dict(principal=p, principal_key=p.key, profile=prof, bank=self._bank_peer, escrows=escrow_peers,
+            buy = dict(principal=p, principal_key=p.key, profile=prof, bank=self._bank_peer, bank_of=self._bank_of, escrows=escrow_peers,
                        logistics=self._carrier_peer, labelers=labelers, reviewers=relies_on,
                        brain=make_consumer_brain(**self._thinks(name), pull=cfg.buyer_pull), use_x_skills=use_x,
-                       budget=p.week if cfg.budgets else cfg.starting_balance * 0.8, max_item_price=150.0)
+                       budget=(p.week if cfg.rounds * cfg.round_hours <= 168 else round(p.week * 30 / 7, 2)) if cfg.budgets
+                       else cfg.starting_balance * 0.8, max_item_price=150.0)      # (a mandate's budget is for its thirty days)
             if prof.disclosure != "private" and p.open_to_people < cfg.social:
                 buy["social"] = SocialPrefs(adult=True, languages=p.languages, contact={"name": name, "contact": f"{name}@example.org"})
             self._fund(p.key.did, p.week if cfg.budgets else cfg.starting_balance)
@@ -861,6 +913,7 @@ class World:
             else:
                 c = ConsumerAgent(name, **buy, **base(i))
                 self.agents.append(c)
+            p.agent = c
             prof.exact_words = cfg.exact_words
             if self._has_model(name):
                 c.take_reader(Reader(self._client(), log=self._log(), looks_on=cfg.llm_looks_on))
@@ -871,6 +924,9 @@ class World:
             persons.append(c)
         self.consumers = persons
         self.buy_faces = persons + self.buy_faces + [n.buyer for n in self.labs]
+        for face in (*self.buy_faces, *self.sellers) if not cfg.failover else ():
+            face.there = list                      # type: ignore[method-assign]
+            face._another_way = lambda: False      # type: ignore[attr-defined]
         self.merchants = self.sellers   # v0.2 name
         self.platform = platform_sim.centralize(self) if cfg.platform else None
 
@@ -881,7 +937,7 @@ class World:
             else:
                 await self.servers.start(a.app, a.port)
         # no directory: everyone knows the service agents and three random agents; gossip does the rest
-        service_urls = [a.base_url for a in (self.bank, self.logistics, *self.escrows, *self.labelers)]
+        service_urls = [a.base_url for a in (*self.banks, *self.carriers, *self.escrows, *self.labelers)]
         self._service_urls = service_urls
         await self._gather([a.bootstrap(service_urls, pinned=True) for a in self.agents])
         await self._gather([a.bootstrap([x.base_url for x in rng.sample(self.agents, 3)]) for a in self.agents])
@@ -942,7 +998,7 @@ class World:
             owner = Business(self, name, set(), random.Random(i))
             owner.inspect = lambda offer: (True, 5)   # type: ignore[method-assign]
             sock = ConsumerAgent(name, principal=owner, principal_key=owner.key, profile=UserProfile(region="SG", disclosure="private"),
-                                 bank=self._bank_peer, escrows=self._escrow_peers, logistics=self._carrier_peer, labelers=set(),
+                                 bank=self._bank_peer, bank_of=self._bank_of, escrows=self._escrow_peers, logistics=self._carrier_peer, labelers=set(),
                                  use_x_skills=False, budget=400.0, max_item_price=150.0, **self._base(900 + i))
             self.bad |= {sock.did, owner.key.did}
             self.principals[sock.did] = owner
@@ -1114,7 +1170,18 @@ class World:
             await face.complain(settlement)
             self.found_out += 1
 
+    def _payday(self, r: int) -> None:
+        """A new week, a new week's money, and their agents may spend it. (Before v0.8 nobody was paid after the first week: whoever ran the market for longer
+        saw it stop in the second, because its buyers had nothing left.)"""
+        if not self.cfg.budgets or not r or r * self.cfg.round_hours % 168:
+            return
+        for c in self.consumers:
+            p = self.principals[c.did]
+            self._fund(p.key.did, p.week)          # type: ignore[attr-defined]
+
     async def run_round(self, r: int) -> dict:
+        self._who_is_away()
+        self._payday(r)
         await self._find_out()
         if self.cfg.reentry and self.cfg.scammers:
             await self._reenter(r)
@@ -1122,7 +1189,7 @@ class World:
             need = self.principals[c.did].maybe_need()
             if need:
                 n = c.profile.add_need(**need)
-                self.need_log[n.need_id] = {"consumer": c.did, "round": r, "created": n.created_at, "x": c.skills.has("x_rank"),
+                self.need_log[n.need_id] = {"consumer": c.did, "round": r, "created": n.created_at, "kind": n.kind, "x": c.skills.has("x_rank"),
                                             "disclosure": c.profile.disclosure}
         for node in self.labs:
             self._plan_samples(node)
@@ -1136,8 +1203,9 @@ class World:
             await self._gather([a.gossip_round(fanout=2) for a in self.agents])
             for a in self.agents:        # (what the news has set them doing)
                 await a.idle()
-        for a in (self.bank, self.logistics, *self.escrows):   # the others do this in their own step
-            await a.upkeep()
+        for a in (*self.banks, *self.carriers, *self.escrows):   # the others do this in their own step
+            if a.did not in self._away:
+                await a.upkeep()
         reports = await self._gather([b.step() for b in self.buy_faces])    # every buy drive
         for a in self.agents:
             await a.idle()
@@ -1151,8 +1219,43 @@ class World:
             losses = [c.train() for c in self.consumers]
         stats = self._round_stats(r, reports[: len(self.consumers)], prod, fb_before, losses, len(new_labels))
         self.rounds.append(stats)
+        if len(self.rounds) % self._per_week == 0 or len(self.rounds) == self.cfg.rounds:
+            self.week_ends.append(self._made_and_sold())
         self.vclock.advance(self.cfg.round_hours * 3600)
         return stats
+
+    @property
+    def _per_week(self) -> int:
+        """Rounds in a week."""
+        return max(1, round(168 / self.cfg.round_hours))
+
+    def _made_and_sold(self) -> dict:
+        """What the makers have made, sold and still have, up to now."""
+        makers = [n.seller for n in self.both if self.meta[n.did]["role"] == "maker"]
+        shelf = [self._shelf(m) for m in makers]
+        return {"units_made": int(sum(m.metrics.counters.get("units_made", 0) for m in makers)),
+                "made_at_cost": round(sum(m.metrics.counters.get("made_at_cost", 0.0) for m in makers), 2),
+                "units_sold": sum(s["units_sold"] for s in shelf), "units_unsold": sum(s["units_unsold"] for s in shelf),
+                "unsold_at_cost": round(sum(s["unsold_at_cost"] for s in shelf), 2)}
+
+    def _weeks(self) -> list[dict]:
+        """The same questions week by week: does the market last, or was it only good for one? (Until v0.8 no run was longer than a week, and nobody knew that
+        the second one was worse.) What was asked for in the last two days is left out: there was no time for it."""
+        out, last, n = [], len(self.rounds) - round(48 / self.cfg.round_hours), self._per_week
+        for w, end in enumerate(self.week_ends):
+            before = self.week_ends[w - 1] if w else dict.fromkeys(end, 0)
+            needs = [x for x in self.need_log.values() if x["round"] // n == w and x["round"] < last]
+            met = [x for x in needs if "satisfied" in x]
+            mine = [d for d in self.deals if d["round"] // n == w and d["buyer_role"] == "person" and d["status"] == "completed"]
+            cost = sum((d["cost"] or 0.0) * d["quantity"] for d in mine if d["kind"] == PHYSICAL)
+            worth, paid = sum(d["worth"] for d in mine), sum(d["amount"] for d in mine)
+            out.append({"week": w + 1, "needs": len(needs), "met": len(met), "share_met": round(len(met) / len(needs), 3) if needs else None,
+                        "met_goods": [sum(x["kind"] == PHYSICAL for x in met), sum(x["kind"] == PHYSICAL for x in needs)],
+                        "hours_until_met": round(statistics.median((x["satisfied"] - x["created"]) / HOUR for x in met), 1) if met else None,
+                        "value_created": round(worth - cost, 2), "to_persons": round(worth - paid, 2), "deals": len(mine),
+                        **{k: round(end[k] - before[k], 2) for k in ("units_made", "made_at_cost", "units_sold")},
+                        "units_unsold": end["units_unsold"], "unsold_at_cost": end["unsold_at_cost"]})
+        return out
 
     def _log_deals(self, r: int, reports: list[dict]) -> None:
         for face, rep in zip(self.buy_faces, reports):
@@ -1175,7 +1278,12 @@ class World:
                     "last": TOUCH.get(o.get("via"), "other"), "why": o.get("why"),
                     "honest": lst is None or lst.honest, "purpose": o.get("purpose", "use"), "quotes": o.get("quotes", 1), "tested": bool(o.get("tested")),
                     "quality": None if lst is None else (lst.quality if lst.honest else 0.0),
-                    "cost": None if lst is None else lst.cost})
+                    "cost": None if lst is None else self._cost_of(o, lst)})
+
+    def _cost_of(self, outcome: dict, lst: Listing) -> float:
+        """What a unit cost its maker: that is written down with the order (a thing can be made in a batch today, and by the piece next week)."""
+        order = next((m._orders.get(outcome.get("escrowId")) for m in self.sellers if m.did == outcome["producer"]), None) or {}
+        return order.get("unitCost", lst.cost)
 
     def _round_stats(self, r, reports, prod, fb_before, losses, n_labels) -> dict:
         grp: dict[str, dict] = defaultdict(lambda: defaultdict(list))
@@ -1346,7 +1454,7 @@ class World:
                 "paid_out_to_bad_actors": round(sum(s["amount"] for s in released if s["buyer"] not in bad and s["merchant"] in bad), 2),
                 "passed_between_bad_actors": round(sum(sp["amount"] for s in released if s["buyer"] in bad
                                                        for sp in s["splits"] if sp["to"] in bad), 2),
-                "money_conserved": abs(sum(self.bank.balances.values()) - self.initial_money) < 1e-6,
+                "money_conserved": abs(sum(x for b in self.banks for x in b.balances.values()) - self.initial_money) < 1e-6,
                 "offers_published": len(self.truth), "needs_created": len(self.need_log),
                 "a2a_messages": int(sum(a.count("a2a_sent") for a in self.agents)),
                 "intents": int(sum(c.metrics.counters.get("intents", 0) for c in self.buy_faces)),
@@ -1359,6 +1467,7 @@ class World:
             "network": self._network(),
             "safety": self._safety(settlements, bad),
             "welfare": self._welfare(settlements),
+            "weeks": self._weeks(),
             "prices": self._prices(),
             "people": self._people(),
             **({"models": self._models()} if self.cfg.llm else {}), **({"words": self.worded.summary(self)} if self.cfg.words else {}),
@@ -1422,6 +1531,7 @@ class World:
         return {"value_created": round(worth - cost, 2), "to_persons": round(worth - paid, 2),
                 "to_sellers": round(paid - cost - to_platform - to_referrers - fees, 2), "to_platform": round(to_platform, 2),
                 "to_referrers": round(to_referrers, 2), "to_escrows": round(fees, 2),
+                "goods_made_at_cost": round(sum(n.seller.metrics.counters.get("made_at_cost", 0.0) for n in makers), 2),
                 "goods_made_and_not_sold_at_cost": round(sum(self._shelf(n.seller)["unsold_at_cost"] for n in makers), 2)}
 
     def _prices(self) -> dict:

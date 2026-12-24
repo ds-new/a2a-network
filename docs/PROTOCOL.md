@@ -1,4 +1,4 @@
-# Agora 协议参考（v0.5）
+# Agora 协议参考（v0.8）
 
 这份文档写的是**现在的**协议。每一版改了什么，见 `CHANGELOG.md`；和 v0.4、v0.3 不同的地方集中在第 9 节。
 
@@ -112,15 +112,19 @@
 
 | type | 主要字段 | 返回与规则 |
 |---|---|---|
-| `agora.rfq` | `offer`, `endorsement?`, `signed`（`{target, offerId, quantity, region, escrows[]}`） | `INPUT_REQUIRED` + `agora.quote {checkout, unitPrice, round, final, accepted, listPrice}`。买方是谁由签名决定。`offer` 可以是同一件货改价之前的那张，按现价报；过期的、已经换成别的说法（标题、描述、正文等变了，见第 6 节）的，不受理。数量低于起订量、买方就是卖方自己、没货、不发到这个地区：`REJECTED`。同一买方最多同时开 4 个议价，再开就挤掉它自己最早的一个；整张表最多 400 个，满了先挤没有买过东西的陌生人 |
+| `agora.rfq` | `offer`, `endorsement?`, `signed`（`{target, offerId, quantity, region, escrows[], carriers[]?}`） | `INPUT_REQUIRED` + `agora.quote {checkout, unitPrice, round, final, accepted, listPrice}`。买方是谁由签名决定。`offer` 可以是同一件货改价之前的那张，按现价报；过期的、已经换成别的说法（标题、描述、正文等变了，见第 6 节）的，不受理。数量低于起订量、买方就是卖方自己、没货、不发到这个地区、双方没有一家都信的托管方或承运方：`REJECTED`。拿来的 Offer 如果已经不是今天这一张，`agora.error` 里附上今天这一张（`offer`，v0.8）：可能是卖完了，也可能现在要接单再做。同一买方最多同时开 4 个议价，再开就挤掉它自己最早的一个；整张表最多 400 个，满了先挤没有买过东西的陌生人 |
 | `agora.counter` | `price`, `signed` | 新的 `agora.quote`；一次议价最多 20 轮，再多就 `REJECTED` |
 | `agora.walk` | `signed` | `REJECTED`。价格谈好之后付款没成的买方也用它告诉卖方不必再等 |
 | `agora.accept` | `checkoutMandate`, `openCheckoutMandate`, `signed` | `agora.awaiting_funding {escrow, escrowUrl, checkout, amount}`。必须是对最新那张报价单的授权。不占库存，重复发送没有效果 |
-| `agora.funded` | `escrowId`, `checkout`, `checkoutMandate`, `openCheckoutMandate`, `signed`；可以发在任务上，也可以单独发（卖方重启过、任务过期了） | 卖方向托管方核实后锁定合约、发货，返回 `COMPLETED` + `agora.fulfilment {kind, delivery 或 content}`；履约不了就让托管方取消并全额退款，返回 `REJECTED`。同一张报价单只履行一次，再问一次得到同一份交付物 |
+| `agora.funded` | `escrowId`, `checkout`, `checkoutMandate`, `openCheckoutMandate`, `signed`；可以发在任务上，也可以单独发（卖方重启过、任务过期了） | 卖方向托管方核实后锁定合约、发货，返回 `COMPLETED` + `agora.fulfilment {kind, delivery 或 content}`；履约不了就让托管方取消并全额退款，返回 `REJECTED`。同一张报价单只履行一次，再问一次得到同一份交付物。**接单之后才做的东西还没做好时，任务停在 `WORKING`，状态消息是 `agora.being_made {escrowId, readyAt}`（v0.8）；单独发来的询问得到同样的回答。做好、发出，任务才 `COMPLETED`** |
+
+**用哪家托管方、哪家承运方，由双方一起定。** `escrows[]`、`carriers[]` 是买方信得过、而且此刻联系得上的几家，按自己的偏好排；卖方取其中第一家自己也用、也联系得上的，写进报价单。没有 `carriers[]` 的（v0.7 的买方），用卖方自己的第一家，和以前一样。
+
+**「还在做」最多说到报价单写明的那一天。** 买方收到 `agora.being_made`，以「付款时间 + 报价单上的 `leadDays`」和 `readyAt` 里较早的一个为准：到那时为止，卖方不算迟，这条需求等着这一单，每小时最多问一次；过了还没有，就和别的没交付的订单一样，到托管方的取回时间把钱拿回来。报价单上没写 `leadDays` 的，说「还在做」等于没交付。在 v0.7 里，接单再做的东西付了款当场就发走，报价上的天数只有托管方当真。
 
 **卖方拿出来的交付物只是一个说法，买方自己验。** 实物：报价单上写明的那家承运方签的、对得上这张报价单的签收回执。信息：正文的哈希等于 Offer 承诺的，谁递过来都行；另一篇正文、但有卖方为这一单签的名，那是卖方作假的证据，拿去争议。除此之外什么都不说明：这一单仍然是「已付款、未交付」，继续跟进，到时间就取回货款。
 
-**只有 `checkout`（卖方签名的报价单）有约束力**，`unitPrice` 等是提示。买方每一轮都验证报价单：按总价除以数量算单价，核对买方、托管方、商品、数量、类型、推广链、币种、发货地区、承运方（`shipping.carrier`，必须是自己也用的那家：以后「送到没有」「退回没有」听它的）；付费信息还要求报价单里的 `contentHash` 等于 Offer 承诺的那个。报价单一小时有效，必须在有效期内付款（银行回执上的时间说了算，容许 5 分钟误差）。
+**只有 `checkout`（卖方签名的报价单）有约束力**，`unitPrice` 等是提示。买方每一轮都验证报价单：按总价除以数量算单价，核对买方、托管方、商品、数量、类型、推广链、币种、发货地区、承运方（`shipping.carrier`，必须是自己也用的几家之一：以后「送到没有」「退回没有」听它的）、几天能到（`days + leadDays` 不能比 Offer 说的长，v0.8）；付费信息还要求报价单里的 `contentHash` 等于 Offer 承诺的那个。报价单一小时有效，必须在有效期内付款（银行回执上的时间说了算，容许 5 分钟误差）。
 
 ### 2.6 银行
 
@@ -136,12 +140,15 @@
 
 **「这次不行」不等于「上次没成」。** 付款请求发出去没有回音，之后再发一次被拒绝（预算改了、授权到期、时钟不准），说明不了第一次成没成；而且第一次的请求可能只是迟到，不是丢了。所以买方不靠重发来判断，而是发 `agora.paid`：它只问过去，不看现在的额度和期限；回答「没付过」的同时，银行把这个参考号作废，迟到的那一笔到了也不会执行。
 
+**一份支付授权只在一家银行有效（v0.8）。** 开放支付授权的 `payment_instrument.bank` 写明账户开在哪家银行，别的银行不收。每家银行只数得到在自己这里付出去的钱，一份几家都认的授权，等于额度翻了几倍。没写 `bank` 的（v0.8 以前签的）照收。
+
 **钱以整分计。** 不足一分、不是整分、不为正的金额一律拒绝，自己付给自己也拒绝：四舍五入的半分钱，是可以一次次变出来的钱。
 
 ### 2.7 托管
 
 | type | 谁能发 | 规则与返回 |
 |---|---|---|
+| `agora.escrow.terms` | 任何人 | v0.8。→ `agora.escrow.terms {bank, feeBps, carriers[], reclaimAfterHours, claimAfterHours, returnWithinDays}`：账户开在哪家银行，收多少，认哪几家承运方的话，等谁等多久。在几家银行有账户的买方，靠 `bank` 知道这一单该从哪里付 |
 | `agora.escrow.open` | 买方 | `checkout`, `checkoutMandate`, `openCheckoutMandate`。托管方自己验一遍委托人的结账授权链，记住委托人。一张报价单只有一份合约。将来分不出去的（各级分成加托管费超过总价、收款人是托管方自己、收款账户根本不是一个 DID）、判断不了的（实物，而承运方不是它认识的那几家）当场不接。返回 `agora.escrow.opened {escrowId, payTo, amount, currency}` |
 | `agora.escrow.fund` | 任何人 | `escrowId`, `receipt`。回执的金额、币种、付款人、时间都对得上，合约转为 `funded`，返回 `agora.escrow.funded {reclaimableAt}`；否则原路退回，返回 `agora.escrow.fund_refused {reason, returned}`。每张回执只处理一次：要退的先记下来，再让银行退，从记下的那一刻起它不能再给任何订单付款；退回过的再拿来，得到的还是那句「已经退了」 |
 | `agora.escrow.status` | 任何人 | `escrowId` → `agora.escrow.status {status, checkoutHash, amount, delivered, reclaimableAt?, claimableAt?, settlement?}`；`escrowIds[]`（最多 200）→ `agora.escrow.statuses {orders[]}` |
@@ -166,6 +173,8 @@
 
 **沉默只在有人听得见的时候才算数。** 上面这些等待期（一天、24 小时、72 小时、7 天），托管方自己至少要在场半天。它停机两天再回来，第一件事不能是把一直在敲门的买家的钱退掉，或者把货款付给先到的那一方。几乎不在场的托管方，最多再多等两周。
 
+**一家停了，用另一家（v0.8）。** 托管方、银行、承运方都可以写好几家。每个智能体记着谁上一次没有回音（回答「不行」算有回音），议价时只提联系得上的；开单之前先问一声银行在不在；托管方或银行这时候没有回音，这一单作废，什么都还没付，马上换一家重来。每一轮再去看看停掉的回来没有。一单从头到尾只在一家银行里：托管方的账户开在哪里，这一单就在哪里付、存、放款，银行之间不转账。所以不想依赖一家银行的人，找的是账户开在不同银行的托管方，自己在每家都有账户，每家一份授权，额度加起来等于委托人同意的那个数。已经付了款的订单换不了地方，要等它所在的那一家回来。
+
 ### 2.8 物流与标注
 
 | type | 发给 | 规则与返回 |
@@ -186,10 +195,10 @@
 
 | typ | 签名者字段 | 主要字段 |
 |---|---|---|
-| `agora.offer+jws` | `producer` | `offerId`, `kind`(physical/information), `title`, `description`, `category`, `tags`, `price{amount,currency}`, `referral{bps,maxDepth}`, `createdAt`, `expiresAt`, `sku?`；实体另有 `inventory`, `shipping{regions,days,leadDays?}`（`leadDays`：这东西现在没有，接单之后要几天做出来，最多 30 天；v0.7）；信息另有 `license`，免费带 `content`，付费带 `contentHash` 和 `teaser`。可选：`for`、`insteadOf`（只给一个人的价，见 2.2）、`minQuantity`（起订量）、`trade`（别人生产用的投入，不给最终用户看）、`about{producer, category, score, offerId?, settlement?}`（这是一篇评测，见第 8 节） |
+| `agora.offer+jws` | `producer` | `offerId`, `kind`(physical/information), `title`, `description`, `category`, `tags`, `price{amount,currency}`, `referral{bps,maxDepth}`, `createdAt`, `expiresAt`, `sku?`；实体另有 `inventory`（0：卖完了，取代先前说「有」的那一张，v0.8）, `shipping{regions,days,leadDays?}`（`leadDays`：这东西现在没有，接单之后要几天做出来，最多 30 天；v0.7）；信息另有 `license`，免费带 `content`，付费带 `contentHash` 和 `teaser`。可选：`for`、`insteadOf`（只给一个人的价，见 2.2）、`minQuantity`（起订量）、`trade`（别人生产用的投入，不给最终用户看）、`about{producer, category, score, offerId?, settlement?}`（这是一篇评测，见第 8 节） |
 | `agora.capability+jws` | `agent` | `capId`, `agentUrl`, `categories{品类: {kind, priceFrom, leadDays, madeToOrder, minQuantity, advises?, trade?}}`, `regions[]`, `issuedAt`, `expiresAt`（默认 72 小时，最长 7 天），最多 12 个品类。供给卡：我能供应什么 |
 | `agora.interest+jws` | `agent` | `cardId`, `agentUrl`, `kinds[]`, `categories{品类: 权重}`, `avoid[]`, `priceMax{品类: 价格}`, `maxPerDay`, `maxQuantity`, `trade`, `region`, `disclosure`, `for?`（开给谁；`public` 的卡没有这一项）, `looks?`（只有不自己找的写，值是 `false`）, `issuedAt`, `expiresAt`（默认 72 小时）。兴趣卡：我愿意收什么 |
-| `agora.intent+jws` | `consumer` | `intentId`, `consumerUrl`, `text`, `kind`, `category`, `maxPrice`, `quantity`, `region`, `trade`, `expiresAt` |
+| `agora.intent+jws` | `consumer` | `intentId`, `consumerUrl`, `text`, `kind`, `category`, `maxPrice`, `quantity`, `region`, `trade`, `neededBy?`（实物最晚什么时候要到，v0.8：来不及的卖方不必答复）, `expiresAt` |
 | `agora.endorsement+jws` | `endorser` | `endorsementId`, `offerId`, 根节点带 `offer`(令牌)，非根节点带 `parent`(上级背书令牌), `comment?` |
 | `agora.feedback+jws` | `from` | `to`, `offerId`, `decision`(accept/reject/purchased), `reasons[]`（第 5 节）, `at`；卖方只计入自己推过或答复过这张 Offer 的智能体发来的，同一智能体对同一张 Offer 的同一种 `decision` 只计一次 |
 | `agora.checkout+jws` | `merchant` | `checkoutId`, `buyer`, `lineItems[]`（`offerId`, `sku?`, `title`, `category`, `kind`, `quantity`, `unitPrice`）, `shipping{region, days, fee, carrier, leadDays?}`（信息为空；`leadDays` 抄自报价，托管方据此多等这些天再许可「没收到货」的退款）, `total`, `escrow`, `referral{bps,chain[]}`, `contentHash`, `payTo?`, `round`, `iat`, `exp` |
@@ -228,7 +237,7 @@
 | `agora.follow` | 买方 | `target`, `rpcUrl` | `target` = 自己 |
 | `agora.friend.join` / `agora.friend.end` | 人的智能体 | `target`, `code`, `rpcUrl` / `target` | `target` = 自己；nonce 没用过；邀请码没用过、没过期 |
 | `agora.social.meet` / `agora.friend.request` / `agora.friend.accept` / `agora.friend.confirm` | 人的智能体 | 见 2.4 | `target` = 自己；nonce 没用过；所带的社交卡是签名者自己的；`accept` 必须对应一条自己发出、还在等的请求 |
-| `agora.rfq` | 买方 | `target`, `offerId`, `quantity`, `region`, `escrows[]` | `target` = 自己；nonce 没用过。签名者成为任务的主人 |
+| `agora.rfq` | 买方 | `target`, `offerId`, `quantity`, `region`, `escrows[]`, `carriers[]?` | `target` = 自己；nonce 没用过。签名者成为任务的主人 |
 | `agora.counter` / `agora.walk` / `agora.accept` / `agora.funded` | 买方 | `target`, `task`, 以及该步骤的字段 | 签名者 = 任务主人；`task` = 这个任务；类型 = 消息类型；nonce 没用过。`agora.funded` 单独发时没有 `task`，改为要求签名者 = 报价单上的买方 |
 | `agora.read` | 任务主人 | `target` | 放在 `Authorization` 头里，读自己的任务用；nonce 没用过 |
 | `agora.release` / `agora.dispute` / `agora.reclaim` / `agora.complain` | 买方 | `escrowId`, `reason?` | 签名者是该合约的买家 |
@@ -324,7 +333,7 @@
 | 授权 | `vct` | 签名者 | 字段 |
 |---|---|---|---|
 | 开放结账授权 | `mandate.checkout.open.1` | 用户 | `constraints`: `checkout.line_items{items[{kind?,category?,maxQuantity}]}`、`checkout.allowed_merchants?`；`cnf{kid: 智能体DID}` |
-| 开放支付授权 | `mandate.payment.open.1` | 用户 | `constraints`: `payment.amount_range{min,max}`、`payment.budget{max}`、`payment.allowed_payees?`；`cnf`；`payment_instrument{holder}` |
+| 开放支付授权 | `mandate.payment.open.1` | 用户 | `constraints`: `payment.amount_range{min,max}`、`payment.budget{max}`、`payment.allowed_payees?`；`cnf`；`payment_instrument{holder, bank?}` |
 | 封闭结账授权 | `mandate.checkout.1` | 智能体 | `checkout_jwt`(商家签名的报价单), `checkout_hash` |
 | 封闭支付授权 | `mandate.payment.1` | 智能体 | `transaction_id`(=escrowId), `payee{did}`, `payment_amount`, `payment_instrument` |
 
@@ -332,7 +341,7 @@
 
 **智能体拿到的是授权，不是私钥（v0.3 改动）。** 两份开放授权由委托人签好后交给智能体（`ConsumerAgent(mandates=(开放结账授权, 开放支付授权))`，续期用 `grant()`）；`grant` 要求两份授权出自同一个委托人、`cnf` 指向这个智能体。智能体对象上不再有委托人的私钥。
 
-**一份授权管 30 天，额度也是 30 天的。** `payment.budget` 管的是「到此刻为止的这么多天里，这个智能体替这个委托人一共付了多少」，天数等于授权的有效期，由银行按付款记录滚动累计，和付款时用的是哪一份授权无关：改设置、重启、续签都会签出新授权，额度不会因此重新开始。到期前一小时起，委托人的节点按原来的内容续签；节点关掉、委托人不再续签，授权到期自然失效，智能体自己续不了。退回来的钱把额度还回去：托管方退款时参考号里带着原来那一单，银行认得出，还回去的不超过当初付的。
+**一份授权管 30 天，额度也是 30 天的。** `payment.budget` 管的是「到此刻为止的这么多天里，这个智能体替这个委托人一共付了多少」，天数等于授权的有效期，由银行按付款记录滚动累计，和付款时用的是哪一份授权无关：改设置、重启、续签都会签出新授权，额度不会因此重新开始。到期前一小时起，委托人的节点按原来的内容续签；节点关掉、委托人不再续签，授权到期自然失效，智能体自己续不了。退回来的钱把额度还回去：托管方退款时参考号里带着原来那一单，银行认得出，还回去的不超过当初付的。智能体自己也记着同一笔账（v0.8）：额度用完了，它不去问价，不发求购，也不让人开工，并告诉委托人什么时候会再有；在此之前它不知道，谈成的单子一张张被银行退回。银行说不行、而自己的账上还够（账户里没钱了），12 小时内只试一半的数目。
 
 **谁来执行（v0.3 改动）。** v0.2 里结账授权（买什么、买几件、向谁买）只由卖方在 `agora.accept` 时检查；卖方如果和被攻破的买方智能体串通，这道检查就没了。v0.3 让托管方在 `agora.escrow.open` 时再独立验一遍同一条授权链，并要求付款人就是签发授权的委托人。被攻破的智能体可以自己给自己签一份开放结账授权（签发人是它自己），但真正出钱的是委托人的账户，付款人和授权签发人对不上，托管方会把钱原路退回。支付授权（单笔上限、累计预算、收款方只能是托管方）仍由银行执行。银行另外要求每笔支付的金额为正：一份不写金额范围的开放支付授权并不等于「什么金额都行」，负数金额等于反方向转账。
 
@@ -366,6 +375,17 @@
 评测方的收入来自推广分成：买方通过评测方的背书下单，托管方按 Offer 的 `referral` 规则把分成付给评测方（付到评测方智能体自己的账户）。
 
 ## 9. 和以前的版本不同的地方
+
+v0.8 的节点和 v0.7 的能互通：
+
+| 改动 | 和 v0.7 的节点打交道时 |
+|---|---|
+| `agora.being_made` | v0.7 的买方不认识：当作还没交付，继续跟进，到时间一样收得到；其间会把卖方记作「付了款没发货」，做好收到之后就没有了。v0.7 的卖方付了款就发，v0.8 的买方照收 |
+| 求购的 `neededBy` | v0.7 的卖方不看，可能送来来不及的报价；v0.8 的买方自己会剔掉 |
+| `inventory: 0` 表示卖完了 | v0.7 的买方会拿它去问一次价，被拒绝 |
+| 几天能到不算「另一件货」 | v0.7 的节点把货架上的和接单再做的看成两件，两张都留着；拿旧的那张来问，得到今天的这一张 |
+| `carriers[]`、`agora.escrow.terms` | v0.7 的不认识，也不需要：各自只有一家 |
+| 支付授权写明银行 | v0.7 的银行不看 `payment_instrument.bank` |
 
 v0.5 的节点和 v0.4 的能互通：
 

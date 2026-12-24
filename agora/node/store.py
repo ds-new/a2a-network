@@ -12,6 +12,7 @@
                     anyone outside hears of it; emptied by the next snapshot.
     library.jsonl   information the principal bought: title, content, who from.
     local.json      where the node listens (A2A and local API URLs, DID, pid); no secrets.
+    services.json   who was found at the addresses of the services when the node last started: its own can be away at the next.
     lock            held by the process that runs from this directory: there is one at most.
 
 Every whole-file write is atomic (temporary file in the same directory, fsync, rename) so a crash
@@ -52,6 +53,7 @@ LIBRARY = "library.jsonl"
 TRAJECTORIES = "trajectories.jsonl"
 LOCK = "lock"
 LOCAL = "local.json"
+SERVICES = "services.json"
 SNAPSHOT = "snapshot"        # the line in the log which says that everything up to here is in a snapshot
 
 
@@ -98,6 +100,20 @@ def write_json(path: Path, data: Any, mode: int = 0o600) -> None:
 def read_json(path: Path) -> Any:
     with path.open(encoding="utf-8") as f:
         return json.load(f)
+
+
+def read_known(state_dir: Path) -> dict[str, dict]:
+    """Who this node has found at the addresses of its services before (address -> did, base, rpc, roles, name, bank). What cannot be read is as if it had never been found."""
+    try:
+        got = read_json(Path(state_dir) / SERVICES)
+        return {u: x for u, x in got.items() if isinstance(x, dict) and all(isinstance(x.get(k), str) and x[k] for k in ("did", "base", "rpc")) and isinstance(x.get("roles"), list)
+                and isinstance(x.get("name"), str)}
+    except (OSError, ValueError, RecursionError, AttributeError):
+        return {}
+
+
+def write_known(state_dir: Path, known: dict[str, dict]) -> None:
+    write_json(Path(state_dir) / SERVICES, known)
 
 
 def append_json(path: Path, entry: dict) -> None:
@@ -425,7 +441,7 @@ def _counter_dict(c) -> dict:
 def snapshot_buyer(b) -> dict:
     prof = b.profile
     return {
-        "needs": [n.written() for n in prof.needs],
+        "needs": [n.written() for n in prof.needs], "needed_by": {n.need_id: n.by for n in prof.needs if n.by is not None},
         "likes": dict(prof.likes),
         "evidence": {k: list(v) for k, v in prof.evidence.items()},
         # (oldest first; and beside them since when, which v0.4 does not know)
@@ -438,7 +454,8 @@ def snapshot_buyer(b) -> dict:
         "blocked": sorted(b.blocked), "subscriptions": dict(b.subscriptions), "producer_urls": dict(b.producer_urls),
         "friends": dict(b.friends),
         "producers": {k: dict(v) for k, v in b.memory.producers.items()},
-        "mandates": {"checkout": b.open_checkout, "payment": b.open_payment},
+        "mandates": {"checkout": b.open_checkout, "payment": b.open_payment, **({"payments": dict(b.open_payments)} if len(b.open_payments) > 1 else {})},
+        "paid": [list(x) for x in b.paid],          # what counts against the budget: when, how much, at which bank (v0.8)
         # orders paid into escrow and not settled yet: without these a restart would forget money that is owed back
         "open_orders": {eid: {k: v for k, v in o.items() if k != "busy"} for eid, o in b.open_orders.items()},
         "invites": dict(b.invites), "joined": dict(b.joined), "decoys": list(b.decoys), "unseen": list(b.unseen.items()),
@@ -461,7 +478,7 @@ def _same_mandate(saved: str, fresh: str, now: float) -> bool:
 
 def restore_buyer(b, s: dict) -> None:
     prof = b.profile
-    prof.needs = [_made(Need, n) for n in s.get("needs", [])]
+    prof.needs = [_made(Need, {**n, "by": s.get("needed_by", {}).get(n["need_id"])}) for n in s.get("needs", [])]
     prof.likes.update(s.get("likes", {}))
     prof.evidence.update({k: (float(v[0]), int(v[1])) for k, v in s.get("evidence", {}).items()})
     for cat, v in (s.get("said") or {}).items():   # what was said on the page is newer than the configuration
@@ -506,8 +523,10 @@ def restore_buyer(b, s: dict) -> None:
     m, now = s.get("mandates") or {}, clock.now()
     if m.get("checkout") and _same_mandate(m["checkout"], b.open_checkout, now):
         b.open_checkout = m["checkout"]
-    if m.get("payment") and _same_mandate(m["payment"], b.open_payment, now):
-        b.open_payment = m["payment"]
+    for bank, saved in (m.get("payments") or {next(iter(b.open_payments)): m.get("payment")}).items():
+        if saved and bank in b.open_payments and _same_mandate(saved, b.open_payments[bank], now):
+            b.open_payments[bank] = saved
+    b.paid.extend((float(t), float(x), str(bank)) for t, x, bank in s.get("paid", []))
 
 
 def buyer_catches_up(b, e: dict, on_end=None) -> None:
@@ -519,7 +538,7 @@ def buyer_catches_up(b, e: dict, on_end=None) -> None:
             b._no_longer_waiting(jws_decode_unverified(e["set"]["offer"])[1])
         n = e.get("need")
         if n is not None and all(x.need_id != n["need_id"] for x in b.profile.needs):
-            b.profile.needs.append(_made(Need, n))
+            b.profile.needs.append(_made(Need, {**n, "by": e.get("neededBy")}))
     elif e["op"] == "order_over":
         o = b.open_orders.pop(e["id"], None)
         if o is not None:           # (every order was written down when it was paid for)
@@ -593,6 +612,7 @@ def snapshot_seller(m) -> dict:
         "proposed": sorted([list(x) for x in m.proposed]), "blocked_by": sorted(m.blocked_by),
         "subscribers": dict(m.subscribers), "answered_intents": sorted(m.answered_intents), "by_hand": {r: list(x) for r, x in m.by_hand.items()},
         # made to order: for whom, by what words, what the model has been asked about, and how many batches a day
+        "recipes": {sku: list(r) for sku, r in m.recipes.items() if sku in m.listings}, "wanted": [[*r, [list(x) for x in ts]] for r, ts in m.wanted.items()],
         "made_for": dict(m.made_for), "asked_words": {s: w for s, w in m.asked_words.items() if s in m.listings}, "asked_how": sorted(m._asked_how),
         "made_batches": sorted([c, d, n] for (c, d), n in m._made_batches.items() if n and d >= int(clock.now() // 86400) - 1),
         "feedback_stats": {k: _counter_dict(v) for k, v in m.feedback_stats.items()},
@@ -632,6 +652,8 @@ def restore_seller(m, s: dict) -> None:
     m.answered_intents |= set(s.get("answered_intents", []))
     m.by_hand.update({r: (sku, price) for r, (sku, price) in s.get("by_hand", {}).items()})
     m.made_for.update(s.get("made_for", {}))
+    m.recipes.update({sku: (c, int(k), tuple(int(x) for x in choice)) for sku, (c, k, choice) in s.get("recipes", {}).items()})
+    m.wanted.update({(c, int(k), tuple(int(x) for x in choice)): [(float(t), int(n)) for t, n in ts] for c, k, choice, ts in s.get("wanted", [])})
     m.asked_words.update(s.get("asked_words", {}))
     m._asked_how |= set(s.get("asked_how", []))
     m._made_batches.update({(c, int(d)): int(n) for c, d, n in s.get("made_batches", [])})
@@ -664,6 +686,8 @@ def seller_catches_up(m, e: dict) -> None:
                                          **({"to_order": True, "lead_days": int(made[1]), "inventory": int(made[2])} if made else {})})
         m.offer_of_sku[sku] = (e["offer"], payload)
         m.sku_of_offer[payload["offerId"]] = sku
+        if (r := e.get("recipe")) is not None:
+            m.recipes[sku] = (r[0], int(r[1]), tuple(int(x) for x in r[2]))
         for old in e.get("swept", ()):
             if old in m.listings:
                 m.listings[old].inventory = 0
@@ -675,6 +699,9 @@ def seller_catches_up(m, e: dict) -> None:
         m.order_taken(e["id"], e["order"])
     elif e["op"] == "order_undone":
         m.order_undone(e["id"])
+    elif e["op"] == "order_ready":
+        if e["id"] in m._orders:
+            m._orders[e["id"]]["readyAt"] = float(e["at"])
     elif e["op"] == "order_filled":
         m.order_filled(e["id"], e["fulfil"])
     elif e["op"] == "order_closed":

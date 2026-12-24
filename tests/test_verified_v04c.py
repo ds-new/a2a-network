@@ -317,6 +317,8 @@ def test_money_that_comes_back_frees_the_budget():
         assert w.bank.spent_since(p.principal_did, p.did, 0.0) == 0.0 and w.bank.balances[p.principal_did] == 100.0
         first = await p.buy(cand(await good.produce("coffee")), reservation=40)
         assert first["status"] == "completed" and w.bank.spent_since(p.principal_did, p.did, 0.0) == first["amount"]
+        assert p.left_at(w.bank.did) == round(40.0 - first["amount"], 2)              # (its own books say the same)
+        p.left_at = lambda bank: 1000.0
         assert (await p.buy(cand(await good.produce("coffee")), reservation=40))["status"] == "payment_refused"      # it still holds
         # only what was paid out of it, and only from where it went
         for who, amount, ref in ((w.escrow.did, 500.0, first["escrowId"]), (good.did, 5.0, first["escrowId"])):

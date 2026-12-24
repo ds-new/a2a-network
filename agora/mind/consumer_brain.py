@@ -20,7 +20,7 @@ from __future__ import annotations
 
 from collections import Counter
 
-from ..protocol.schema import PHYSICAL
+from ..protocol.schema import PHYSICAL, days_until_there
 from ..skills.market import NEED_FIT_MIN, UNTESTED_Q, need_fit
 from .brain import Decision
 
@@ -170,12 +170,16 @@ class ConsumerRuleBrain:
         if prof.use_evidence and skills.has("evidence") and any(n.kind == PHYSICAL for n in needs):
             tested = await skills.call(agent, "evidence", items=[it for it in ok if it.kind == PHYSICAL])
 
+        soonest = min((days_until_there(it.offer["shipping"]) for it in ok if it.kind == PHYSICAL), default=0)
+
         def worth(it) -> float:
             """What a unit from this seller is worth, as a share of the need's price limit: how well it fits,
             how far the seller can be trusted, and what independent tests found. Without any test result
-            the last factor is 1."""
+            the last factor is 1. And who has to wait longer for it than for others has less of it (``waiting_costs``)."""
             q = tested.get(it.offer_id, {}).get("q", UNTESTED_Q)
-            return fits[it.offer_id][1] * (0.5 + 0.5 * trust.get(it.producer, 0.5)) * (1.0 + 0.7 * (q - UNTESTED_Q))
+            later = days_until_there(it.offer["shipping"]) - soonest if it.kind == PHYSICAL else 0
+            return (fits[it.offer_id][1] * (0.5 + 0.5 * trust.get(it.producer, 0.5)) * (1.0 + 0.7 * (q - UNTESTED_Q))
+                    * max(0.5, 1.0 - prof.waiting_costs * later))
 
         taken: set[str] = set()
         for need in needs:

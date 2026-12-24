@@ -194,6 +194,7 @@ def test_mandate_budget_is_enforced_by_the_bank_even_if_the_agent_misbehaves():
         offer = shop.offer_of_sku[shop.sku_of_offer[next(iter(shop.sku_of_offer))]][1]
         alice.max_item_price = 1000
         bank.open_account(alice.principal_did, 5000.0)
+        alice.left_at = lambda bank: 5000.0                  # (its own books are what it goes by when it behaves: see test_what_can_be_paid)
         statuses, amounts = [], []
         for _ in range(4):
             o = await alice.buy(Candidate(offer["offerId"], tok, offer, "search"), reservation=200)

@@ -51,12 +51,13 @@ class Capability:
     min_quantity: int = 1
     trade: bool = False
     lead_days: int = 3
+    one_off: float = 0.0             # what a unit costs more when it is made alone, to order, and not in a batch (v0.8)
     paid_only: bool = False          # information: never publish free notes in this category
 
     def as_kernel(self) -> dict:
         """The dict MerchantAgent.capabilities expects."""
         out: dict[str, Any] = {"kind": self.kind, "unit_cost": self.unit_cost, "base_price": self.base_price,
-                               "lead_days": self.lead_days}
+                               "lead_days": self.lead_days, **({"one_off": self.one_off} if self.one_off else {})}
         if self.inputs:
             out["inputs"] = dict(self.inputs)
         if self.input_price:
@@ -109,6 +110,9 @@ class SellConfig:
     ttl_hours: float = 48.0
     min_batch: int = 5
     open_with_stock: bool = True     # publish one batch per category at start if nothing is on the shelf
+    ship_days: int = 3               # how long a parcel is on its way, as every offer of goods says (v0.8; before, it was three days whatever anybody did)
+    shows: int = 3                   # of goods made to order ([[sell.line]]): so many examples of each category are on offer that nobody has asked for yet (v0.8)
+    shelf: bool = False              # ... and some are made for the shelf: one batch at the start, and then as many as are taken from it
 
 
 @dataclass
@@ -120,6 +124,7 @@ class NeedConfig:
     quantity: int = 1
     ttl_hours: float = 48.0
     purpose: str = "use"
+    within_days: float | None = None # goods: they have to be there by then (from the first start; v0.8)
 
 
 @dataclass
@@ -139,6 +144,7 @@ class BuyConfig:
     exact_words: bool = True               # without a model, buy for a need only if it says no more than its category; else show what comes closest
     max_quantity: int = 2
     max_lead_days: int = 14                # how many days you will wait for something that is made when it is ordered (v0.7)
+    waiting_costs: float = 0.02            # what a day of waiting takes off a thing's worth: of two as good, the one that is there sooner (v0.8)
     trade: bool = False
     explore: bool = False
     browse: bool | None = None             # look for things nobody asked for, with attention to spare. Default: a person yes, a business no
@@ -218,11 +224,22 @@ class ModelConfig:
 
 @dataclass
 class ServicesConfig:
-    bank: str | None = None
+    banks: list[str] = field(default_factory=list)        # ``bank`` and ``logistics`` in the file: one address, or a list of them (v0.8)
     escrows: list[str] = field(default_factory=list)
-    logistics: str | None = None
+    carriers: list[str] = field(default_factory=list)
     labelers: list[str] = field(default_factory=list)
     reviewers: list[str] = field(default_factory=list)
+
+    @property
+    def bank(self) -> str | None:
+        return next(iter(self.banks), None)
+
+    @property
+    def logistics(self) -> str | None:
+        return next(iter(self.carriers), None)
+
+    def all(self) -> list[str]:
+        return list(dict.fromkeys((*self.banks, *self.carriers, *self.escrows, *self.labelers, *self.reviewers)))
 
 
 @dataclass
@@ -282,8 +299,7 @@ class NodeConfig:
     @property
     def named(self) -> list[str]:
         """The addresses its owner wrote down."""
-        sv = self.services
-        return [u for u in (*self.bootstrap, sv.bank, sv.logistics, *sv.escrows, *sv.labelers, *sv.reviewers) if u]
+        return [*self.bootstrap, *self.services.all()]
 
 
 # --------------------------------------------------------------------------- field readers
@@ -436,7 +452,7 @@ def _capability(t: _Table) -> Capability:
         category=t.str("category"), kind=t.str("kind", choices=KINDS), unit_cost=t.num("unit_cost", lo=0),
         base_price=t.num("base_price", lo=0), inputs=t.numtable("inputs"), input_price=t.numtable("input_price"),
         min_quantity=t.num("min_quantity", 1, lo=1, integer=True), trade=t.bool("trade", False),
-        lead_days=t.num("lead_days", 3, lo=0, hi=MAX_LEAD_DAYS, integer=True), paid_only=t.bool("paid_only", False))
+        lead_days=t.num("lead_days", 3, lo=0, hi=MAX_LEAD_DAYS, integer=True), one_off=t.num("one_off", 0.0, lo=0), paid_only=t.bool("paid_only", False))
     for ic in cap.input_price:
         if ic not in cap.inputs:
             raise ConfigError(f"{t.path}.input_price.{ic}", "is not listed in inputs")
@@ -510,7 +526,8 @@ def _sell(t: _Table, base_dir: Path, files: bool) -> SellConfig:
     s = SellConfig(
         capabilities=caps, products=products, lines=lines, referral_bps=t.num("referral_bps", 300, lo=0, hi=10_000, integer=True),
         regions=t.strlist("regions"), min_margin=t.num("min_margin", 0.15, lo=0), ttl_hours=t.num("ttl_hours", 48.0, lo=0.1, hi=MOST_HOURS),
-        min_batch=t.num("min_batch", 5, lo=1, integer=True), open_with_stock=t.bool("open_with_stock", True))
+        min_batch=t.num("min_batch", 5, lo=1, integer=True), open_with_stock=t.bool("open_with_stock", True), ship_days=t.num("ship_days", 3, lo=0, hi=60, integer=True),
+        shows=t.num("shows", 3, lo=0, hi=40, integer=True), shelf=t.bool("shelf", False))
     if any(c.kind == PHYSICAL for c in caps) and not s.regions:
         raise ConfigError(f"{t.path}.regions", "physical goods need at least one region to ship to")
     for i, c in enumerate(caps):
@@ -527,7 +544,10 @@ def _sell(t: _Table, base_dir: Path, files: bool) -> SellConfig:
 def _need(t: _Table) -> NeedConfig:
     n = NeedConfig(text=t.str("text"), kind=t.str("kind", choices=KINDS), category=t.str("category"),
                    max_price=t.num("max_price", lo=0.01, hi=1e9), quantity=t.num("quantity", 1, lo=1, hi=1_000_000, integer=True),
-                   ttl_hours=t.num("ttl_hours", 48.0, lo=0.01, hi=87_600), purpose=t.str("purpose", "use", choices=NEED_PURPOSES))
+                   ttl_hours=t.num("ttl_hours", 48.0, lo=0.01, hi=87_600), purpose=t.str("purpose", "use", choices=NEED_PURPOSES),
+                   within_days=t.num("within_days", None, lo=0.0, hi=3650.0))
+    if n.within_days is not None and n.kind != PHYSICAL:
+        raise ConfigError(f"{t.path}.within_days", "is for goods: what there is to read is there when it is paid for")
     t.done()
     return n
 
@@ -571,6 +591,7 @@ def _buy(t: _Table) -> BuyConfig:
         attention_per_tick=t.num("attention_per_tick", 6, lo=0, integer=True),
         attention_per_day=t.num("attention_per_day", None, lo=0, integer=True), exact_words=t.bool("exact_words", True),
         max_quantity=t.num("max_quantity", 2, lo=1, integer=True), max_lead_days=t.num("max_lead_days", 14, lo=0, hi=MAX_LEAD_DAYS, integer=True),
+        waiting_costs=t.num("waiting_costs", 0.02, lo=0.0, hi=0.5),
         trade=t.bool("trade", False),
         explore=t.bool("explore", False), browse=t.bool("browse", None), use_evidence=t.bool("use_evidence", True),
         compare_quotes=t.bool("compare_quotes", True), use_x_skills=t.bool("use_x_skills", False),
@@ -651,13 +672,15 @@ def parse_config(data: dict, *, base_dir: Path | None = None, source: Path | Non
 
     s = root.sub("services")
     if s is not None:
-        def one(key: str) -> str | None:
-            v = s.str(key, None)
-            return None if v is None else _url(f"services.{key}", v)
-
         def many(key: str) -> list[str]:
-            return [_url(f"services.{key}[{i}]", u) for i, u in enumerate(s.strlist(key))]
-        cfg.services = ServicesConfig(bank=one("bank"), escrows=many("escrows"), logistics=one("logistics"),
+            return list(dict.fromkeys(_url(f"services.{key}[{i}]", u) for i, u in enumerate(s.strlist(key))))
+
+        def one_or_more(key: str) -> list[str]:
+            if isinstance(s.data.get(key), list):
+                return many(key)
+            v = s.str(key, None)
+            return [] if v is None else [_url(f"services.{key}", v)]
+        cfg.services = ServicesConfig(banks=one_or_more("bank"), escrows=many("escrows"), carriers=one_or_more("logistics"),
                                       labelers=many("labelers"), reviewers=many("reviewers"))
         s.done()
 
@@ -744,8 +767,10 @@ def _check_role(cfg: NodeConfig) -> None:
             raise ConfigError("services.escrows", "a sell drive needs at least one escrow")
         if sv.logistics is None and any(c.kind == PHYSICAL for c in cfg.sell.capabilities):
             raise ConfigError("services.logistics", "is required to sell physical goods")
-    if role == "escrow" and sv.bank is None:
-        raise ConfigError("services.bank", "is required for an escrow")
+    if role == "escrow" and len(sv.banks) != 1:
+        raise ConfigError("services.bank", "is required for an escrow" if not sv.banks else "an escrow has its account at one bank: run a second escrow for a second bank")
+    if len(sv.banks) > len(sv.escrows) and cfg.buy is not None:
+        raise ConfigError("services.bank", "an order is paid at the bank where its escrow has its account: with more banks than escrows, one of them would never be used")
     if role == "labeler" and not sv.escrows:
         raise ConfigError("services.escrows", "a labeler reads what escrows have settled: name the ones it trusts")
 

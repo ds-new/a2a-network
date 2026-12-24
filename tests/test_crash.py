@@ -206,7 +206,7 @@ def test_a_buyer_that_never_hears_from_the_bank_neither_forgets_the_order_nor_pa
         real = alice.client.send_message
 
         async def cut(url, msg, *a, **kw):
-            if url == w.bank.rpc_url:
+            if url == w.bank.rpc_url and msg["parts"][0]["data"]["type"] in ("agora.pay", "agora.paid"):       # (it was there a moment ago)
                 raise httpx.ConnectError("unreachable")
             return await real(url, msg, *a, **kw)
         alice.client.send_message = cut
@@ -238,7 +238,7 @@ def test_a_buyer_that_was_interrupted_a_few_times_can_still_buy():
             return await real(url, msg, *a, **kw)
         alice.client.send_message = escrow_down
         for _ in range(shop.max_open_per_buyer + 2):
-            assert (await alice.buy(cand(tok), reservation=40))["status"] == "failed"
+            assert (await alice.buy(cand(tok), reservation=40))["status"] == "service_away"
         assert shop.negotiations == {}                              # she told the seller that it is off
         alice.client.send_message = real
         assert (await alice.buy(cand(tok), reservation=40))["status"] == "completed"

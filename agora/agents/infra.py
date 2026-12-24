@@ -6,8 +6,10 @@
 * LabelerAgent   - independent moderation service that publishes signed labels
 
 Each one is replaceable: consumers and merchants choose which escrows, carriers
-and labelers they trust. The simulation runs one bank; real deployments would
-use many banks or an on-chain rail behind the same AP2 mandate checks.
+and labelers they trust, and name as many as they like (v0.8): while one of them is
+away, another is used. An escrow keeps its account at one bank, and an order is paid,
+held and paid out there; who does not want to depend on one bank takes escrows with
+accounts at different ones, and has an account at each.
 """
 
 from __future__ import annotations
@@ -185,7 +187,7 @@ class BankAgent(AgoraAgent):
         before = self.done.get(f"{payer}|{data.get('reference')}")   # paid already: it does not count twice
         if before and before.get("agent") == agent and before["at"] >= since:
             spent -= before["amount"] - before.get("back", 0.0)
-        principal, pm = verify_payment_chain(op_token, pm_token, spent=spent)
+        principal, pm = verify_payment_chain(op_token, pm_token, spent=spent, bank=self.did)
         if pm["transaction_id"] != data.get("reference"):
             raise MandateError("payment reference does not match the mandate's transaction_id")
         amount, payee = pm["payment_amount"]["amount"], pm["payee"]["did"]
@@ -343,7 +345,7 @@ class EscrowAgent(AgoraAgent):
         self._read_until = self._read_at = 0.0  # the bank's statement: up to when, and when it was read last
         self.absence_s = 12 * 3600.0       # away for longer than this (switched off, asleep), it could not be told anything ...
         self._there = [[clock.now(), clock.now()]]     # ... and this is when it could: from, to
-        self.handlers.update({"agora.escrow.open": self.on_open, "agora.escrow.fund": self.on_fund,
+        self.handlers.update({"agora.escrow.open": self.on_open, "agora.escrow.fund": self.on_fund, "agora.escrow.terms": self.on_terms,
                               "agora.escrow.status": self.on_status, "agora.escrow.release": self.on_release,
                               "agora.escrow.dispute": self.on_dispute, "agora.escrow.cancel": self.on_cancel,
                               "agora.escrow.delivered": self.on_delivered, "agora.escrow.collect": self.on_collect,
@@ -363,6 +365,12 @@ class EscrowAgent(AgoraAgent):
             skill("agora.record", "Seller records", "What this escrow settled for a seller: sales, distinct buyers, "
                   "refunds. Signed.", ["trust", "reputation"]),
         ]
+
+    async def on_terms(self, ctx, data, handle):
+        """Where this escrow keeps its account, what it takes, whose word it goes by for parcels, and how long it waits for whom. (v0.8: who has accounts at several banks has
+        to know from which one to pay.)"""
+        return reply({"type": "agora.escrow.terms", "bank": self.bank.did if self.bank is not None else None, "feeBps": self.fee_bps, "carriers": sorted(self.carriers),
+                      "reclaimAfterHours": self.reclaim_after_s / 3600.0, "claimAfterHours": self.claim_after_s / 3600.0, "returnWithinDays": self.return_within_s / 86400.0})
 
     async def on_open(self, ctx, data, handle):
         """Open an escrow for a seller-signed checkout the buyer's principal authorized.

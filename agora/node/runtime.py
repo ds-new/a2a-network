@@ -66,7 +66,7 @@ from .page import Page, buyers_view, sellers_view
 from .principal import AutoPrincipal, HumanPrincipal
 
 log = logging.getLogger("agora.node")
-NOTHING_MOVED = {"rejected", "walked", "failed", "escrow_refused", "payment_refused"}         # what can come of an order for which no money was paid
+NOTHING_MOVED = {"rejected", "walked", "failed", "escrow_refused", "payment_refused", "service_away", "cannot_pay"}         # what can come of an order for which no money was paid
 
 
 # --------------------------------------------------------------------------- assembling the agent
@@ -80,19 +80,38 @@ class Services:
     logistics: Peer | None = None
     labelers: list[Peer] = field(default_factory=list)
     reviewers: list[Peer] = field(default_factory=list)
+    banks: list[Peer] = field(default_factory=list)          # all of them, the first included (v0.8)
+    carriers: list[Peer] = field(default_factory=list)
+    bank_of: dict[str, str] = field(default_factory=dict)    # escrow -> the bank at which it has its account
+    away: list[str] = field(default_factory=list)            # did not answer when this node started: known from before (DID), or not at all (URL)
+
+    def __post_init__(self) -> None:
+        self.banks = self.banks or ([self.bank] if self.bank is not None else [])
+        self.carriers = self.carriers or ([self.logistics] if self.logistics is not None else [])
+        self.bank, self.logistics = next(iter(self.banks), None), next(iter(self.carriers), None)
 
     def all(self) -> list[Peer]:
-        return [p for p in (self.bank, self.logistics, *self.escrows, *self.labelers, *self.reviewers) if p is not None]
+        return [*self.banks, *self.carriers, *self.escrows, *self.labelers, *self.reviewers]
+
+    def known(self, sv, before: dict) -> dict:
+        """Who was found at which address, for the next start: some of them may be away then."""
+        at = {p.base_url: {"did": p.did, "base": p.base_url, "rpc": p.rpc_url, "roles": list(p.roles), "name": p.name, "bank": self.bank_of.get(p.did)} for p in self.all()}
+        return {u: x for u in sv.all() if (x := at.get(u) or before.get(u)) is not None}
 
 
-async def resolve_services(cfg: NodeConfig, http, *, wait_s: float | None = None) -> Services:
+async def resolve_services(cfg: NodeConfig, http, *, wait_s: float | None = None, known: dict | None = None) -> Services:
     """Fetch and verify each configured service's Agent Card, retrying while it is not up yet.
 
     Uses AgoraAgent.discover on a throw-away probe identity, so the check is the kernel's own
-    (card signed by the DID it claims)."""
-    sv = cfg.services
-    urls = [u for u in (sv.bank, sv.logistics, *sv.escrows, *sv.labelers, *sv.reviewers) if u]
+    (card signed by the DID it claims).
+
+    ``known``: what this node has found at these addresses before (v0.8). Somebody who depends on a bank, two escrows and two carriers starts more often than not while
+    one of them is away; that is no reason not to start. One that is known is taken for who it was, and used when it is back; one that is not is left out until the next
+    start, as long as there is another one of its kind."""
+    sv, known = cfg.services, known or {}
+    urls = sv.all()
     found: dict[str, Peer] = {}
+    terms: dict[str, str] = {}
     deadline = time.monotonic() + (cfg.service_wait_s if wait_s is None else wait_s)
     probe = AgoraAgent("probe", port=1, seed=os.urandom(16).hex(), http=http)
     probe.client.max_response = cfg.limits.response_kb * 1024
@@ -106,12 +125,36 @@ async def resolve_services(cfg: NodeConfig, http, *, wait_s: float | None = None
         missing = [u for u in urls if u not in found]
         if not missing:
             break
-        if time.monotonic() >= deadline:
-            raise RuntimeError(f"services not reachable (no valid Agent Card): {', '.join(missing)}")
+        # (whoever is known from before is not waited for as long as somebody that nobody has ever seen)
+        if time.monotonic() >= deadline or all(u in known for u in missing) and time.monotonic() >= deadline - 0.75 * (cfg.service_wait_s if wait_s is None else wait_s):
+            break
         await asyncio.sleep(0.5)
-    return Services(bank=found.get(sv.bank) if sv.bank else None, escrows=[found[u] for u in sv.escrows],
-                    logistics=found.get(sv.logistics) if sv.logistics else None,
-                    labelers=[found[u] for u in sv.labelers], reviewers=[found[u] for u in sv.reviewers])
+    away = [u for u in urls if u not in found]
+    for u in away:
+        if u in known:
+            found[u] = Peer(*(known[u][k] for k in ("did", "base", "rpc", "roles", "name")))
+    here = [u for u in urls if u in found]
+    lost = [u for kind in (sv.banks, sv.carriers, sv.escrows, sv.labelers, sv.reviewers) if kind and not set(kind) & set(here) for u in kind]
+    if lost:
+        raise RuntimeError(f"services not reachable (no valid Agent Card): {', '.join(lost)}")
+    for u in away:
+        log.warning("%s: %s does not answer%s", cfg.name, u, "; it is taken for who it was, and used when it is back" if u in known
+                    else ", and nobody knows who it is: it is left out until this node starts again")
+    if len(sv.banks) > 1:          # who has accounts at several banks has to know which escrow is paid from which
+        for u in (u for u in sv.escrows if u in found):
+            try:
+                said = probe.status_data(await probe.send(found[u].rpc_url, {"type": "agora.escrow.terms"}), "agora.escrow.terms") or {}
+            except Exception:  # noqa: BLE001
+                said = {}
+            if (bank := said.get("bank") or (known.get(u) or {}).get("bank")) is not None:
+                terms[found[u].did] = bank
+        at = {b: [e for e in terms if terms[e] == b] for b in (found[u].did for u in sv.banks if u in found)}
+        for b, who in at.items():
+            if cfg.buy is not None and not who:
+                log.warning("%s: no escrow on the list has its account at the bank %s: nothing can be paid from there", cfg.name, b)
+    return Services(banks=[found[u] for u in sv.banks if u in found], carriers=[found[u] for u in sv.carriers if u in found], escrows=[found[u] for u in sv.escrows if u in found],
+                    labelers=[found[u] for u in sv.labelers if u in found], reviewers=[found[u] for u in sv.reviewers if u in found], bank_of=terms,
+                    away=[found[u].did if u in found else u for u in away])
 
 
 def sell_face(agent: AgoraAgent) -> MerchantAgent | None:
@@ -199,7 +242,7 @@ def _profile(cfg: NodeConfig) -> UserProfile:
     return UserProfile(likes=likes, dislikes=set(b.dislikes), stated_likes=set(likes), price_max=price_max,
                        default_price_max=b.default_price_max, info_price_max=b.info_price_max,
                        attention_per_tick=b.attention_per_tick, attention_per_day=b.attention_per_day,
-                       exact_words=b.exact_words, max_quantity=max_q, max_lead_days=b.max_lead_days, trade=trade, explore=b.explore,
+                       exact_words=b.exact_words, max_quantity=max_q, max_lead_days=b.max_lead_days, waiting_costs=b.waiting_costs, trade=trade, explore=b.explore,
                        browse=b.browse if b.browse is not None else not trade,
                        use_evidence=b.use_evidence, compare_quotes=b.compare_quotes, region=b.region,
                        disclosure=b.disclosure)
@@ -258,8 +301,7 @@ def build_agent(cfg: NodeConfig, *, identity: dict, services: Services, http=Non
     if role == "logistics":
         return LogisticsAgent(cfg.name, **kw)
     if role == "escrow":
-        return EscrowAgent(cfg.name, fee_bps=cfg.escrow_fee_bps, bank=services.bank,
-                           carriers={services.logistics.did} if services.logistics else set(), **kw)
+        return EscrowAgent(cfg.name, fee_bps=cfg.escrow_fee_bps, bank=services.bank, carriers={p.did for p in services.carriers}, **kw)
     if role == "labeler":
         return LabelerAgent(cfg.name, min_refunds=cfg.labeler_min_refunds, refund_rate=cfg.labeler_refund_rate, **kw)
 
@@ -270,7 +312,7 @@ def build_agent(cfg: NodeConfig, *, identity: dict, services: Services, http=Non
     sell = buy = None
     if cfg.sell is not None:
         s = cfg.sell
-        sell = dict(escrows=services.escrows, logistics=services.logistics, referral_bps=s.referral_bps,
+        sell = dict(escrows=services.escrows, logistics=services.carriers, referral_bps=s.referral_bps, ship_days=s.ship_days,
                     min_margin=s.min_margin, ttl_hours=s.ttl_hours, min_batch=s.min_batch, regions=s.regions,
                     capabilities={c.category: c.as_kernel() for c in s.capabilities}, use_x_skills=False,
                     brain=mind(ProducerRuleBrain(seed=cfg.rng_seed)), payout=principal_key.did)
@@ -281,8 +323,8 @@ def build_agent(cfg: NodeConfig, *, identity: dict, services: Services, http=Non
         max_order = b.max_order_amount or round(b.max_item_price * max([1, *lots]), 2)
         person = HumanPrincipal() if cfg.principal.mode == "human" else AutoPrincipal(
             profile, like_threshold=cfg.principal.like_threshold, rating=cfg.principal.rating)
-        buy = dict(principal=person, social=b.social, principal_key=principal_key, profile=profile, bank=services.bank,
-                   escrows=services.escrows, logistics=services.logistics, labelers={p.did for p in services.labelers},
+        buy = dict(principal=person, social=b.social, principal_key=principal_key, profile=profile, bank=services.banks, bank_of=services.bank_of,
+                   escrows=services.escrows, logistics=services.carriers, labelers={p.did for p in services.labelers},
                    reviewers={p.did for p in services.reviewers}, use_x_skills=b.use_x_skills,
                    brain=mind(ConsumerRuleBrain(explore_rate=0.35 if b.explore else 0.0)), budget=b.budget,
                    max_item_price=b.max_item_price, max_order_amount=max_order,
@@ -299,6 +341,7 @@ def build_agent(cfg: NodeConfig, *, identity: dict, services: Services, http=Non
     seller, buyer = sell_face(agent), buy_face(agent)
     if seller is not None:
         seller.make_listing = listing_factory(cfg.sell, seller, cfg.source.parent if cfg.source is not None else Path.cwd())
+        seller.shows, seller.keeps_a_shelf = cfg.sell.shows, cfg.sell.shelf
     if buyer is not None:
         buyer.confirm_within_s = cfg.principal.confirm_within_hours * 3600.0
     if model is not None:
@@ -419,7 +462,10 @@ class Node:
         identity = st.load_or_create_identity(self.state_dir, with_principal=cfg.has_principal, seed=cfg.seed,
                                               principal_seed=cfg.principal_seed)
         self.token = st.load_or_create_token(self.state_dir)
-        fresh, kept, dropped = self.open(identity, await resolve_services(cfg, self.http))
+        was = st.read_known(self.state_dir)
+        services = await resolve_services(cfg, self.http, known=was)
+        fresh, kept, dropped = self.open(identity, services)
+        st.write_known(self.state_dir, services.known(cfg.services, was))
         del identity
         agent = self.agent
         lim = cfg.limits
@@ -480,6 +526,7 @@ class Node:
         for p in self.services.all():
             p.pinned = True
             agent.peers.setdefault(p.did, p)
+        agent.silent.update({did: clock.now() for did in services.away if did.startswith("did:")})      # (not asked first, and looked for in every tick)
         state_path = self.state_dir / st.STATE
         fresh = not state_path.exists()
         saved = {} if fresh else st.read_json(state_path)
@@ -529,7 +576,7 @@ class Node:
                     raise ConfigError("buy.need", f"{n.text!r}: the agent may order at most {most} of one thing at a time (max_quantity "
                                                   f"under [buy], or a [[buy.checkout_item]])")
                 b.profile.add_need(text=n.text, kind=n.kind, category=n.category, max_price=n.max_price,
-                                   quantity=n.quantity, ttl_s=n.ttl_hours * 3600, purpose=n.purpose)
+                                   quantity=n.quantity, ttl_s=n.ttl_hours * 3600, purpose=n.purpose, by=None if n.within_days is None else clock.now() + n.within_days * 86400.0)
         if s is not None:
             for inp in self.cfg.inputs:
                 s.stock[inp.category] += inp.opening_stock
@@ -801,15 +848,17 @@ class Node:
         """The principal's balance, read from the bank with a request signed by the principal key."""
         a = self.agent
         key = self.principal_key
-        if key is None or self.services.bank is None:
+        if key is None or not self.services.banks:
             return None
-        try:
-            res = await a.send(self.services.bank.rpc_url,
-                               {"type": "agora.balance", "instruction": sign_instruction(key, {"type": "agora.balance"})})
-            d = a.status_data(res, "agora.balance") or {}
-            return d.get("balance")
-        except Exception:  # noqa: BLE001
-            return None
+
+        async def at(bank: Peer) -> float | None:
+            try:
+                res = await a.send(bank.rpc_url, {"type": "agora.balance", "instruction": sign_instruction(key, {"type": "agora.balance"})})
+                return float((a.status_data(res, "agora.balance") or {})["balance"])
+            except Exception:  # noqa: BLE001
+                return None
+        got = await asyncio.gather(*(at(b) for b in self.services.banks if b.did not in a.silent))
+        return round(sum(x for x in got if x is not None), 2) if any(x is not None for x in got) else None        # (what is at a bank that is away is not known just now)
 
     async def state_view(self) -> dict:
         """What the principal (or a script) sees. Contains no seeds and no tokens."""
@@ -830,7 +879,7 @@ class Node:
         if self.model is not None:
             out["model"] = {"name": self.cfg.model.name, "answering": not self.model.client.down, "trouble": self.model.client.trouble, "looksOn": self.cfg.model.looks_on, **self.model.client.summary()}
         if b is not None:
-            out["needs"] = [{**n.brief(), "status": n.status, "purpose": n.purpose, "satisfiedBy": n.satisfied_by, "found": n.found}
+            out["needs"] = [{**n.brief(), "status": n.status, "purpose": n.purpose, "satisfiedBy": n.satisfied_by, "found": n.found, **({} if b.within_means(n) else {"waitsForMoney": True})}
                             for n in b.profile.needs]
             out["purchases"] = list(self.deals)[-100:]
             out["principal"] = {"mode": self.cfg.principal.mode, **buyers_view(b, self)}

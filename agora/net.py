@@ -29,6 +29,7 @@ class MemoryNetwork(httpx.AsyncBaseTransport):
 
     def __init__(self) -> None:
         self._apps: dict[str, httpx.ASGITransport] = {}
+        self.away: set[str] = set()              # host:port of agents that are down for the time being
 
     def register(self, base_url: str, app) -> None:
         url = httpx.URL(base_url)
@@ -37,7 +38,7 @@ class MemoryNetwork(httpx.AsyncBaseTransport):
     async def handle_async_request(self, request):  # type: ignore[override]
         key = f"{request.url.host}:{request.url.port}"
         transport = self._apps.get(key)
-        if transport is None:
+        if transport is None or key in self.away:
             raise httpx.ConnectError(f"no agent listening at {key}", request=request)
         return await transport.handle_async_request(request)
 

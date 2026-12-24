@@ -351,6 +351,7 @@ def test_a_budget_is_for_a_time_and_not_for_a_piece_of_paper():
 
         async def buy():
             return (await alice.buy(cand(await shop.produce("coffee")), reservation=40))["status"]
+        alice.left_at = lambda bank: 1000.0           # (this is about what the bank does with an agent that takes no notice of its own books)
         grant(80.0)
         assert await buy() == "completed" and 20 < 300 - w.bank.balances[alice.principal_did] < 40
         assert await buy() == "payment_refused"

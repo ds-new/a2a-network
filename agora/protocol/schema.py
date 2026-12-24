@@ -270,15 +270,17 @@ def make_offer(
     for_agent: str | None = None,
     instead_of: str | None = None,
     lead_days: int = 0,
+    after: float | None = None,
 ) -> tuple[str, dict]:
-    """``lead_days``: goods that are not there yet and are made when somebody orders them: that takes so many days more. (Then ``inventory`` says how many can be ordered.)"""
+    """``lead_days``: goods that are not there yet and are made when somebody orders them: that takes so many days more. (Then ``inventory`` says how many can be ordered.)
+    ``after``: the date of the offer that this one takes the place of. It is dated later than that in any case: of two with one date nobody could say which holds."""
     if kind not in (PHYSICAL, INFORMATION):
         raise ProtocolError(f"unknown kind {kind!r}")
     if kind == PHYSICAL and (inventory is None or not ship_regions):
         raise ProtocolError("physical offers need inventory and ship_regions")
     if kind == INFORMATION and price > 0 and paid_content is None:
         raise ProtocolError("paid information needs paid_content to commit to its hash")
-    t = clock.now()
+    t = clock.now() if after is None else max(clock.now(), round(after + 0.001, 3))
     payload: dict[str, Any] = {
         "type": "agora.offer", "v": 1, "producer": key.did, "producerUrl": producer_url, "kind": kind,
         "title": title, "description": description, "category": category, "tags": list(tags or []),
@@ -301,7 +303,8 @@ def make_offer(
         payload["about"] = {**about, "score": round(float(about["score"]), 3)}
     if kind == PHYSICAL:
         payload["inventory"] = int(inventory)  # type: ignore[arg-type]
-        payload["shipping"] = {"regions": list(ship_regions or []), "days": int(ship_days or 3), **({"leadDays": int(lead_days)} if lead_days else {})}
+        payload["shipping"] = {"regions": list(ship_regions or []), "days": 3 if ship_days is None else int(ship_days),
+                               **({"leadDays": int(lead_days)} if lead_days else {})}
     else:
         payload["license"] = license or "personal-use"
         if price > 0:
@@ -335,6 +338,11 @@ def referrers(endorsers: list[str], offer: dict) -> list[str]:
     return list(endorsers[-depth:]) if depth > 0 else []
 
 
+def to_be_had(offer: dict, quantity: int = 1) -> bool:
+    """Is there so much of it, by what its seller says? (An offer of nothing is how a seller says that a thing is sold out: it takes the place of the one before, v0.8.)"""
+    return offer["kind"] != PHYSICAL or offer["inventory"] >= max(1, quantity, offer.get("minQuantity", 1))
+
+
 def shelf_mark(offer: dict) -> str:
     """The place an offer has on its seller's shelf: the seller's number for the thing, whatever is said about it today.
     Good for "this again, from them" (what waits to be looked at, what was sent back), not for what is owed: see ``article``."""
@@ -345,7 +353,8 @@ def article(offer: dict) -> str | None:
     """What a (verified) offer is an offer of, whatever it costs today: its seller, the seller's number for it, and
     all that is said about the thing itself. Two offers that say different things are offers of two things, whatever
     number they carry: a number alone would let a seller put something else behind what somebody has recommended, or is just
-    about to buy. None for an offer without a number: it stands for itself."""
+    about to buy. None for an offer without a number: it stands for itself. (How many days it takes is a term, like the price:
+    what was on the shelf yesterday and is made when somebody orders it today is the same thing. Whoever asks is told, see ``MerchantAgent.on_rfq``.)"""
     if not offer.get("sku"):
         return None
     oid = offer["offerId"]
@@ -353,7 +362,10 @@ def article(offer: dict) -> str | None:
         if len(_articles) >= 20_000:
             for old in list(_articles)[:5_000]:
                 del _articles[old]
-        _articles[oid] = content_id({k: v for k, v in offer.items() if k not in TERMS})
+        said = {k: v for k, v in offer.items() if k not in TERMS}
+        if isinstance(ship := said.get("shipping"), dict):
+            said["shipping"] = {k: v for k, v in ship.items() if k not in ("days", "leadDays")}
+        _articles[oid] = content_id(said)
     return _articles[oid]
 
 
@@ -442,14 +454,17 @@ def referral_splits(amount: float, offer: dict, chain: list[str], buyer: str) ->
 
 
 def make_intent(key: KeyPair, *, consumer_url: str, text: str, kind: str, category: str, max_price: float,
-                quantity: int = 1, region: str | None = None, ttl_hours: float = 24.0, trade: bool = False) -> str:
-    """``trade``: the buyer needs it for its own production; it travels among those who supply that trade."""
+                quantity: int = 1, region: str | None = None, ttl_hours: float = 24.0, trade: bool = False, needed_by: float | None = None) -> str:
+    """``trade``: the buyer needs it for its own production; it travels among those who supply that trade. ``needed_by``: when goods have to be there: who cannot
+    have them there by then need not answer."""
     t = clock.now()
     payload = {"type": "agora.intent", "consumer": key.did, "consumerUrl": consumer_url, "text": text,
                "kind": kind, "category": category, "maxPrice": round(float(max_price), 2), "quantity": quantity,
                "region": region, "createdAt": t, "expiresAt": t + ttl_hours * 3600}
     if trade:
         payload["trade"] = True
+    if needed_by is not None:
+        payload["neededBy"] = round(float(needed_by), 3)
     return make_signed("intent", payload, key, "intentId")
 
 
@@ -459,8 +474,19 @@ def verify_intent(token: str) -> dict:
         is_text(p["consumerUrl"], 500) and is_text(p["text"], 2000) and p["kind"] in (PHYSICAL, INFORMATION)
         and is_text(p["category"], 80) and is_amount(p["maxPrice"]) and is_count(p["quantity"])
         and p["quantity"] <= MAX_QUANTITY and (p.get("region") is None or is_text(p["region"], 80))
+        and (p.get("neededBy") is None or is_amount(p["neededBy"]))
         and _validity_ok(p, "createdAt", "expiresAt", "intent")))
     return p
+
+
+def days_until_there(shipping: dict | None) -> int:
+    """Days from the order to the door, by what a seller says in an offer or a quote: to make it, if it is made to order, and to send it."""
+    return int((shipping or {}).get("days") or 0) + int((shipping or {}).get("leadDays") or 0)
+
+
+def there_by(shipping: dict | None, by: float | None, now: float | None = None) -> bool:
+    """Would something ordered now be there in time? (``by``: None is any time.)"""
+    return by is None or (clock.now() if now is None else now) + 86400.0 * days_until_there(shipping) <= by + 60.0
 
 
 # --------------------------------------------------------------------------- #

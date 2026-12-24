@@ -18,8 +18,7 @@ from agora.agents.merchant import Listing
 from agora.crypto import KeyPair, jws_decode_unverified
 from agora.mind.reading import Reader
 from agora.protocol.records import NOT_WANTED
-from agora.protocol.schema import (PHYSICAL, make_intent, make_offer, verify_capability_card, verify_checkout, verify_offer,
-                                   wording)
+from agora.protocol.schema import PHYSICAL, make_intent, make_offer, verify_capability_card, verify_offer, wording
 
 
 @pytest.fixture(autouse=True)
@@ -47,8 +46,12 @@ def one_made(shop):
 
 
 async def buys(who, token, most=60.0):
-    """Somebody buys what is on offer, the whole way: negotiation, bank, escrow, carrier."""
-    return await who.buy(cand(token), reservation=most)
+    """Somebody buys what is on offer, the whole way: negotiation, bank, escrow, carrier. And if it has to be made first, they wait until it is (v0.8)."""
+    done = await who.buy(cand(token), reservation=most)
+    if done["status"] != "being_made":
+        return done
+    clock.get_clock().advance(done["readyAt"] - clock.now() + 60)
+    return next((o for _, o in await who.follow_up_orders() if o["escrowId"] == done["escrowId"]), {**done, "status": "undelivered"})
 
 
 # --------------------------------------------------------------------------- nothing is made until it is paid for
@@ -179,8 +182,8 @@ def test_sold_to_somebody_else_first_is_made_again_for_whoever_asked():
         lst = one_made(shop)
         rid = shop.open_requests()[0]["intentId"]
         assert shop.made_for[rid] == lst.sku and shop.done_about(shop.open_requests()[0]) == "made to order for it"
-        done = await buys(bob, shop.offer_of_sku[lst.sku][0])                   # another buys the one piece
-        assert done["status"] == "completed" and shop.can_be_had(lst) == 0
+        done = await bob.buy(cand(shop.offer_of_sku[lst.sku][0]), reservation=60.0)      # another buys the one piece
+        assert done["status"] == "being_made" and shop.can_be_had(lst) == 0
         assert shop.answer_to(shop.open_requests()[0]) is None and rid not in shop.made_for
         assert await shop.make_to_order() == 1 and len(made) == 2 and shop.metrics.counters["made_to_order_and_gone"] == 1
     run(scenario)
@@ -199,7 +202,7 @@ def test_part_of_it_sold_to_somebody_else_is_made_again_for_whoever_asked():
         lst = one_made(shop)
         rid = shop.open_requests()[0]["intentId"]
         assert (lst.inventory, shop.can_be_had(lst)) == (3, 3) and shop.made_for[rid] == lst.sku
-        assert (await buys(bob, shop.offer_of_sku[lst.sku][0]))["status"] == "completed"      # somebody buys one of the three
+        assert (await bob.buy(cand(shop.offer_of_sku[lst.sku][0]), reservation=60.0))["status"] == "being_made"      # somebody buys one of the three
         assert shop.can_be_had(lst) == 2 and shop.answer_to(shop.open_requests()[0]) is None   # two left is no answer to a request for three
         assert rid not in shop.made_for and await shop.make_to_order() == 1 and len(made) == 2
     run(scenario)
@@ -331,7 +334,8 @@ def test_the_escrow_waits_as_long_as_making_the_thing_takes():
         tok = shop.offer_of_sku[one_made(shop).sku][0]
         assert verify_offer(tok)["shipping"]["leadDays"] == 3
         done = await buys(alice, tok)                     # what the buyer signs says it too
-        co = verify_checkout(done["offer"] and alice.memory.producers and list(shop._orders.values())[0]["checkout"], any_age=True)
+        co = jws_decode_unverified(list(shop._orders.values())[0]["checkout"])[1]
+        assert done["status"] == "completed"
         assert co["shipping"]["leadDays"] == 3
         now = clock.now()
         waits = escrow._reclaimable_at({"funded_at": now, "locked_at": None, "co": co})

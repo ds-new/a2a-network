@@ -95,7 +95,7 @@ const WORDS = {
   en: {
     of: "{name}'s agent", balance: "{n} in the account", peers: "knows {n} other agents", lang: "中文",
     ask: "What should your agent get for you?", askText: "In your words", askKind: "It is", physical: "a thing", information: "something to read",
-    askCat: "Category", askMax: "Up to, each", askQty: "How many", askGo: "Go and get it", asked: "Your agent is looking for it.", askedDear: "Your agent is looking for it. It can pay {order} at most for the whole order.",
+    askCat: "Category", askMax: "Up to, each", askQty: "How many", askBy: "Needed within (days)", askGo: "Go and get it", asked: "Your agent is looking for it.", askedDear: "Your agent is looking for it. It can pay {order} at most for the whole order.",
     waiting: "Waiting for you", nothing: "Nothing needs you. Your agent lets things in as they come; look again later.",
     auto: "This node answers by fixed rules, so nothing waits here. To decide yourself, set mode = \"human\" under [principal] in its configuration.",
     from: "from {who}", alone: "A price for you alone.", aloneThan: "A price for you alone. Others pay {n} {cur}.", unknown: "a seller your agent has not met", price: "{n} {cur}", several: "{n} {cur} each, {q} pieces: {all} {cur}", free: "Free",
@@ -113,7 +113,8 @@ const WORDS = {
     turned: "Turned away", turnedNone: "Nothing yet.", turnedWhy: "Reasons, last {n}",
     readsForYou: "{name} reads what is offered for you. Asked {n} times so far.", looksOn: "{name} only looks on: it is asked and its answers are recorded, and your agent goes by the rules. Asked {n} times so far.",
     notReading: "{name} does not answer: {why}. Until it does, your agent goes by the words alone, and what comes closest is put before you.", badKey: "the API key is wrong, or may not use this model", noCredit: "there is no credit left on the account",
-    getting: "Getting for you", gettingNone: "No open requests.", cancel: "Stop looking", tries: "looked {n} times", readSome: "Your agent read {n} offers for this; {k} are what you asked for.", onTheWay: "paid, on its way", hereNow: "arrived: keep it, or send it back?",
+    getting: "Getting for you", gettingNone: "No open requests.", cancel: "Stop looking", tries: "looked {n} times", readSome: "Your agent read {n} offers for this; {k} are what you asked for.", onTheWay: "paid, on its way", hereNow: "arrived: keep it, or send it back?", noMoney: "waits: what your agent may spend is used up", dueIn: "needed in {n} day(s)",
+    making: "Being made for you", makingText: "{q} × {title}: ready on {when}. The {n} you have paid wait with the escrow until it is here.", isReady: "It is ready: send it", beingMade: "being made, due {when}", sentNow: "It is on its way.",
     got: "got it", ranOut: "stopped", bought: "Bought", boughtNone: "No purchases yet.", what: "What", paid: "Paid",
     wrong: "Not as promised", complainDone: "It is on the seller's record now.", library: "Yours to read", people: "People",
     peopleOff: "Your agent does not look for people. To let it, fill in [buy.social] in its configuration.",
@@ -125,10 +126,11 @@ const WORDS = {
     itTitle: "What it is", itText: "More about it", itCat: "Category", itPrice: "Price", itPieces: "How many", itLeast: "Lowest price (empty: no haggling)", itContent: "What the buyer gets to read", itGo: "Put it on offer", toldThem: "It is on offer, and they have been told.", tellLater: "It is on offer. Whoever asked cannot be reached just now; your agent will try again.", toldTooDear: "It is on offer, and they have been told. It costs more than they want to spend, so they may not take it.", dropIt: "Not for them",
     private: "Prices given to one agent alone: {n}", soldList: "Sold", madeFor: "Made for whoever asked for:", notSent: "not sent yet", inEscrow: "sent, the money is with the escrow", paidOut: "paid", cameBack: "sent back",
     toOrder: "made when it is ordered: up to {n}, in {days} day(s)", toMake: "to be made and sent",
-    tastes: "What your agent goes by", likes: "Likes", dislikes: "Never show", add: "Add", remove: "Remove", category: "Category", stops: "Your agent may spend {budget} in any 30 days, {item} on one item, {order} on one order, and order {q} of one thing at a time.",
+    tastes: "What your agent goes by", likes: "Likes", dislikes: "Never show", add: "Add", remove: "Remove", category: "Category", stops: "Your agent may spend {budget} in any 30 days, {item} on one item, {order} on one order, and order {q} of one thing at a time.", stillLeft: "Of that, {left} are left now.", moreOn: "More again from {when} on.", away: "Not to be reached just now: {who}.",
     blocked: "Blocked sellers", unblock: "Let them in again", service: "This node serves others", done: "Done.", lost: "The node does not answer. Is it running?",
     key: "Open this page with the link that the node prints: python -m agora.node --config your.toml --page", completed: "done", delivered: "arrived", refunded: "sent back", cancelled: "called off by the seller",
     payment_refused: "the bank did not pay: not enough money, or over a limit", escrow_refused: "the escrow did not take the order", fund_refused: "the escrow sent the payment back", failed: "did not work out",
+    being_made: "being made", cannot_pay: "more than your agent may still spend", service_away: "the bank or the escrow could not be reached",
     undelivered: "not delivered yet", unsettled: "being settled", rejected: "no deal", error: "went wrong", reclaimed: "money taken back", dispute_rejected: "the seller was paid all the same", returning: "on its way back",
     "too-expensive": "too expensive", "off-topic": "not something you like or asked for", "disliked-category": "you said never", "low-trust": "too little known about the seller",
     unsafe: "a warning about the seller, or too many orders paid back", "attention-budget": "enough for now", duplicate: "seen already", "rate-limit": "too often", "not-shippable": "does not ship to you",
@@ -137,7 +139,7 @@ const WORDS = {
   zh: {
     of: "{name} 的智能体", balance: "账户余额 {n}", peers: "认识 {n} 个其他智能体", lang: "English",
     ask: "想让智能体替你去找什么？", askText: "用你自己的话说", askKind: "它是", physical: "实物", information: "信息内容",
-    askCat: "类别", askMax: "单价上限", askQty: "数量", askGo: "去找", asked: "智能体已经在找了。", askedDear: "智能体已经在找了。整单最多付 {order}。",
+    askCat: "类别", askMax: "单价上限", askQty: "数量", askBy: "几天内要到", askGo: "去找", asked: "智能体已经在找了。", askedDear: "智能体已经在找了。整单最多付 {order}。",
     waiting: "等你决定", nothing: "现在没有要你决定的事。有合适的东西进来时会放在这里。",
     auto: "这个节点按固定规则替你回答，所以这里不会有东西等你。想自己决定，请在配置的 [principal] 里设置 mode = \"human\"。",
     from: "来自 {who}", alone: "这个价只给你。", aloneThan: "这个价只给你，别人要付 {n} {cur}。", unknown: "智能体还不认识的卖家", price: "{n} {cur}", several: "每件 {n} {cur}，{q} 件共 {all} {cur}", free: "免费",
@@ -155,7 +157,8 @@ const WORDS = {
     turned: "被挡在门外的", turnedNone: "还没有。", turnedWhy: "最近 {n} 条的原因",
     readsForYou: "由 {name} 替你读报价，已经问过 {n} 次。", looksOn: "{name} 只在旁观：照样问它、记下来，智能体照规则办。已经问过 {n} 次。",
     notReading: "{name} 没有回答：{why}。在它回答之前，智能体只按字面找，把最像的拿来给你看。", badKey: "API key 不对，或者不能用这个模型", noCredit: "账户里没有余额了",
-    getting: "正在替你找", gettingNone: "没有进行中的需求。", cancel: "不找了", tries: "找过 {n} 次", readSome: "智能体为此读了 {n} 份报价，其中 {k} 份是你要的。", onTheWay: "已付款，在路上", hereNow: "到了，等你说收不收",
+    getting: "正在替你找", gettingNone: "没有进行中的需求。", cancel: "不找了", tries: "找过 {n} 次", readSome: "智能体为此读了 {n} 份报价，其中 {k} 份是你要的。", onTheWay: "已付款，在路上", hereNow: "到了，等你说收不收", noMoney: "先等着：智能体能花的额度用完了", dueIn: "{n} 天内要到",
+    making: "正在为你做", makingText: "{q} × {title}：{when} 做好。你付的 {n} 在托管方手里，东西到了才算数。", isReady: "做好了，发出去", beingMade: "在做，{when} 交货", sentNow: "已经发出。",
     got: "已买到", ranOut: "已停止", bought: "买到的", boughtNone: "还没有购买记录。", what: "内容", paid: "实付",
     wrong: "与承诺不符", complainDone: "已经记入卖家的记录。", library: "买来阅读的", people: "交友",
     peopleOff: "智能体现在不替你找人。需要的话，在配置里填写 [buy.social]。",
@@ -167,10 +170,11 @@ const WORDS = {
     itTitle: "是什么", itText: "补充说明", itCat: "类别", itPrice: "价格", itPieces: "有几件", itLeast: "最低价（不填就不还价）", itContent: "买家付款后读到的内容", itGo: "上架", toldThem: "已经上架，也告诉了提出需求的人。", tellLater: "已经上架。提出需求的人现在联系不上，智能体过一会儿再试。", toldTooDear: "已经上架，也告诉了提出需求的人。不过价钱超过了他愿意出的，他不一定会买。", dropIt: "不是给这个人的",
     private: "只给某一个人的价，给过 {n} 次", soldList: "卖出的", madeFor: "为这条求购做的：", notSent: "还没有发出", inEscrow: "已发出，货款在托管方手里", paidOut: "货款已到账", cameBack: "被退回",
     toOrder: "接单之后做：最多 {n} 件，{days} 天", toMake: "要做、要寄出",
-    tastes: "智能体判断的依据", likes: "喜欢", dislikes: "永远不要", add: "添加", remove: "去掉", category: "类别", stops: "智能体任意 30 天内最多花 {budget}，单件不超过 {item}，单笔不超过 {order}，同一样东西一次最多买 {q} 件。",
+    tastes: "智能体判断的依据", likes: "喜欢", dislikes: "永远不要", add: "添加", remove: "去掉", category: "类别", stops: "智能体任意 30 天内最多花 {budget}，单件不超过 {item}，单笔不超过 {order}，同一样东西一次最多买 {q} 件。", stillLeft: "现在还剩 {left}。", moreOn: "{when} 起会再多一些。", away: "暂时联系不上：{who}。",
     blocked: "已拉黑的卖家", unblock: "重新放行", service: "这个节点为其他智能体提供服务", done: "好了。", lost: "节点没有回应。它在运行吗？",
     key: "请用节点给出的链接打开本页：python -m agora.node --config your.toml --page", completed: "完成", delivered: "已送达", refunded: "已退货", cancelled: "卖家取消",
     payment_refused: "银行没有付款：余额或额度不够", escrow_refused: "托管方没有接这一单", fund_refused: "托管方把款退回来了", failed: "没有办成",
+    being_made: "在做", cannot_pay: "超过了智能体还能花的额度", service_away: "银行或托管方联系不上",
     undelivered: "尚未送达", unsettled: "结算中", rejected: "没谈成", error: "出错了", reclaimed: "已取回货款", dispute_rejected: "货款还是归了卖家", returning: "退回途中",
     "too-expensive": "太贵", "off-topic": "不是你喜欢或要找的", "disliked-category": "你说过不要", "low-trust": "对卖家了解太少",
     unsafe: "卖家被标注过，或退款太多", "attention-budget": "今天看得够多了", duplicate: "已经看过", "rate-limit": "来得太频繁", "not-shippable": "不送到你所在的地区",
@@ -271,7 +275,7 @@ function askForm({ onSale, mandates }) {
   const field = (k, label, node) => { f[k] = node; return el("label", {}, label, node); };
   return el("form", { class: "ask", onsubmit: (e) => { e.preventDefault();
       const all = Number(f.max.value) * Number(f.qty.value);
-      act(e.submitter, "need", { text: f.text.value, kind: f.kind.value, category: f.cat.value.trim(), max_price: Number(f.max.value), quantity: Number(f.qty.value) },
+      act(e.submitter, "need", { text: f.text.value, kind: f.kind.value, category: f.cat.value.trim(), max_price: Number(f.max.value), quantity: Number(f.qty.value), ...(f.by.value && f.kind.value === "physical" ? { within_days: Number(f.by.value) } : {}) },
         all > mandates.maxOrderAmount ? t("askedDear", { order: money(mandates.maxOrderAmount) }) : t("asked"));
       f.text.value = ""; } },
     el("h2", {}, t("ask")),
@@ -281,13 +285,17 @@ function askForm({ onSale, mandates }) {
     el("datalist", { id: "on-sale" }, Object.keys(onSale).map((c) => el("option", { value: c }))),
     field("max", t("askMax"), el("input", { type: "number", required: true, min: "0.01", step: "0.01" })),
     field("qty", t("askQty"), el("input", { type: "number", required: true, min: "1", max: String(mandates.maxQuantity), step: "1", value: "1" })),
+    field("by", t("askBy"), el("input", { type: "number", min: "0", max: "3650", step: "1" })),
     el("button", { class: "yes" }, t("askGo")));
+}
+function making(o) {
+  return el("li", {}, el("p", {}, t("making")), el("p", {}, t("makingText", { q: o.quantity, title: o.title, n: money(o.amount), when: day(o.dueAt) })));
 }
 const room = (title, ...kids) => el("section", {}, el("h2", {}, title), ...kids);
 const list = (rows, none, cls = "") => rows.length ? el("ul", { class: cls }, rows) : el("p", { class: "soft" }, none);
 
 function door(p) {
-  const rows = [...p.arrived.map(arrived), ...p.goingBack.map(goingBack), ...(p.people?.requests ?? []).map((x) => person(x, true)), ...(p.people?.suggestions ?? []).map((x) => person(x, false)), ...p.inbox.map(letIn)];
+  const rows = [...p.arrived.map(arrived), ...p.goingBack.map(goingBack), ...p.beingMade.map(making), ...(p.people?.requests ?? []).map((x) => person(x, true)), ...(p.people?.suggestions ?? []).map((x) => person(x, false)), ...p.inbox.map(letIn)];
   const why = {};
   for (const x of p.turnedAway) for (const r of x.reasons) why[r] = (why[r] ?? 0) + 1;
   return el("div", { class: "door" },
@@ -301,7 +309,7 @@ function door(p) {
 function getting(needs) {
   const word = { open: null, pending: "onTheWay", satisfied: "got", expired: "ranOut" }, here = new Set((current.principal?.arrived ?? []).map((a) => a.need));
   return room(t("getting"), reads(current.model), list(needs.slice().reverse().slice(0, 12).map((n) => el("li", {}, el("span", {}, n.text), " ",
-    el("span", { class: "soft small" }, "≤ " + money(n.maxPrice), " ", here.has(n.id) ? t("hereNow") : word[n.status] ? t(word[n.status]) : t("tries", { n: n.attempts })), " ",
+    el("span", { class: "soft small" }, "≤ " + money(n.maxPrice), " ", n.daysLeft != null && n.status === "open" ? t("dueIn", { n: n.daysLeft }) + " " : "", here.has(n.id) ? t("hereNow") : word[n.status] ? t(word[n.status]) : n.waitsForMoney ? t("noMoney") : t("tries", { n: n.attempts })), " ",
     n.status === "open" ? btn(t("cancel"), "plain", (b) => act(b, "need/cancel", { id: n.id })) : null,
     n.status === "open" && n.found && n.found.read ? el("div", { class: "soft small" }, t("readSome", { n: n.found.read, k: n.found.fits }), " ", el("span", { class: "others" }, n.found.why)) : null)), t("gettingNone"), "tight"));
 }
@@ -373,7 +381,8 @@ function selling(s) {
     el("ul", { class: "tight" }, s.offers.slice(0, 12).map((o) => el("li", {}, el("span", { class: "others" }, o.title), " ",
       el("span", { class: "soft small num" }, money(o.price), " ", o.toOrder != null ? t("toOrder", { n: o.toOrder, days: o.leadDays || 0 }) : o.inventory != null ? t("stock", { n: o.inventory }) : ""), forWhom(o)))),
     s.sold.length ? [el("h3", {}, t("soldList")), el("ul", { class: "tight" }, s.sold.slice(0, 8).map((o) => el("li", {}, o.quantity > 1 ? o.quantity + " × " : "", el("span", { class: "others" }, o.title), " ",
-      el("span", { class: "soft small num" }, money(o.amount), " ", day(o.at), " ", t(o.madeFor && o.status === "notSent" ? "toMake" : o.status)), forWhom(o))))] : null,
+      el("span", { class: "soft small num" }, money(o.amount), " ", day(o.at), " ", o.readyAt ? t("beingMade", { when: day(o.readyAt) }) : t(o.madeFor && o.status === "notSent" ? "toMake" : o.status)),
+      o.readyAt ? [" ", btn(t("isReady"), "", (b) => act(b, "ready", { escrowId: o.escrowId }, t("sentNow")))] : null, forWhom(o))))] : null,
     s.privatePrices ? el("p", { class: "soft small" }, t("private", { n: s.privatePrices })) : null,
     el("div", { class: "answers" }, cats.map((c) => btn(t("makeMore", { cat: c }), "", (b) => act(b, "offer", { category: c }, t("made"))))),
     wanted(s.wanted),
@@ -382,7 +391,8 @@ function selling(s) {
 function tastes(p) {
   const field = el("input", { type: "text", maxlength: "60", placeholder: t("category"), "aria-label": t("category") });
   const row = (c, extra, off) => el("li", {}, c, " ", extra ? el("span", { class: "soft small num" }, extra) : null, btn(t("remove"), "plain", (b) => act(b, "taste", { category: c, ...off })));
-  return room(t("tastes"), el("p", { class: "soft small" }, t("stops", { budget: money(p.mandates.budget), item: money(p.mandates.maxItemPrice), order: money(p.mandates.maxOrderAmount), q: p.mandates.maxQuantity })),
+  return room(t("tastes"), el("p", { class: "soft small" }, t("stops", { budget: money(p.mandates.budget), item: money(p.mandates.maxItemPrice), order: money(p.mandates.maxOrderAmount), q: p.mandates.maxQuantity }), " ", t("stillLeft", { left: money(p.mandates.left) }), p.mandates.moreAt ? " " + t("moreOn", { when: day(p.mandates.moreAt) }) : ""),
+    p.away.length ? el("p", { class: "bad small" }, t("away", { who: p.away.join(", ") })) : null,
     el("h3", {}, t("likes")), el("ul", { class: "tight" }, Object.entries(p.likes).slice(0, 12).map(([c, w]) => row(c, Math.round(w * 100) + "%", { like: null }))),
     p.dislikes.length ? [el("h3", {}, t("dislikes")), el("ul", { class: "tight" }, p.dislikes.map((c) => row(c, "", { avoid: false })))] : null,
     el("div", { class: "answers" }, field, btn(t("likes"), "", (b) => act(b, "taste", { category: field.value.trim(), like: 0.8, avoid: false })), btn(t("dislikes"), "", (b) => act(b, "taste", { category: field.value.trim(), avoid: true }))),

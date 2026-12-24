@@ -22,7 +22,7 @@ from ..agents.consumer import Reaction
 from ..agents.merchant import Listing
 from ..mind.reading import FITS, NO, OPEN, Reader
 from ..protocol.records import NOT_WANTED
-from ..protocol.schema import INFORMATION, PHYSICAL, wording
+from ..protocol.schema import INFORMATION, PHYSICAL, days_until_there, wording
 from . import words
 from .world import HOUR, Principal
 
@@ -70,10 +70,13 @@ class WordedPrincipal(Principal):
             ask["met"] = clock.now()
             r = Reaction(actions={"click", "dwell", "favorite"}, dwell_time=90.0)
         else:                      # just what they asked for
-            most = round(min(self.left(), self.worth_about(offer["kind"], offer["category"])), 2)
+            later = self.world.cfg.waiting * days_until_there(offer["shipping"]) if offer["kind"] == PHYSICAL else 0.0
+            most = round(min(self.left(), self.worth_about(offer["kind"], offer["category"]) * (1.0 - later)), 2)
             r = Reaction(actions={"click", "dwell", "favorite"}, dwell_time=60.0, wants_buy=most > 1.0 and offer["price"]["amount"] <= 1.15 * most, reservation=most)
         if r.wants_buy:
             self.picked.add(offer["offerId"])
+            if ask is not None and ask["met"] is None:
+                self.picked_at[offer["offerId"]] = ask["at"]      # (they have waited for it since they asked)
         return r
 
     def inspect(self, offer: dict) -> tuple[bool, int]:
@@ -94,12 +97,14 @@ class WordedPrincipal(Principal):
 
     def kept(self, offer: dict, amount: float) -> None:
         if self.suits(offer):
-            ask = self._asked_for(offer) if self.world.cfg.needs_are_needs and offer["offerId"] not in self.picked else None
-            now = self.appetite(offer["kind"], offer["category"])
+            ask = self._asked_for(offer) if offer["offerId"] not in self.picked else None
+            now = self.appetite(offer["kind"], offer["category"], coming=False)
             super().kept(offer, amount)
-            if ask is not None and ask.get("got") is None and 0 < now < ask["want"]:      # (the first thing that is what they asked for: it is worth what it was worth then)
+            if ask is not None and ask.get("got") is None:            # (the first thing that is what they asked for)
                 ask["got"] = offer["offerId"]
-                self.worth[offer["offerId"]][-1] *= ask["want"] / now
+                if self.world.cfg.needs_are_needs and 0 < now < ask["want"]:         # it is worth what it was worth then
+                    self.worth[offer["offerId"]][-1] *= ask["want"] / now
+                self.worth[offer["offerId"]][-1] *= self.after_waiting(ask["at"])
         else:
             self.worth[offer["offerId"]].append(OF_NO_USE * self.valuation(offer))
             self.spent.append((clock.now(), amount))
