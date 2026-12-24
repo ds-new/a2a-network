@@ -665,3 +665,30 @@ def test_ports_for_a_network_are_not_ones_the_system_hands_out_by_itself():
         for s in taken:
             s.close()
 
+
+
+def test_settings_that_could_not_work_are_refused():
+    """v0.7: the thirteenth verification found five settings that nobody checked (L5)."""
+    d = doc("producer", model={"base_url": "http://127.0.0.1:8000/v1", "name": "some-model"})
+    d["sell"]["capability"][0]["min_quantity"] = 60
+    with pytest.raises(ConfigError, match=r"sell\.capability\[0\]\.min_quantity"):
+        parse_config(d)
+    d["sell"]["capability"][0]["min_quantity"] = 20          # a lot of 20, and 10 pieces on the shelf: nobody could buy it
+    d["sell"]["product"][0]["inventory"] = 10
+    with pytest.raises(ConfigError, match=r"sell\.product\[0\]\.inventory"):
+        parse_config(d)
+    d["sell"]["capability"][0].pop("min_quantity")
+    d["sell"]["product"][0]["ttl_hours"] = 91 * 24
+    with pytest.raises(ConfigError, match=r"sell\.product\[0\]\.ttl_hours"):
+        parse_config(d)
+    d["sell"]["product"][0].pop("ttl_hours")
+    for n in (1, 2, 3):
+        d["model"]["calls_per_day"] = n
+        with pytest.raises(ConfigError, match=r"model\.calls_per_day"):
+            parse_config(d)
+    d["model"]["calls_per_day"] = 0                           # 0 is "never asked", which is a setting of its own
+    assert parse_config(d).model.calls_per_day == 0
+    d["model"].pop("calls_per_day")
+    d["sell"]["line"] = [{"category": "coffee", "makes": "roasted coffee", "choices": [["ground ", "ground"]]}]
+    with pytest.raises(ConfigError, match=r"sell\.line\[0\]\.choices"):
+        parse_config(d)

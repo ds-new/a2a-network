@@ -502,3 +502,26 @@ def test_who_leaves_gives_back_what_he_holds_and_a_conversation_that_goes_on_say
 def test_the_command_that_brings_answers_says_when_nobody_asks(capsys, tmp_path):
     assert bring_answers(["--ports", "9", "--as", "w", "--state", str(tmp_path / "s.json"), "--wait", "0"]) == 0
     assert "FINISHED" in capsys.readouterr().out
+
+
+def test_the_last_hand_in_says_so_when_nobody_listens_or_a_port_was_left_out(capsys, tmp_path):
+    """v0.7: before, `--last` printed "HANDED IN" and ended with 0 whatever happened, and answers for a port that was
+    not among --ports were lost without a word."""
+    answers = tmp_path / "a.json"
+    answers.write_text(json.dumps({"9-1": {"requests": [], "steers": []}}), encoding="utf-8")
+    code = bring_answers(["--ports", "9", "--as", "w", "--state", str(tmp_path / "s.json"), "--answers", str(answers), "--last"])
+    said = capsys.readouterr().out
+    assert code == 1 and "NOBODY ANSWERS" in said and "your answers are still in the file" in said
+
+
+def test_a_record_whose_last_line_was_cut_off_can_still_be_opened(tmp_path):
+    """A file that was killed while it was written: what the last line was to say is asked again, the rest is kept."""
+    path = tmp_path / "answers.jsonl"
+    path.write_text(json.dumps({"prompt": "S-1", "system": "read this"}) + "\n"
+                    + json.dumps({"key": "k" * 32, "text": "{}", "prompt": "S-1"}) + "\n"
+                    + '{"key": "half a li', encoding="utf-8")
+
+    async def scenario():
+        relay = Relay(path)
+        assert relay.known == {"k" * 32: "{}"} and "S-1" in relay._prompts
+    asyncio.run(scenario())

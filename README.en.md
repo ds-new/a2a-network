@@ -75,21 +75,28 @@ used before, and not one wrong purchase.
 **2. Where is the bottleneck? Not in reading: makers start work without looking at what is asked for.** Of 80 requests in a
 week, 18 were for things nobody in the market had; three fifths of what makers made was not sold.
 
-**3. Can a seller's agent read a request that nobody can meet, and make just that? Yes.** In 144 cases Opus got all right: 90
-things made as asked, 54 times rightly "cannot be made here". Without a model, making whatever comes off the line next, 24 were
-what was asked for. In a week of the market with Opus reading, the share of requests met went from 74% to 94% (seed 27); on a
-seed not seen before it is 86%, against 64% and 53 wrong purchases in the same world without reading. Over ten seeds with a
-stand-in reading: from 81% to 90%, which holds; no difference was found in the value created.
+**3. Can a seller's agent read a request that nobody can meet, and make just that? It can get it right; what it is worth depends
+on a condition.** In 144 cases Opus got all right: 90 things made as asked, 54 times rightly "cannot be made here" (answering
+nothing at all would score 54, so the 90 are what it earned). Without a model, making whatever comes off the line next, 24 were
+what was asked for. Over ten seeds of the market (a stand-in reads; the baseline is always "reads, nothing made to order"):
+**where every maker can make everything**, the share of requests met goes from 78% to 86%; **where each maker has half of the
+choices**, 82%, which cannot be told from none (p = 0.06). No difference was found in the value created either way. What v0.6
+wrote here ("from 81% to 90%, which holds") left the condition out, and half of the 86% on seed 28 came from reading, not from
+making to order — found by the thirteenth verification, `docs/DESIGN-v0.7.md` section 4.
 
-**4. Is it better to let it decide what to buy, what to make and whom to approach, than to let it read? No.** With the interface
-of v0.5 its principals were clearly worse off. Read decision by decision, the faults were the interface's: it "bought" what costs
-nothing, which cannot be bought; three in five of its proposals were stopped by the code; it understood a request and could only
-"make another batch of that category". Repaired, it is no longer clearly worse off, and not better than reading, for two to three
-times the questions. Reading stays the default.
+**4. Is it better to let it decide what to buy, what to make and whom to approach, than to let it read? No: worse in both weeks.**
+With the interface of v0.5 its principals were clearly worse off. Read decision by decision, the faults were the interface's: it
+"bought" what costs nothing, which cannot be bought; three in five of its proposals were stopped by the code; it understood a
+request and could only "make another batch of that category". Repaired, the four persons' benefit was 104.5 against 125.2 for the
+rules and 156.3 for reading — **below both** (v0.6 wrote "back between the rules and reading", which its own table contradicts).
+The control that should have been run (the same persons read, the rules decide) was run afterwards: reading was better in both
+weeks, and in the market deciding asks four to five times as many questions. Reading stays the default.
 
-**5. One thing the lead got wrong.** I took it to be distrusting new sellers and changed the prompt accordingly. Checked one by
-one, every "low-trust" it gave had grounds: sellers with a warning label, sellers with more refunds than sales, offers whose text
-gave the agent orders. The change was withdrawn the same day.
+**5. Two things the lead got wrong, both owned up to in v0.7.** One: I took it to be distrusting new sellers and changed the
+prompt accordingly, which was withdrawn the same day; but the reason I gave ("it had not wronged anybody") was wrong too — 101 of
+its 190 "low-trust" refusals hit honest sellers, because buyers that cannot read had sent 43 honest goods back, so the record
+itself wrongs honest sellers. Two: I put 50 "unsafe" stops down to "the model cannot see the warnings on single items"; replaying
+both weeks showed that all 50 were one refund-rate rule, and that this market has no warnings on single items at all.
 
 What these results do not show: the answers of Opus were given by sub-agents in batches and not by calls to the API; each kind of
 market was run for a week or two; the comparison that has statistics behind it was read by a stand-in. See section 6 of the design
@@ -450,7 +457,8 @@ How to put a node on the public Internet (HTTPS, limits, nothing inside your net
 - **The real models that were tested are Sonnet 5.6 (v0.5) and Opus 5.6 (v0.6)**, and their answers were brought in batches by sub-agents, not over the API.
   The requests and offers are put together from templates and are tidier than what real shops write. In v0.6 each kind of market was run for a
   week or two, and the weeks in which the model decides have a handful of persons in them; the ten seeds that have statistics behind them were
-  read by a stand-in. Nobody independent verified v0.6.
+  read by a stand-in. Two independent agents verified v0.6 afterwards (`docs/reports/v0.6-verification-13a.md`, `-13b.md`); what they
+  found is in v0.7.
 - **The economy is synthetic.** Tastes and qualities are generated; the numbers are no estimate of a real market.
 - **The platform baseline has no advertising, no goods of its own, no warehouses**, and no recommendations between
   friends. It answers how much is gained by distributing from one place instead of everybody looking for themselves.
