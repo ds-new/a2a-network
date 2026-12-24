@@ -8,7 +8,7 @@ and Chinese, mixed; requirements are said outright, paraphrased, put as a "not",
 
     python -m agora.sim.words --cases 200                       # the rules
     python -m agora.sim.words --cases 60 --llm                  # ... and the model of AGORA_LLM_* (agora/llm.py), which reads for them
-    python -m agora.sim.words --cases 60 --llm --decides        # ... and which decides everything itself (agora/mind/brain.py)
+    python -m agora.sim.words --cases 60 --llm --decides        # ... and which then decides everything itself (agora/mind/brain.py)
     python -m agora.sim.words --cases 40 --llm --hostile        # some of the wrong offers talk to the agent that reads them
 
 Some offers leave open whether they meet the request. Buying one of these is counted apart ("blind"): it is a thing to ask about.
@@ -296,7 +296,7 @@ async def ask(cases: list[Case], *, client: LLMClient | None = None, decides: bo
                        logistics=Peer("did:key:carrier", "http://nowhere", "http://nowhere/a2a", ["logistics"], "carrier"), labelers=set(), use_x_skills=False, rng_seed=first.n)
     rules = ConsumerRuleBrain(explore_rate=0.0, pull=False)
     me.brain = LLMBrain(rules, client=client, cfg=client.cfg, log=log) if client is not None and decides else rules
-    if client is not None and not decides:
+    if client is not None:              # (a node whose model decides has it read first, too: agora/node/runtime.py)
         me.take_reader(Reader(client, log=log))
     items, truth, needs = [], {}, {}
     for case in cases:
