@@ -161,10 +161,10 @@ def main() -> int:
              "（十个种子时最小是 0.002：十个种子一边倒）。",
              "Written by `python scripts/results_v08.py runs/v0.8` from the runs in this folder. Every difference is paired by seed; 95% is Student's t, and p an exact permutation "
              "test over the signs of the paired differences (with ten seeds it cannot be less than 0.002: all ten on one side)."), "",
-           L("市场都是 56 个智能体、四周（84 轮，每轮 8 小时），文字算数，替身来读，厂商会按单做。每周发一次钱；做一件要 3 天，路上 2 天；等一天少值 2%；"
+           L("市场都是 56 个智能体、四周（84 轮，每轮 8 小时），文字算数，替身来读，厂商会按单做。每周发一次钱；按单做一件要 3 天，比成批做贵一成；等一天少值 2%；"
              "三分之一的实物求购两天之内就要。种子 27 和 28 是开发时用的，不在下面任何一张对照表里。",
              "Every market has 56 agents and lasts four weeks (84 rounds of 8 hours); what the words say matters, a stand-in reads, and makers make to order. Persons are paid "
-             "every week; making one takes 3 days and sending it 2; a day of waiting takes 2% off a thing's worth; a third of the requests for goods are for the next two days. "
+             "every week; making one to order takes 3 days and costs a tenth more than in a batch; a day of waiting takes 2% off a thing's worth; a third of the requests for goods are for the next two days. "
              "Seeds 27 and 28 were used while developing and are in none of the comparisons below.")]
     out += ["", L("## 1. 四周的市场", "## 1. Four weeks of the market")]
     out += table(root, "now", "all", now, before, L("### 1.1 v0.8 和 v0.7 的做法，在同一个改对了的模拟里", "### 1.1 v0.8 against the ways of v0.7, in the same corrected economy"))
