@@ -1,0 +1,20 @@
+The runs in this folder were made on 2026-12-24. Claude Opus 5.6 answered through a queue (agora/sim/relay.py): who brought the answers, and what they
+were told, is in docs/reports/v0.7-worker.md. Every answer is in the answers.jsonl of its folder, with who gave it and under which prompt.
+
+  arms/           the ten-seed comparisons (a stand-in reads; no model, so they can be run again by anybody)
+  week-reads/     a week of the market, seed 41, a quarter of the agents have Opus 5.6, which reads; the rules decide
+  week-decides/   the same week, the same quarter, and the model decides as well
+  localnet.txt    one run of the demo network of real processes with makers that make to order (the model is stood in for by
+                  agora/sim/mock_llm.py: what it decides is no evidence of what a real model would do; the point is that the processes work)
+
+  fingerprint   find agora \( -name '*.py' -o -name '*.html' \) -not -path '*__pycache__*' | LC_ALL=C sort | xargs sha256sum | sha256sum
+
+How a run is made again (OUT is a new folder):
+
+  arms/<arm>-<seed>     python -m agora.sim.run --words --stand-in 0.005 0.005 0.024 --seed SEED [--to-order 1|0.5] [--say-why 1|0] --out OUT
+                        (why1/why0: --say-why 1 or 0, everybody reads; blind1/blind0: the same without --stand-in, nobody reads;
+                         order1/order0: --to-order 1 or nothing; half: --to-order 0.5; guess: --to-order 1 --at-a-guess-too)
+  week-reads            python scripts/live_runs.py week OUT --answers runs/v0.7/week-reads/answers.jsonl --seed 41 --share 0.25 --to-order 1 --say-why 1
+  week-decides          python scripts/live_runs.py week OUT --answers runs/v0.7/week-decides/answers.jsonl --seed 41 --share 0.25 --decides --to-order 1 --say-why 1
+  the tables            python scripts/results_v07.py runs/v0.7
+

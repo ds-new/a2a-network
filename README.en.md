@@ -83,10 +83,11 @@ which cannot be told from none. The other three: "it had not wronged anybody" is
 sellers); "deciding comes back between the rules and reading" contradicts its own table (it is below both); and half of the 86% on seed 28
 came from reading, not from making to order. All four are corrected in the documents.
 
-**3. Refunds now say why.** A buyer who sends something back can say whether it was not as described (which counts against the seller) or
-simply not wanted after all (which **does not**). That word travels in the escrow's settlement and in the record it signs; refund rates,
-trust and the labelers' arithmetic all leave it out. Why it matters: see 2 above — the record itself wrongs honest sellers, and the model
-judges by the record.
+**3. Refunds now say why, and in a market where nobody can read that is worth 9 points.** A buyer who sends something back can say whether
+it was not as described (which counts against the seller) or simply not wanted after all (which **does not**). Over ten seeds where no
+buyer can read, and good things are therefore sent back: the share of requests met goes from 64.1% to 73.1% (+9.1 points, p = 0.002),
+**the honest sellers that the labelers warn about go from 9 a week to none**, the value created is 233 higher (p = 0.002) and 353 less is
+left unsold. Where everybody reads it makes no measurable difference — there, few honest goods come back in the first place.
 
 **4. One lesson.** The most expensive fault (things made that nobody bought) had been through dozens of ten-seed runs and nobody saw it,
 because those runs counted "requests met" and "value created" and never "who ended up buying the thing that was made for one request".
@@ -108,8 +109,9 @@ week, 18 were for things nobody in the market had; three fifths of what makers m
 on a condition.** In 144 cases Opus got all right: 90 things made as asked, 54 times rightly "cannot be made here" (answering
 nothing at all would score 54, so the 90 are what it earned). Without a model, making whatever comes off the line next, 24 were
 what was asked for. Over ten seeds of the market (a stand-in reads; the baseline is always "reads, nothing made to order"):
-**where every maker can make everything**, the share of requests met goes from 78% to 86%; **where each maker has half of the
-choices**, 82%, which cannot be told from none (p = 0.06). No difference was found in the value created either way. What v0.6
+**where every maker can make everything**, the share of requests met goes from 78.6% to 86.1% (+7.5 points, 95%: +4.5 to +10.5,
+p = 0.004); **where each maker has half of the choices**, 82.3% (+3.7 points, p = 0.014). No difference was found in the value
+created either way; of the 27.7 things made to order, 19.8 were bought by somebody and 11.1 by the agent that had asked. What v0.6
 wrote here ("from 81% to 90%, which holds") left the condition out, and half of the 86% on seed 28 came from reading, not from
 making to order — found by the thirteenth verification, `docs/DESIGN-v0.7.md` section 4.
 

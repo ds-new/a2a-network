@@ -24,5 +24,7 @@
 | `v0.6-verification-13a.md` | 第十三次验收（甲）：查 v0.6 的新代码，22 个问题 | `docs/DESIGN-v0.7.md` 第 2 节 |
 | `v0.6-verification-13b.md` | 第十三次验收（乙）：查 v0.6 的实验和结论，4 条结论不成立 | `docs/DESIGN-v0.7.md` 第 3 节 |
 | `v0.7-verification-14.md` | 第十四次验收：查 v0.7 的新代码，2 个严重、3 个中等 | `docs/DESIGN-v0.7.md` 第 9 节 |
+| `v0.6-worker.md` | v0.6 里答题的 Opus 5.6 子智能体看到的全部文字 | — |
+| `v0.7-worker.md` | v0.7 的同一份（端口、名字和上限不同） | — |
 
 第四轮报告里有一处笔误：它写种子 7 的 `passed_between_bad_actors` 为 0，实际是 67.67（串通的评测方买下假货商的两件货）；`paid_out_to_bad_actors` 为 0 是对的。
