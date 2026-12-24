@@ -186,6 +186,37 @@ def test_build_agent_for_every_role():
     assert esc.fee_bps == 70 and esc.bank is sv.bank and esc.carriers == {sv.logistics.did}
 
 
+def test_a_node_says_what_it_makes_to_order_and_makes_it_as_asked():
+    """[[sell.line]] (v0.6): a kind of thing and groups of choices. A model that reads says which of them a request asks for, and that is what is made."""
+    line = {"category": "coffee", "makes": "roasted coffee", "choices": [["whole beans", "ground for filter"], ["250 g", "1 kg"]], "inventory": 6}
+    model = {"base_url": "http://127.0.0.1:8000/v1", "name": "some-model"}
+    d = doc("producer", model=model)
+    d["sell"]["line"] = [line]
+    cfg = parse_config(d)
+    assert cfg.sell.lines[0].choices == [["whole beans", "ground for filter"], ["250 g", "1 kg"]]
+    for mutate, field in ((lambda x: x["sell"]["line"][0].update(category="tea"), r"sell\.line\[0\]\.category"),
+                          (lambda x: x["sell"]["line"][0].update(choices=[]), r"sell\.line\[0\]\.choices"),
+                          (lambda x: x["sell"]["line"][0].update(choices=[["a", "a"]]), r"sell\.line\[0\]\.choices"),
+                          (lambda x: x["sell"]["line"][0].update(choices=["whole beans"]), r"sell\.line\[0\]\.choices"),
+                          (lambda x: x["sell"]["line"][0].update(colour="red"), r"sell\.line\[0\]\.colour"),
+                          (lambda x: x.pop("model"), r"^sell\.line: making to order takes a model"),
+                          (lambda x: x["model"].update(looks_on=True, record=True), r"^sell\.line: making to order takes a model")):
+        bad = json.loads(json.dumps(d))
+        mutate(bad)
+        with pytest.raises(ConfigError, match=field):
+            parse_config(bad)
+    only = json.loads(json.dumps(d))             # nothing for the shelf, everything to order: that is a shop too
+    only["sell"].pop("product")
+    assert parse_config(only).sell.products == []
+    shop = build_agent(cfg, identity=IDENT, services=fake_services(), http=httpx.AsyncClient())
+    assert shop.lines == {"coffee": [{"makes": "roasted coffee", "choices": line["choices"], "template": cfg.sell.lines[0]}]} and not shop.on_the_spot
+    shop.wish = {"line": shop.lines["coffee"][0], "choice": [1, 0], "for": {}}
+    lst = shop.make_listing("coffee", False, 31.0)
+    assert (lst.title, lst.description, lst.inventory, lst.list_price, lst.ship_regions) == ("roasted coffee, ground for filter", "ground for filter; 250 g", 6, 31.0, ["SG"])
+    shop.wish = None
+    assert shop.make_listing("coffee", False, 31.0).title == "beans"          # (for the shelf: the templates, as before)
+
+
 def test_auto_principal_never_buys_on_impulse():
     from agora.mind.profile import UserProfile
     ap = AutoPrincipal(UserProfile(likes={"coffee": 0.8, "tea": 0.2}), rating=5)

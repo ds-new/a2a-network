@@ -132,8 +132,20 @@ def listing_factory(sell: SellConfig, seller: MerchantAgent) -> Callable[[str, b
     turn: Counter = Counter()
     seller.makes_to_wish = True
     seller.makes = {c: [{"title": p.title, "description": p.description, "tags": p.tags} for p in sell.products if p.category == c] for c in caps}
+    # made to order by what a request says ([[sell.line]], v0.6): a model that reads says which line and which choice of each group (``MerchantAgent.make_to_order``)
+    seller.lines = {c: [{"makes": ln.makes, "choices": ln.choices, "template": ln} for ln in sell.lines if ln.category == c] for c in caps if any(ln.category == c for ln in sell.lines)}
+    seller.on_the_spot = False       # (and nothing is made at a guess for a request that it can read)
+
+    def to_order(category: str, price: float, wish: dict) -> Listing:
+        ln = wish["line"]["template"]
+        said = [ln.choices[g][c] for g, c in enumerate(wish["choice"])]
+        return Listing(kind=PHYSICAL, sku=f"{category}-{os.urandom(4).hex()}", title=f"{ln.title or ln.makes}, {said[0]}"[:120], description="; ".join(said), category=category,
+                       tags=list(ln.tags) or [category], ttl_hours=ln.ttl_hours, list_price=price, cost=seller.unit_cost(category), inventory=ln.inventory,
+                       ship_regions=list(sell.regions), min_quantity=caps[category].min_quantity)
 
     def make(category: str, paid: bool, price: float) -> Listing | None:
+        if seller.wish is not None and "line" in seller.wish:
+            return to_order(category, price, seller.wish)
         temps = [p for p in sell.products if p.category == category]
         if not temps:
             return None   # (sold by hand only: see ``MerchantAgent.only_by_hand``)

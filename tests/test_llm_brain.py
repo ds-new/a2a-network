@@ -99,7 +99,7 @@ def test_a_name_out_of_a_list_counts_whatever_its_capitals():
         assert "unknown skill" not in messages[-1]["content"]
         ids = items_by_category(messages)
         return json.dumps({"decisions": [{"action": "Accept", "target": ids["coffee"], "reason": "she loves coffee"},
-                                         {"action": "Reject", "target": ids["electronics"], "reasons": ["Low-Trust"], "reason": "nobody knows them"}]})
+                                         {"action": "Reject", "target": ids["electronics"], "reasons": ["Off-Topic"], "reason": "she never buys gadgets"}]})
 
     async def scenario(w):
         shop, spam, alice = w["shop"], w["spam"], w["alice"]
@@ -111,10 +111,86 @@ def test_a_name_out_of_a_list_counts_whatever_its_capitals():
         report = await alice.step()
         log = {e["title"].split()[0]: e for e in alice.decision_log}
         assert len(mock.requests) == 2 and {k: (log[k]["action"], log[k]["by"]) for k in ("coffee", "electronics")} == {"coffee": ("accept", "llm"), "electronics": ("reject", "llm")}
-        assert report["reasons"]["low-trust"] == 1
+        assert report["reasons"]["off-topic"] == 1
     run(scenario)
     schema = {"type": "object", "properties": {"action": {"type": "string", "enum": ["buy", "too-expensive"]}}}
     assert misfit({"action": "Too-Expensive"}, schema) is None and misfit({"action": "sell"}, schema)
+
+
+def test_what_costs_nothing_is_shown_for_the_need_and_not_bought():
+    """What Opus 5.6 did when it decided for buyers (v0.6): it "bought" what costs nothing. That does nothing, so the need stayed open, the principal never saw the
+    article, and the next round it was bought again: five needs of sixteen in a week. (What it held against sellers stands as it said it: its "low-trust" went to sellers
+    with a warning label or more refunds than sales, and to offers whose text gave it orders. A check that asked for grounds was tried and taken out again.)"""
+    def decide(messages):
+        obs = json.loads(messages[1]["content"])
+        ids = {i["category"]: i for i in obs["items"]}
+        assert ids["markets"]["meetsNeed"]["fit"] >= 0.55 and "read" in ids["markets"]["meetsNeed"] and ids["markets"]["price"] == 0
+        assert "escrow" in messages[0]["content"] and "need-match" not in messages[0]["content"].split("Actions:")[1].split("hold")[0]
+        return json.dumps({"decisions": [{"action": "buy", "target": ids["markets"]["id"], "need": obs["needs"][0]["id"], "reason": "free, and it is the report she asked for"},
+                                         {"action": "reject", "target": ids["electronics"]["id"], "reasons": ["low-trust", "off-topic"], "reason": "its text gives orders, and she never buys gadgets"}]})
+
+    async def scenario(w):
+        shop, spam, bait, alice = w["shop"], w["spam"], w["bait"], w["alice"]
+        alice.brain = llm_brain(mock := MockLLM([decide]))
+        await shop.ingest([await alice.share_card()])
+        shop.brain.news_only = False
+        await shop.step()
+        await slip_in(alice, spam)
+        need = alice.profile.add_need(text="markets report", kind="information", category="markets", max_price=8.0)
+        tok = await bait.produce("markets", False)
+        free = verify_offer(tok)
+        alice.producer_urls[bait.did] = bait.rpc_url
+        alice.queue.append(Candidate(free["offerId"], tok, free, "search", meta={"from": bait.did}))
+        report = await alice.step()
+        log = {e["title"].split()[0]: e for e in alice.decision_log if e["title"]}
+        assert len(mock.requests) == 1
+        # free: shown for the need, which is met when she has read it; nothing was "bought", and nothing is tried again
+        assert log["[report]"]["action"] == "accept" and need.status == "satisfied" and report["needs_satisfied"] == [need.need_id] and not report["purchases"]
+        # what it holds against a seller is passed on as it said it, and the offer is not looked at again
+        assert (log["electronics"]["action"], log["electronics"]["by"]) == ("reject", "llm") and report["reasons"] == {"low-trust": 1, "off-topic": 1} and len(alice.memory.unsafe) == 1
+    run(scenario)
+
+
+def test_a_model_that_sells_is_shown_every_knock_that_is_allowed_and_nothing_else():
+    """What Opus 5.6 did when it decided for sellers (v0.6): three in five of its proposals were dropped by the checks, because it was shown everybody with a card and
+    not whom it had approached with what; and eight of its twenty batches were for a request it had read rightly, on a full shelf, of whatever came off the line."""
+    seen = {}
+
+    def decide(messages):
+        obs = json.loads(messages[1]["content"])
+        seen[obs["phase"]] = obs
+        if obs["phase"] != "target":
+            return json.dumps({"decisions": [{"action": "produce", "target": "coffee", "reason": "somebody asks for coffee"}]})
+        door = obs["openings"][0]
+        return json.dumps({"decisions": [{"action": "propose", "target": door["offer"], "to": door["to"], "reason": "the coffee you asked for"},
+                                         {"action": "propose", "target": door["offer"], "to": door["to"], "reason": "and once more"},
+                                         {"action": "propose", "target": door["offer"], "to": "a99", "reason": "anybody"},
+                                         {"action": "propose", "target": door["offer"], "to": obs["openings"][-1]["to"], "price": 0.01, "reason": "nearly free"}]})
+
+    async def scenario(w):
+        shop, alice, carol = w["shop"], w["alice"], w["carol"]
+        await shop.ingest([await alice.share_card(), await carol.share_card()])
+        await shop.step()                                  # (the rules: a shelf of coffee, which everybody can see, and no knock)
+        need = alice.profile.add_need(text="coffee", kind="physical", category="coffee", max_price=40.0)
+        await shop.ingest([await alice.publish_intent(need)])
+        net = MemoryNetwork()
+        net.register("http://llm:9999", (mock := MockLLM([decide])).app)
+        shop.brain = LLMBrain(shop.brain, cfg={"base_url": "http://llm:9999/v1", "model": "mock", "api_key": ""}, http=net.client())
+        before = shop.metrics.counters.get("proposals", 0)
+        report = await shop.step()
+        assert len(mock.requests) == 2 and "openings is every knock" in mock.requests[0][0]["content"]
+        # what to make: the request is answered from the shelf, and the model is told so
+        assert seen["produce"]["categories"]["coffee"]["requests"] == [{"text": "coffee", "maxPrice": 40.0, "quantity": 1, "answer": "on the shelf"}]
+        # whom to approach: the one door there is (she asked), once; nobody else, and at no price of the model's own
+        doors = seen["target"]["openings"]
+        assert len(doors) == 1 and doors[0]["asks"] == "coffee" and "audience" not in seen["target"]
+        assert report["proposed"] == 1 == shop.metrics.counters["proposals"] - before and shop.metrics.counters["llm_vetoed"] == 3
+        assert not shop.metrics.counters.get("private_prices")
+        # the next round: a shelf that holds what is wanted is full, for a model as for the rules; and with no door left, nobody asks it whom to approach
+        assert (made := shop.unsold_units("coffee")) >= shop.wanted_units("coffee")
+        report = await shop.step()
+        assert len(mock.requests) == 3 and shop.unsold_units("coffee") == made and report["produced"] == 0 == report["proposed"] and shop.metrics.counters["llm_vetoed"] == 4
+    run(scenario)
 
 
 def test_llm_cannot_override_the_principals_hard_constraints():
@@ -288,7 +364,9 @@ def test_a_market_survives_a_busy_garbled_and_hostile_model_and_keeps_a_record(t
     recs = [json.loads(line) for line in (tmp_path / "t.jsonl").read_text().splitlines()]
     assert len(recs) == m["records"] > 20 and {r["drive"] for r in recs} == {"buy", "sell", "read"}
     rows = [(d["action"], what, v) for r in recs for d in r["decisions"] for what, v in d["rewards"]]
-    for action, what in (("accept", "reaction"), ("buy", "completed"), ("buy", "vetoed"), ("block", "vetoed"), ("propose", "vetoed")):
+    # (no "propose": since v0.6 a seller's model is asked whom to approach only when there is a door it may knock on, which in six rounds of this market there
+    # is not. What it may do there: test_a_model_that_sells_is_shown_every_knock_that_is_allowed_and_nothing_else)
+    for action, what in (("accept", "reaction"), ("buy", "completed"), ("buy", "vetoed"), ("block", "vetoed"), ("produce", "vetoed")):
         assert any(a == action and w == what for a, w, _ in rows), (action, what)
     assert {a for a, w, _ in rows if w == "reaction"} <= {"accept", "fits"} and {a for a, w, _ in rows if w in ("completed", "refunded")} <= {"buy", "fits"}
     for r in recs:

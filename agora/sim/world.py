@@ -210,6 +210,8 @@ class SimConfig:
     stand_in: dict | None = None  # ... or have a reader, or rather a stand-in for one that errs so often: see worded.StandIn
     to_order: float | None = None  # ... and makers whose agent reads make what a request asks for, if nothing they have is it: of all there is to choose from in a line
     #                                of products, each maker has this share (None: nobody makes anything for a request by what it says)
+    on_the_spot: bool = False      # ... True: and they still make a batch of whatever comes next when somebody asks for something they have not got (which before was
+    #                                all they could do, and is what was asked for one time in five). Ten seeds: the same requests met, and an eighth more unsold
     needs_are_needs: bool = False  # ... and what somebody asked for is worth to them, when it comes, what it was worth when they asked. (Else, as with everything: less,
     #                                if they have bought something else of that category in the meantime. Which of the two is true of people, no simulation knows:
     #                                with this, nothing takes the place of what was asked for; without it, anything of the category does.)
@@ -603,6 +605,7 @@ class World:
                 if self.cfg.to_order is not None and meta["role"] != "reviewer":       # (its own draws: the rest of the world stays as it is without)
                     some = random.Random(f"{self.cfg.seed}/lines/{meta['name']}")
                     face.lines = {c: self.worded.lines(c, some, self.cfg.to_order) for c in sorted(face.capabilities) if c in self.worded.words.BY_CATEGORY}
+                    face.on_the_spot = self.cfg.on_the_spot
         self.sellers.append(face)
         self.sell_steps.append(agent.sell_step if isinstance(agent, ProsumerAgent) else face.step)
         if agent not in self.agents:

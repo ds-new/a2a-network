@@ -79,9 +79,23 @@ class ProductTemplate:
 
 
 @dataclass
+class LineTemplate:
+    """Something that is made to order, by what a request says (v0.6): a kind of thing, and groups of choices of which one each makes a thing. A model that reads
+    says which, for one request; what is made is as many as were asked for, and its text says every choice."""
+    category: str
+    makes: str
+    choices: list[list[str]]
+    title: str = ""
+    tags: list[str] = field(default_factory=list)
+    inventory: int = 20              # at most so many for one request
+    ttl_hours: float | None = None
+
+
+@dataclass
 class SellConfig:
     capabilities: list[Capability]
     products: list[ProductTemplate]
+    lines: list[LineTemplate] = field(default_factory=list)
     referral_bps: int = 300
     regions: list[str] = field(default_factory=list)
     min_margin: float = 0.15
@@ -428,6 +442,18 @@ def _product(t: _Table) -> ProductTemplate:
     return p
 
 
+def _line(t: _Table) -> LineTemplate:
+    choices = t.raw("choices")
+    if (not isinstance(choices, list) or not 1 <= len(choices) <= 8
+            or not all(isinstance(g, list) and 1 <= len(g) <= 12 and all(isinstance(c, str) and c.strip() and len(c) <= 200 for c in g) and len(set(g)) == len(g) for g in choices)):
+        raise ConfigError(f"{t.path}.choices", "expected 1 to 8 groups of 1 to 12 different choices each, every choice a text of at most 200 characters: "
+                                               '[["size M", "size L"], ["with a hood", "no hood"]]')
+    ln = LineTemplate(category=t.str("category"), makes=t.str("makes"), choices=[list(g) for g in choices], title=t.str("title", ""), tags=t.strlist("tags"),
+                      inventory=t.num("inventory", 20, lo=1, integer=True), ttl_hours=t.num("ttl_hours", None, lo=0.1))
+    t.done()
+    return ln
+
+
 def _sell(t: _Table) -> SellConfig:
     caps = [_capability(x) for x in t.tables("capability")]
     if not caps:
@@ -441,8 +467,14 @@ def _sell(t: _Table) -> SellConfig:
     for i, p in enumerate(products):
         if p.category not in seen:
             raise ConfigError(f"{t.path}.product[{i}].category", f"{p.category!r} is not a capability category")
+    lines = [_line(x) for x in t.tables("line")]
+    for i, ln in enumerate(lines):
+        if ln.category not in seen:
+            raise ConfigError(f"{t.path}.line[{i}].category", f"{ln.category!r} is not a capability category")
+        if next(c for c in caps if c.category == ln.category).kind != PHYSICAL:
+            raise ConfigError(f"{t.path}.line[{i}].category", "only goods are made to order from a list of choices (a text is not put together from one)")
     s = SellConfig(
-        capabilities=caps, products=products, referral_bps=t.num("referral_bps", 300, lo=0, hi=10_000, integer=True),
+        capabilities=caps, products=products, lines=lines, referral_bps=t.num("referral_bps", 300, lo=0, hi=10_000, integer=True),
         regions=t.strlist("regions"), min_margin=t.num("min_margin", 0.15, lo=0), ttl_hours=t.num("ttl_hours", 48.0, lo=0.1),
         min_batch=t.num("min_batch", 5, lo=1, integer=True), open_with_stock=t.bool("open_with_stock", True))
     if any(c.kind == PHYSICAL for c in caps) and not s.regions:
@@ -662,8 +694,10 @@ def _check_role(cfg: NodeConfig) -> None:
             raise ConfigError("services.escrows", "a buy drive needs at least one escrow")
     if cfg.sell is not None:
         for c in cfg.sell.capabilities:
-            if cfg.principal.mode != "human" and not any(p.category == c.category for p in cfg.sell.products):
-                raise ConfigError("sell.product", f"no [[sell.product]] template for category {c.category!r} (only a human principal can put things on offer by hand)")
+            if cfg.principal.mode != "human" and not any(p.category == c.category for p in (*cfg.sell.products, *cfg.sell.lines)):
+                raise ConfigError("sell.product", f"no [[sell.product]] template and no [[sell.line]] for category {c.category!r} (only a human principal can put things on offer by hand)")
+        if cfg.sell.lines and (cfg.model is None or cfg.model.looks_on):
+            raise ConfigError("sell.line", "making to order takes a model that reads what is asked for, and whose word counts: add a [model] table (without looks_on)")
         if not sv.escrows:
             raise ConfigError("services.escrows", "a sell drive needs at least one escrow")
         if sv.logistics is None and any(c.kind == PHYSICAL for c in cfg.sell.capabilities):

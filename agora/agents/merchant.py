@@ -165,6 +165,7 @@ class MerchantAgent(AgoraAgent):
         self._endorsed: dict[str, str] = {}
         self.make_listing: Callable[[str, bool, float], Listing | None] | None = None  # how production happens (human, LLM, sim)
         self.makes_to_wish = False    # does it look at ``wish``, what is asked for, to choose what to make?
+        self.on_the_spot = True       # ... and if it has ``lines`` and a model that reads: does it still make a batch of whatever comes next when somebody asks?
         self.wish: dict | None = None  # (one of these)
         self.makes: dict[str, list[dict]] = {}     # ... and what there is to choose from: category -> what it can make ("title", "description", "tags")
         self._meant: dict[str, tuple] = {}         # request -> which of these it asks for (see ``meant``)
@@ -1592,7 +1593,11 @@ class MerchantAgent(AgoraAgent):
         wish = self.makes_better(cat, text, max_price, qty) if cap else None
         if not items and wish is None and cap:           # (it is on offer, and not enough of it)
             wish = self.best_of(cat, text, max_price, qty)[1]
-        if (not items or wish) and cap and self.make_listing and cap["kind"] == kind and not cap.get("advises") \
+        # Whatever comes off the line next is what somebody asked for in words one time in five (measured: python -m agora.sim.words --makes). A maker whose
+        # agent reads what is asked for and has lines to make it from can leave that: when the request is broadcast, it makes the one thing (``make_to_order``).
+        reads_it = not self.on_the_spot and bool(self.lines.get(str(cat))) and self.text_reader is not None and self.text_reader.counts and hasattr(self.text_reader, "configure") \
+            and asks_more(text, str(cat))
+        if not reads_it and (not items or wish) and cap and self.make_listing and cap["kind"] == kind and not cap.get("advises") \
                 and self.price_for(cat) <= 1.15 * max_price and self.least_for(cat) <= max_price and int(cap.get("min_quantity", 1)) <= qty and (wish or not self.makes.get(cat)) \
                 and once not in self._made_to_order and self._made_batches[batch] < self.max_made_to_order_per_day:
             self._made_to_order.add(once)

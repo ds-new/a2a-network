@@ -216,7 +216,13 @@ def summary(world) -> dict:
     got = sum((world.principals[c.did].got for c in world.consumers), Counter())
     agents = [c.metrics.counters for c in world.consumers]
     sellers = [m.metrics.counters for m in world.sellers]
-    return {"requests": len(asked), "somebody_had_it": sum(had), "met": len(met), "share_met": round(len(met) / len(asked), 3) if asked else None,
+    to_order = {}
+    if world.cfg.to_order is not None:       # what makers made by what a request said: how many things, of them as asked, and how many of them were sold
+        made = [(m, sku) for m in world.sellers for sku in m.made_for.values() if sku in m.listings]
+        to_order = {"made_as_asked": int(sum(m.get("made_as_asked", 0) for m in sellers)), "of_them_sold_out": sum(m.listings[sku].inventory == 0 for m, sku in made),
+                    "sellers_asked_what_to_make": int(sum(m.get("asked_what_to_make", 0) for m in sellers)),
+                    "made_whatever_came_next": int(sum(m.get("made_to_order", 0) for m in sellers))}
+    return {"requests": len(asked), "somebody_had_it": sum(had), "met": len(met), "share_met": round(len(met) / len(asked), 3) if asked else None, **to_order,
             "share_met_of_those_somebody_had": round(sum(a["met"] is not None for a, h in zip(asked, had) if h) / max(1, sum(had)), 3),
             "hours_until_met": round(statistics.median((a["met"] - a["at"]) / HOUR for a in met), 1) if met else None, **{k.replace(": ", "_").replace(" ", "_"): v for k, v in sorted(got.items())},
             "asked_about": int(sum(m.get("asked_about", 0) for m in agents)), "questions_to_the_model": int(sum(m.get("llm_calls", 0) for m in agents)),
