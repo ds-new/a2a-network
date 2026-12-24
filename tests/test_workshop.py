@@ -195,7 +195,7 @@ def test_the_page_says_what_is_to_be_made_for_the_shelf(tmp_path):
             r = await c.post("/local/ready", json={"escrowId": first["id"]})
             assert r.status_code == 200 and r.json()["onTheShelf"] is True
             r = await c.post("/local/cannot", json={"escrowId": second["id"]})
-            assert r.json() == {"escrowId": second["id"], "offTheList": True}
+            assert r.json() == {"escrowId": second["id"], "offTheList": True, "alsoOrdered": 0}
             assert (await c.post("/local/ready", json={"escrowId": second["id"]})).status_code == 409
             state = (await c.get("/local/state")).json()
             assert [(o["inventory"], "toOrder" in o) for o in state["offers"]] == [(1, False)] and [x["id"] for x in state["forTheShelf"]] == [third["id"]]

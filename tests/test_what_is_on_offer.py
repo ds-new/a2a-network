@@ -184,7 +184,7 @@ def test_the_shelf_holds_one_each_of_several_things_and_is_as_long_as_it_sells()
         assert shop.wanted_units("apparel") == 3
         for lst in shelf[:2]:
             assert (await buys(alice, shop.offer_of_sku[lst.sku][0]))["status"] == "completed"
-        assert shop._sold_from_the_shelf("apparel") == 2 and shop.wanted_units("apparel") == 6 > shop.unsold_units("apparel") == 3       # two in a week: six in three
+        assert sum(n for *_, n in shop._taken("apparel")) == 2 and shop.wanted_units("apparel") == 6 > shop.unsold_units("apparel") == 3       # two in a week: six in three
         await shop.produce("apparel", at_once=True)
         assert shop.unsold_units("apparel") == 8 and shop.metrics.counters["units_made"] == 10          # (a batch of it)
         assert await shop.produce("apparel", at_once=True) is None                              # that is enough, whoever asks
@@ -195,7 +195,7 @@ def test_the_shelf_holds_one_each_of_several_things_and_is_as_long_as_it_sells()
         assert await shop.dress_the_window() == 2
         # what is made to order does not count: it is no reason to have more of anything lying there
         jacket = one_made(shop)
-        assert (await alice.buy(cand(shop.offer_of_sku[jacket.sku][0]), reservation=60.0))["status"] == "being_made" and shop._sold_from_the_shelf("apparel") == 2
+        assert (await alice.buy(cand(shop.offer_of_sku[jacket.sku][0]), reservation=60.0))["status"] == "being_made" and sum(n for *_, n in shop._taken("apparel")) == 2
         clock.get_clock().advance(15 * DAY)
         assert shop.wanted_units("apparel") == 3                                               # nothing sold for two weeks: the shelf is made shorter
     run(scenario)

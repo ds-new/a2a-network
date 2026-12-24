@@ -54,7 +54,7 @@ from agora.node.page import buyers_view
 from agora.node.runtime import Node
 from agora.protocol.mandates import MandateError, renewed, standing_mandates
 from agora.protocol.records import make_content, make_delivery, make_label, sign_instruction, verify_settlement
-from agora.protocol.schema import INFORMATION, PHYSICAL, checkout_hash, is_money, make_offer, verify_intent
+from agora.protocol.schema import INFORMATION, PHYSICAL, ProtocolError, checkout_hash, is_money, make_offer, verify_intent
 from agora.ranking.pipeline import Candidate
 
 DAY = 86400.0
@@ -570,8 +570,10 @@ def test_an_escrow_takes_on_what_it_can_judge_and_pay_out():
                 "instruction": sign_instruction(who.key, {"type": "agora.dispute", "escrowId": eid})}))
             assert d["type"] in ("agora.error", "agora.dispute.noted") and c["status"] == "funded" and c["delivered_at"] is None
         # an order whose price would go to the escrow itself could never be closed
+        with pytest.raises(ProtocolError):
+            w.escrow._shares({**c["co"], "payTo": w.escrow.did})
         shop.payout = w.escrow.did
-        assert (await alice.buy(cand(goods), reservation=40))["status"] == "escrow_refused"
+        assert (await alice.buy(cand(goods), reservation=40))["status"] == "walked"           # (since v0.8 the buyer does not ask it to)
     run(scenario)
 
 

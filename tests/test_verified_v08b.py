@@ -655,14 +655,13 @@ def test_who_has_said_no_has_not_got_what_they_asked_for_whatever_becomes_of_the
     """The escrow was away when she said so, and the seller was first to ask it when it was back. The money was gone, and the request counted as met: nobody looked any more."""
     async def scenario(w):
         shop, other, alice = shop_of(w), shop_of(w, "other"), person(w)
-        w.escrow.hears_out_s = 0.0                           # (one that gives nobody another hour when it is back)
         await w.up()
         need = asks(alice, ttl_s=2 * DAY)
         await alice.ingest([await shop.produce("coffee")])
         (first,) = (await alice.step())["purchases"]
         assert need.status == "satisfied" and alice.principal.had
         clock.get_clock().advance(58 * HOUR)
-        away(w, w.escrow)
+        away(w, w.escrow, w.carrier)                         # (else the carrier would tell the escrow)
         await alice.judge(first["escrowId"], False, 1, NOT_AS_DESCRIBED)
         assert need.status == "pending" and not alice.principal.had
         clock.get_clock().advance(17 * HOUR)
