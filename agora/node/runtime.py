@@ -559,6 +559,8 @@ class Node:
                         "whatever has happened since the snapshot is", cfg.name, st.AHEAD)
         since = self.ahead.entries(int(saved.get("ahead", 0)), first=fresh)
         st.catch_up(agent, since, self._purchase_ended)
+        if b is not None and "buy" in saved and "let_down" not in saved["buy"]:
+            st.goods_kept_before(b)
         if since:
             log.warning("%s was not shut down properly: %d steps since the last snapshot were read back from the log",
                         cfg.name, len(since))

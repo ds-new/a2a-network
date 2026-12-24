@@ -908,8 +908,7 @@ class MerchantAgent(AgoraAgent):
                 continue
             price = max(self.lowest_price(listing), round(listing.list_price * factor, 2))
             if price < listing.list_price - 0.005:
-                listing.list_price = price
-                await self.publish(listing)
+                await self._publish_as(listing, list_price=price)
                 relisted += 1
         self.metrics.inc("markdowns", relisted)
         return relisted
@@ -2340,7 +2339,12 @@ class MerchantAgent(AgoraAgent):
                 and once not in self._made_to_order and self._made_batches[batch] < self.max_made_to_order_per_day:
             self._made_to_order.add(once)
             self._made_batches[batch] += 1   # counted before the batch is made, so two askers at once cannot both slip under the limit
-            tok = await self.produce(cat, kind == INFORMATION, units=max(qty, self.batch_size(cat) or 0) or None, wish=wish)
+            try:
+                tok = await self.produce(cat, kind == INFORMATION, units=max(qty, self.batch_size(cat) or 0) or None, wish=wish)
+            except NotWritten:                   # (nor were they, with a disk that is full for a minute)
+                self._made_batches[batch] -= 1
+                self._made_to_order.discard(once)
+                raise
             if tok is None:
                 self._made_batches[batch] -= 1   # nothing was made (inputs out of stock): the allowance is not spent
             elif tok != BEGUN:                   # (what is ready in a few days is no answer yet: if they still ask for it then, it will be)

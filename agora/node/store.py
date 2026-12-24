@@ -36,6 +36,7 @@ from typing import Any
 from .. import clock
 from ..crypto import jws_decode_unverified
 from ..mind.profile import Need
+from ..protocol.schema import PHYSICAL
 from ..protocol.store import parse
 
 try:
@@ -517,7 +518,7 @@ def restore_buyer(b, s: dict) -> None:
     b.shown_at.extend(s.get("shown_at") or [])
     b.strangers_at.extend(s.get("strangers_at") or [])
     b._shown_dear.update({(need, what): float(x) for need, what, x in s.get("shown_dear") or []})
-    b.memory.let_down.update({k: [int(n), float(lost)] for k, (n, lost) in (s.get("let_down") or {}).items()})
+    b.memory.let_down.update({k: [int(n), float(lost), float(at), list(there)] for k, (n, lost, at, there) in (s.get("let_down") or {}).items()})
     b.decoys = list(s.get("decoys") or [])
     if b.social is not None and s.get("social"):
         b.social.restore(s["social"])
@@ -530,6 +531,17 @@ def restore_buyer(b, s: dict) -> None:
         if saved and bank in b.open_payments and _same_mandate(saved, b.open_payments[bank], now):
             b.open_payments[bank] = saved
     b.paid.extend((float(t), float(x), str(bank)) for t, x, bank in s.get("paid", []))
+
+
+def goods_kept_before(b) -> None:
+    """A version before v0.8 did not write down how much of a seller's goods the principal has kept (whose first goods are tried out before they are paid, see ``_on_trial``).
+    The settlements say it, those of the last ninety days."""
+    kept = Counter()
+    for _, p in b.store.settlements.values():
+        if p["buyer"] == b.did and p["status"] == "released" and p.get("kind") == PHYSICAL:
+            kept[p["merchant"]] += float(p["amount"])
+    for did, amount in kept.items():
+        b.memory.producers[did]["goods_kept"] = max(b.memory.producers[did]["goods_kept"], round(amount, 2))
 
 
 def paid_by_the_list(b, deals) -> None:

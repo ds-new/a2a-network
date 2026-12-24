@@ -1216,18 +1216,23 @@ class ConsumerAgent(AgoraAgent):
         await self.present([(by_id[oid], Decision("accept", oid, {"need": need.need_id, "near": True, "asks": asks[oid]}, reason="just what was asked for, at a higher price"))], report)
 
     def no_use(self, need, offer: dict) -> bool:
-        """It is what was asked for, and is not to be ordered for this request all the same: it has just been tried and came to nothing; or its seller would take days to make
-        it, too few know that seller, and others have taken the money for this request before, and given it back when time had been lost. After the first time somebody will do
-        who has sold to anybody, then who has sold to three, to nine and so on; and always somebody from whom this principal has had something. (A name costs nothing, and the
-        clock of a request stands still while it is being made: under a new name each time a rival could keep it from being met for months. The seventeenth verification. And
-        if three names that take the order and give it back in the same second were enough to rule out whoever this principal does not know, that would be another way to keep
-        it from being met. The eighteenth.)"""
+        """It is what was asked for, and is not to be ordered for this request all the same: it has just been tried and came to nothing; or too few know its seller, and others
+        have taken the money for this request before and not brought anything, when time had been lost. For a day after the first time it goes to somebody who has sold to
+        anybody, or who had such things on offer before that; for three days after the second to somebody who has sold to three, then for nine to nine, and so on (and for not
+        more than half of the time that is left for it). If there is nobody like that, anybody will do again: see ``buy_best``. (A name costs nothing, and the clock of a
+        request stands still while it is waited for: under a new name each time a rival could keep it from being met for months, with goods to be made, or with goods that are
+        said to be there and never come. And if three names that take the order and give it back in the same second were enough to rule out whoever this principal does not
+        know, that would be another way to keep it from being met. The seventeenth verification, and the eighteenth.)"""
         if self.memory.of_no_use(need, offer["offerId"]):
             return True
-        n = self.memory.times_let_down(need.need_id)
-        if not n or self.as_before or offer["kind"] != PHYSICAL or not (offer.get("shipping") or {}).get("leadDays") or (self.memory.producers.get(offer["producer"]) or {}).get("bought_ok"):
-            return False
-        return self.store.merchant_stats(offer["producer"])["buyers"] < 3 ** (n - 1)
+        n, _, at, _ = self.memory.let_down.get(need.need_id, (0, 0.0, 0.0, ()))
+        return n > 0 and not self.as_before and clock.now() < at + min(86400.0 * 3 ** (n - 1), 0.5 * max(0.0, (need.deadline or math.inf) - at)) \
+            and not self._known_enough(offer["producer"], need.need_id)
+
+    def _known_enough(self, producer: str, need_id: str) -> bool:
+        """To get the order for a request that has been let down before."""
+        n, _, _, there = self.memory.let_down.get(need_id, (0, 0.0, 0.0, ()))
+        return n == 0 or n == 1 and producer in there or bool((self.memory.producers.get(producer) or {}).get("bought_ok")) or self.store.merchant_stats(producer)["buyers"] >= 3 ** (n - 1)
 
     def _came_to_nothing(self, c: Candidate, need, out: dict) -> None:
         """It was to be bought, and nothing came of it, for whatever reason: that offer does not stand in the way of others any more (see ``Memory.came_to_nothing``).
@@ -1804,8 +1809,10 @@ class ConsumerAgent(AgoraAgent):
         negs = await asyncio.gather(*(ask(c) for c, _ in options))
         for (c, _), n in zip(options, negs):
             self._came_to_nothing(c, need, n.get("outcome") or {})
-        agreed = [(w * min(reservation, self.max_item_price) - n["unitPrice"], -i)
-                  for i, ((_, w), n) in enumerate(zip(options, negs)) if n["status"] == "agreed"]
+        # (who lets people down has a better price than the others every time: it is never paid. So for a request that has been let down whoever is known comes first, and among
+        # those whom nobody knows it goes by lot)
+        agreed = [((True, w * min(reservation, self.max_item_price) - n["unitPrice"]) if need is None or self.as_before or self._known_enough(c.producer, need.need_id)
+                   else (False, self.rng.random()), -i) for i, ((c, w), n) in enumerate(zip(options, negs)) if n["status"] == "agreed"]
         self.metrics.inc("quotes_compared", len(agreed))
         if not agreed:
             return options[0][0], {**negs[0]["outcome"], "quotes": 0}
@@ -2003,8 +2010,9 @@ class ConsumerAgent(AgoraAgent):
             self.memory.called_off(o["producer"], at, goods=offer["kind"] == PHYSICAL)
         if status in ("cancelled", "reclaimed", "fund_refused") and need_id is not None and not self.as_before:
             self.memory.came_to_nothing(need_id, offer["offerId"])
-            if status != "fund_refused" and (offer.get("shipping") or {}).get("leadDays"):
-                self.memory.was_let_down(need_id, (clock.now() if at is None else at) - float(o.get("at") or 0.0))
+            if status != "fund_refused":
+                self.memory.was_let_down(need_id, o["producer"], (clock.now() if at is None else at) - float(o.get("at") or 0.0), at,
+                                         lambda: {p["producer"] for _, p in self.store.offers.values() if p["category"] == offer["category"] and p["kind"] == offer["kind"]})
         if status in ("completed", "refunded") and need_id is not None:      # (what the principal picks out may be bought again)
             self.memory.bought.add(offer["offerId"], at)
         if status == "refunded":

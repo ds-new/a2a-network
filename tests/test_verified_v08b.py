@@ -141,7 +141,7 @@ def test_what_was_put_on_offer_by_hand_and_sold_is_no_reason_to_make_something_e
             tok = shop.offer_of_sku["old"][0]
             out = await alice.buy(cand(tok), quantity=2, reservation=40)
             assert out["status"] == "completed", out
-        assert shop._sold_from_the_shelf("apparel") == 0 and shop.sales_per_day("apparel") == 0 and shop.wanted_units("apparel") == 3
+        assert shop._per_week("apparel") == 0 and shop.sales_per_day("apparel") == 0 and shop.wanted_units("apparel") == 3
     run(scenario)
 
 
@@ -518,17 +518,17 @@ def test_strangers_cannot_hold_a_request_for_months():
             await alice.follow_up_orders()
             clock.get_clock().advance(HOUR)
         assert need.status == "satisfied" and i <= 2 and clock.now() < began + 4 * DAY and alice.memory.times_let_down(need.need_id) == 1
-        # then somebody who has sold to anybody, the next time to three, then to nine, or who has delivered something to this principal
+        # then somebody who has sold to anybody or was there already, the next time to three, then to nine, or who has delivered something to this principal
         offer = {"kind": PHYSICAL, "offerId": "x", "producer": "did:key:zSomebody", "shipping": {"days": 0, "leadDays": 3}}
         other = alice.profile.add_need(text="another", kind=PHYSICAL, category="apparel", max_price=40.0)
         assert not alice.no_use(other, offer)
-        alice.memory.was_let_down(other.need_id, 2 * DAY)
-        assert alice.no_use(other, offer) and not alice.no_use(other, {**offer, "shipping": {"days": 2}})
+        alice.memory.was_let_down(other.need_id, "x", 2 * DAY, there=lambda: {"did:key:zThere"})
+        assert alice.no_use(other, offer) and not alice.no_use(other, {**offer, "producer": "did:key:zThere"})
         alice.store.merchant_stats = lambda did: {"buyers": 4}
         assert not alice.no_use(other, offer)
-        alice.memory.was_let_down(other.need_id, 2 * DAY)
+        alice.memory.was_let_down(other.need_id, "x", 2 * DAY)
         assert not alice.no_use(other, offer)
-        alice.memory.was_let_down(other.need_id, 2 * DAY)
+        alice.memory.was_let_down(other.need_id, "x", 2 * DAY)
         assert alice.no_use(other, offer)
         alice.memory.producers["did:key:zSomebody"]["bought_ok"] = 1
         assert not alice.no_use(other, offer)
@@ -655,6 +655,7 @@ def test_who_has_said_no_has_not_got_what_they_asked_for_whatever_becomes_of_the
     """The escrow was away when she said so, and the seller was first to ask it when it was back. The money was gone, and the request counted as met: nobody looked any more."""
     async def scenario(w):
         shop, other, alice = shop_of(w), shop_of(w, "other"), person(w)
+        w.escrow.hears_out_s = 0.0                           # (one that gives nobody another hour when it is back)
         await w.up()
         need = asks(alice, ttl_s=2 * DAY)
         await alice.ingest([await shop.produce("coffee")])

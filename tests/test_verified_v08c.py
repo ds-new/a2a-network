@@ -5,15 +5,18 @@ Every test here is one of its findings: it fails on the code that the verificati
 import pytest
 from test_hardening import cand, shop_of
 from test_made_to_order import Reads, to_order
+from test_made_when_it_is_paid import stranger
 from test_prosumer import RAW, goods
 from test_tried_out_first import HOUR, asks, person
 from test_verified_v08a import jackets, on_disk
+from test_verified_v08b import no_room_on_the_disk
 from test_what_can_be_paid import DAY, buyer, everybody, run, two_of_each
 
 from agora import clock
 from agora.agents.infra import EscrowAgent
+from agora.agents.merchant import Listing, NotWritten
 from agora.node import store as st
-from agora.protocol.records import NOT_AS_DESCRIBED, NOT_WANTED
+from agora.protocol.records import NOT_AS_DESCRIBED, NOT_WANTED, sign_instruction
 from agora.protocol.schema import PHYSICAL
 
 
@@ -179,10 +182,10 @@ def test_who_gives_an_order_back_in_the_same_second_rules_nobody_else_out():
         assert order["producer"] == honest.did
         # what counts is an hour that was lost, in however many pieces
         for lost, times in ((1800.0, 0), (1700.0, 0), (200.0, 1), (3 * DAY, 2)):
-            alice.memory.was_let_down("n", lost)
+            alice.memory.was_let_down("n", "somebody", lost, there=lambda: {"somebody", "somebody else"})
             assert alice.memory.times_let_down("n") == times
         kept = on_disk(st.snapshot_buyer(alice))
-        assert kept["let_down"]["n"] == [2, 0.0]
+        assert kept["let_down"]["n"] == [2, 0.0, clock.now(), ["somebody else"]]
     run(scenario)
 
 
@@ -272,4 +275,98 @@ def test_a_clock_that_was_set_back_puts_nothing_off():
             await shop.follow_up_orders(), await alice.follow_up_orders()
             clock.get_clock().advance(2.0)
         assert w.escrow.contracts[out["escrowId"]]["delivered_at"] is not None and alice.open_orders[out["escrowId"]].get("looksGood")
+    run(scenario)
+
+
+# --------------------------------------------------------------------------- small things
+
+
+def test_goods_that_never_come_do_not_hold_a_request_either():
+    """The goods were said to be there. Just before the escrow's day was over it was told that they were about to be sent; and then the next stranger came. Sixty days, thirty-one names."""
+    async def scenario(w):
+        def seller(name, cost, price):
+            return w.seller(name, {"coffee": {"kind": PHYSICAL, "unit_cost": cost, "base_price": price}}, goods("coffee", cost=cost, inventory=100))
+        honest, alice = seller("honest", 15.0, 34.0), buyer(w)
+        alice.profile.browse = False
+        strangers = [seller(f"stranger{i}", 1.0, 20.0) for i in range(6)]
+
+        async def nothing(ctx, data, handle):
+            return None
+        for s in strangers:
+            s.handlers["agora.funded"] = nothing
+        await w.up()
+        await honest.produce("coffee")
+        need = alice.profile.add_need(text="coffee item", kind=PHYSICAL, category="coffee", max_price=40.0, ttl_s=2 * DAY)
+        t0, i = clock.now(), 0
+        while need.status != "satisfied":
+            assert clock.now() < t0 + 7 * DAY
+            offers = [t for t, _ in honest.active_offer_tokens()]
+            if not alice.open_orders:
+                await strangers[i].produce("coffee")
+                offers += [t for t, _ in strangers[i].active_offer_tokens()]
+                i += 1
+            await alice.ingest(offers)
+            await alice.step()
+            for eid, o in list(alice.open_orders.items()):
+                (s,) = [s for s in (honest, *strangers) if s.did == o["producer"]]
+                if s is not honest:
+                    clock.get_clock().advance(23.5 * HOUR)
+                    await s.send(w.escrow.rpc_url, {"type": "agora.escrow.lock", "instruction": sign_instruction(s.key, {"type": "agora.lock", "escrowId": eid})})
+                    clock.get_clock().advance(25 * HOUR)
+            await alice.settle_waiting()
+            clock.get_clock().advance(HOUR)
+        assert i <= 2 and w.escrow.books[honest.did]["sales"] >= 1
+    run(scenario)
+
+
+def test_what_cannot_be_written_down_changes_no_price_and_uses_up_no_allowance():
+    async def scenario(w):
+        shop = shop_of(w, inventory=5)
+        await w.up()
+        await shop.produce("coffee")
+        (lst,), was = shop.listings.values(), [x.list_price for x in shop.listings.values()]
+        with no_room_on_the_disk(shop):
+            with pytest.raises(NotWritten):
+                await shop.markdown("coffee")
+        assert [x.list_price for x in shop.listings.values()] == was
+        lst.inventory = 0
+        await shop.keep_offers_true()
+
+        def q(k):
+            return {"by": stranger(f"s{k}").did, "target": shop.did, "need": {"text": "coffee", "kind": PHYSICAL, "category": "coffee", "maxPrice": 100.0, "quantity": 1}, "region": "SG"}
+        with no_room_on_the_disk(shop):
+            for k in range(8):
+                with pytest.raises(NotWritten):
+                    await shop.answer_query(q(k))
+        assert len(await shop.answer_query(q(0))) == 1           # (the same one may ask again as well)
+    run(scenario)
+
+
+def test_what_was_put_on_offer_by_hand_takes_no_place_in_the_window():
+    async def scenario(w):
+        shop = jackets(w)
+        await w.up()
+        for i in range(3):
+            await shop.publish(Listing(sku=f"hat{i}", kind=PHYSICAL, title=f"an old hat {i}", description="", category="apparel", tags=["apparel"], list_price=9.0, cost=1.0,
+                                       inventory=1, ship_regions=["SG"], least=5.0))
+        assert await shop.dress_the_window() == 3
+    run(scenario)
+
+
+def test_who_has_been_bought_from_for_years_is_no_stranger_after_the_update():
+    async def scenario(w):
+        shop, alice = shop_of(w, inventory=100), person(w)
+        await w.up()
+        alice.memory.producers[shop.did]["goods_kept"] = 100.0
+        for _ in range(2):
+            assert (await alice.buy(cand(await shop.produce("coffee")), reservation=40))["status"] == "completed"
+        kept = sum(d["amount"] for _, d in alice.store.settlements.values())
+        old = on_disk(st.snapshot_buyer(alice))
+        del old["let_down"], old["producers"][shop.did]["goods_kept"]                 # (as v0.7 has written it)
+        again = person(w, "alice")
+        st.restore_buyer(again, old)
+        assert again.memory.producers[shop.did]["goods_kept"] == 0.0
+        again.store = alice.store
+        st.goods_kept_before(again)
+        assert again.memory.producers[shop.did]["goods_kept"] == round(kept, 2) > 0
     run(scenario)
