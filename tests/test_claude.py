@@ -124,7 +124,7 @@ def test_the_rules_for_schemas_are_the_documented_ones():
 
 def week(ep, tmp_path, name, **kw):
     kw = {"llm_decides": True, **kw}
-    cfg = SimConfig.scaled(40, seed=5, rounds=6, llm=1.0, trajectories=str(tmp_path / f"{name}.jsonl"), llm_client=client(ep.app, rest_s=0.05), **kw)
+    cfg = SimConfig.scaled(40, seed=5, rounds=6, batch_days=0, llm=1.0, trajectories=str(tmp_path / f"{name}.jsonl"), llm_client=client(ep.app, rest_s=0.05), **kw)
     return asyncio.run(run_world(cfg, tmp_path / name, verbose=False)), [json.loads(x) for x in (tmp_path / f"{name}.jsonl").read_text().splitlines()]
 
 
@@ -159,7 +159,7 @@ def test_a_market_whose_agents_ask_claude(tmp_path):
 def test_a_model_that_looks_on_changes_nothing_and_is_recorded_next_to_the_rules(tmp_path):
     ep = MockLLM(hostile=0.3, seed=4)
     rep, recs = week(ep, tmp_path, "shadow", llm_looks_on=True)
-    cfg = SimConfig.scaled(40, seed=5, rounds=6)
+    cfg = SimConfig.scaled(40, seed=5, rounds=6, batch_days=0)
     alone = asyncio.run(run_world(cfg, tmp_path / "alone", verbose=False))
     a, b = json.loads(json.dumps(rep, default=str)), json.loads(json.dumps(alone, default=str))
     assert [k for k in a if a[k] != b.get(k)] == ["config", "models", "wall_seconds"] or [k for k in a if a[k] != b.get(k)] == ["config", "models"]

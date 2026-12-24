@@ -258,6 +258,7 @@ def main() -> int:
     ap.add_argument("--shows", type=int, default=3, metavar="N", help="of each category a maker to order shows so many things that are not made yet, and makes for the shelf only what is "
                                                                       "ordered again and again (0: it fills its shelf with whatever comes next, as before v0.8)")
     ap.add_argument("--shelf", choices=("pieces", "batches", "none", "full"), default="pieces", help="what a maker to order keeps on its shelf: one each of several things, batches of one thing, nothing")
+    ap.add_argument("--shelf-least", type=int, default=2, metavar="N", help="... but so many different things of each category at the least")
     ap.add_argument("--shelf-days", type=float, default=7.0, help="... and how long that is to last, at the rate at which things were taken from it lately")
     ap.add_argument("--as-before", choices=("all", "makers"), nargs="?", const="all", default="",
                     help="as before v0.8, in the economy as it is now: makers show nothing that they could make, and what is sold out stays on offer; and (all) buyers do not know what they "
@@ -335,7 +336,7 @@ def main() -> int:
                   stand_in=None if args.stand_in is None else dict(zip(("takes_wrong", "overlooks", "asks"), args.stand_in)), trajectories=args.trajectories,
                   to_order=args.to_order, on_the_spot=args.at_a_guess_too, needs_are_needs=args.needs_keep_their_worth, say_why=args.say_why,
                   trial=args.trial, lead_days=args.lead_days, batch_days=args.batch_days, one_off=args.one_off, hurry=args.hurry, waiting=args.waiting,
-                  shelf=args.shelf, shelf_days=args.shelf_days, shows=args.shows, as_before=args.as_before, banks=args.banks, carriers=args.carriers, failover=not args.no_failover,
+                  shelf=args.shelf, shelf_days=args.shelf_days, shelf_least=args.shelf_least, shows=args.shows, as_before=args.as_before, banks=args.banks, carriers=args.carriers, failover=not args.no_failover,
                   down=tuple((name, *map(float, when.split("-"))) for name, when in (x.rsplit(":", 1) for x in args.down)),
                   producer_learning=not args.no_producer_learning, seller_push=not args.no_seller_push, news_only=not args.old_doors, private_prices=not args.no_private_prices, publish=not args.no_publishing,
                   buyer_pull=not args.no_buyer_pull, evidence=not args.no_evidence,

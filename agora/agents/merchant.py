@@ -208,7 +208,8 @@ class MerchantAgent(AgoraAgent):
         self.keeps_a_shelf = True                  # ... and it keeps some of it on a shelf, for those who cannot wait and those who are only looking (False: it makes nothing that nobody has paid for)
         self.by_the_piece = True                   # ... one of each of several things, and not a batch of one
         self.follows_sales = True                  # (False: a shelf for a day and a half, a batch on top of that, and what is asked for, as makers that do not make to order have it)
-        self.shelf_days, self.stock_days = 7.0, 14.0     # how long the shelf is to last, at the rate at which things were taken from it in so many days
+        self.shelf_days, self.stock_days = 7.0, 14.0     # how long the shelf is to last, at the rate at which things were taken from it in so many days ...
+        self.shelf_least = 2                       # ... and at the least so many things: that is how it finds out when there is somebody who wants them
         self.not_again_days = 30.0                 # what our principal has said cannot be made is not offered to anybody for so long
         # ... and making it takes time, also for the shelf (v0.8; before, a batch was there in the moment in which it was decided on, and who needed something by tomorrow got what
         # nobody could have made by then). category -> days; not said: as long as to order for what is made from lines, else none (what is listed in the settings is taken to be there)
@@ -749,7 +750,7 @@ class MerchantAgent(AgoraAgent):
             if category not in self.selling_since or not self.keeps_a_shelf:
                 return self.min_batch * self.keeps_a_shelf
             days = min(self.stock_days, max(7.0, (clock.now() - self.selling_since[category]) / 86400.0))          # (not on the strength of one good day)
-            return max(2, math.ceil(self.shelf_days * self._sold_from_the_shelf(category) / days - 1e-9))
+            return max(self.shelf_least, math.ceil(self.shelf_days * self._sold_from_the_shelf(category) / days - 1e-9))
         asked, listed, least = 0, bool(self.makes.get(category)), self.least_for(category)
         for it in ((self.last_demand or {}).get(category) or {}).get("intents", ()):
             if not listed or it["maxPrice"] >= least and self.meant(it)[1] is not None:          # (who has no list of what it can make can only go by the category)
