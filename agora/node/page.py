@@ -302,7 +302,15 @@ def sellers_view(s: MerchantAgent) -> dict:
             "sells": {c: cap["kind"] for c, cap in s.capabilities.items()}, "makes": [c for c in s.capabilities if not s.only_by_hand(c)],
             "forTheShelf": [{"id": bid, "title": b["listing"].title, "description": b["listing"].description, "quantity": b["listing"].inventory, "readyAt": b["readyAt"]}
                             for bid, b in sorted(s.workshop.items(), key=lambda x: x[1]["readyAt"])],
-            "privatePrices": s.count("private_prices"), "sold": [_sale(s, eid, o) for eid, o in sorted(s._orders.items(), key=lambda x: -x[1]["at"])[:20]]}
+            "privatePrices": s.count("private_prices"), "sold": [_sale(s, eid, o) for eid, o in _what_to_do_first(s)]}
+
+
+def _what_to_do_first(s: MerchantAgent) -> list[tuple[str, dict]]:
+    """The orders for the page: every one that is being made, what is due first on top (whoever cannot make it has to say so before that day, and has to see it for that: with four
+    orders a day the page showed the newest eight, and what was due tomorrow was on none of them), then what has not been sent, and then the newest."""
+    making = sorted(((eid, o) for eid, o in s._orders.items() if s.being_made(o) and not o.get("off")), key=lambda x: x[1]["readyAt"])
+    there = {eid for eid, _ in making}
+    return making + sorted((x for x in s._orders.items() if x[0] not in there), key=lambda x: (x[1]["fulfil"] is not None, -x[1]["at"]))[:20]
 
 
 def _sale(s: MerchantAgent, eid: str, o: dict) -> dict:

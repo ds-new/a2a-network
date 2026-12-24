@@ -661,3 +661,23 @@ def test_who_was_heard_of_a_moment_before_its_node_was_up_is_tried_again_soon():
         alice.hear_of([{"base": shop.base_url, "topics": ["coffee"]}])
         assert (await alice.discover(shop.base_url)).did == shop.did
     run(scenario)
+
+
+def test_what_is_due_first_is_on_the_page():
+    """With four orders a day the page showed the newest eight. What was due tomorrow was not among them, nor its button "I cannot make it"; and it was sent as made."""
+    async def scenario(w):
+        from agora.node.page import sellers_view
+        shop, alice = jackets(w, wool=300), buyer(w, budget=1e5, funds=1e5, max_order_amount=1000.0)
+        await w.up()
+        await shop.dress_the_window()
+        tok, _ = next(iter(shop.offer_of_sku.values()))
+        for _ in range(30):
+            await alice.buy(cand(tok), reservation=60.0)
+            clock.get_clock().advance(2 * HOUR)
+            await shop.keep_offers_true()
+            tok = shop.offer_of_sku[shop.sku_of_offer[cand(tok).offer_id]][0]
+        making = sorted(o["readyAt"] for o in shop._orders.values() if shop.being_made(o))
+        assert len(making) > 20
+        said = sellers_view(shop)["sold"]
+        assert [o["readyAt"] for o in said if "readyAt" in o] == making == [o["readyAt"] for o in said[:len(making)]]
+    run(scenario)
