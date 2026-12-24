@@ -176,7 +176,7 @@ def test_the_page_says_what_is_to_be_made_for_the_shelf(tmp_path):
         await w.up()
         d = {"agent": {"name": "x", "role": "producer", "state_dir": "x", "port": 1}, "services": SERVICES,
              "model": {"base_url": "http://127.0.0.1:9/v1", "name": "mock", "max_calls_per_day": 0},
-             "sell": {"regions": ["SG"], "shelf": True, "shows": 1, "min_batch": 2,
+             "sell": {"regions": ["SG"], "shelf": True, "shows": 1, "min_batch": 3,
                       "capability": [{"category": "apparel", "kind": "physical", "unit_cost": 20.0, "base_price": 45.0, "lead_days": 4}],
                       "line": [{"category": "apparel", "makes": "a winter jacket", "choices": [["size S", "size M", "size L"], ["with a hood", "no hood"]]}]}}
         d["model"].pop("max_calls_per_day")
@@ -187,20 +187,20 @@ def test_the_page_says_what_is_to_be_made_for_the_shelf(tmp_path):
         await node.announce(opening=True)
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=node.local_app()), base_url="http://127.0.0.1", headers={"Authorization": f"Bearer {node.token}"}) as c:
             state = (await c.get("/local/state")).json()
-            first, second = state["forTheShelf"]
+            first, second, third = state["forTheShelf"]
             assert first["title"].startswith("a winter jacket") and first["quantity"] == 1 and first["readyAt"] == pytest.approx(clock.now() + 4 * DAY, abs=60) and state["offers"] == []
             # (another start is no reason to begin all of it again)
             await node.announce(opening=True)
-            assert s.coming_units("apparel") == 2
+            assert s.coming_units("apparel") == 3
             r = await c.post("/local/ready", json={"escrowId": first["id"]})
             assert r.status_code == 200 and r.json()["onTheShelf"] is True
             r = await c.post("/local/cannot", json={"escrowId": second["id"]})
             assert r.json() == {"escrowId": second["id"], "offTheList": True}
             assert (await c.post("/local/ready", json={"escrowId": second["id"]})).status_code == 409
             state = (await c.get("/local/state")).json()
-            assert [(o["inventory"], "toOrder" in o) for o in state["offers"]] == [(1, False)] and state["forTheShelf"] == []
+            assert [(o["inventory"], "toOrder" in o) for o in state["offers"]] == [(1, False)] and [x["id"] for x in state["forTheShelf"]] == [third["id"]]
             r = await c.post("/local/offer", json={"category": "apparel"})
-            assert r.status_code == 201 and r.json()["offer"] is None and r.json()["beingMade"] >= 1 and (await c.get("/local/state")).json()["forTheShelf"]
+            assert r.status_code == 201 and r.json()["offer"] is None and r.json()["beingMade"] == 4 and len((await c.get("/local/state")).json()["forTheShelf"]) >= 2
         await node.close()
         assert json.loads((node.state_dir / st.STATE).read_text())["sell"]["workshop"]
     asyncio.run(scenario())
