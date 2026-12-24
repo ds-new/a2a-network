@@ -143,6 +143,8 @@ def test_an_escrow_that_was_away_for_a_month_looks_at_what_came_in_meanwhile(kno
         assert money(w, alice)[0] < 300.0
         if knocks:                                                          # she is there when it comes back, and has the receipt
             alice.renew_mandates(alice.principal.key)
+            await w.escrow.upkeep()
+            later(600)
         else:
             await days(w, 1)
         await alice.follow_up_orders()
@@ -494,6 +496,8 @@ def test_an_escrow_that_was_off_hears_people_out_first():
             later(HOUR)
             await alice.follow_up_orders()
         w.net._apps[f"127.0.0.1:{w.escrow.port}"] = app
+        await w.escrow.upkeep()
+        later(600)                                                          # (she asks once in ten minutes by now)
         await w.escrow.upkeep()
         await alice.follow_up_orders()
         assert alice.open_orders == {} and w.escrow.books[shop.did]["sales"] == 1

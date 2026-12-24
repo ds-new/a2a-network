@@ -345,6 +345,10 @@ class EscrowAgent(AgoraAgent):
         self._read_until = self._read_at = 0.0  # the bank's statement: up to when, and when it was read last
         self.absence_s = 12 * 3600.0       # away for longer than this (switched off, asleep), it could not be told anything ...
         self._there = [[clock.now(), clock.now()]]     # ... and this is when it could: from, to
+        self.quiet_s = 12 * 3600.0         # if nobody has said anything to it for longer than this, then perhaps because nobody could reach it (a node: for a minute) ...
+        self._heard = clock.now()                      # ... when somebody has last ...
+        self._quiet: list[list[float]] = []            # ... and when it was as quiet as that: from, to
+        self.hears_out_s = 3600.0          # so long after that nobody has run out of time
         self.handlers.update({"agora.escrow.open": self.on_open, "agora.escrow.fund": self.on_fund, "agora.escrow.terms": self.on_terms,
                               "agora.escrow.status": self.on_status, "agora.escrow.release": self.on_release,
                               "agora.escrow.dispute": self.on_dispute, "agora.escrow.cancel": self.on_cancel,
@@ -845,6 +849,13 @@ class EscrowAgent(AgoraAgent):
         return await self._pay_out(instr["escrowId"], str(instr.get("reason", "buyer-confirmed"))[:80])
 
     # ---- delivery on record, and what each side can do when the other goes silent
+    async def execute(self, ctx, handle):
+        now = clock.now()
+        if now - self._heard > self.quiet_s:
+            self._quiet = [*self._quiet[-99:], [self._heard, now]]
+        self._heard = now
+        return await super().execute(ctx, handle)
+
     def notice_absence(self) -> None:
         """At every tick, and when a node starts: has this escrow been away?"""
         now = clock.now()
@@ -856,11 +867,18 @@ class EscrowAgent(AgoraAgent):
         """When somebody who has said nothing since then has had its time. Silence counts only while there is somebody to talk to: for
         half a day of that time this escrow must have been there itself. (Else the first thing it does after two days
         of repairs is to send away the money of a buyer who has been knocking all the time.) With an escrow that is hardly
-        ever there it is over two weeks later all the same: nobody's money waits for ever."""
-        now = clock.now()
+        ever there it is over two weeks later all the same: nobody's money waits for ever.
+
+        And if the last hours of that time were hours in which nobody could reach it, there is one more hour from when somebody could. (Else whoever asks first when it is
+        back has the money, and somebody who has said no in time, to an escrow that was not there, has lost: the seventeenth verification, and the eighteenth.)"""
+        now, latest = clock.now(), since + for_s + 14 * 86400.0
         there = sum(max(0.0, b - max(a, since)) for a, b in self._there) + now - max(since, self._there[-1][1])
         missing = min(for_s, self.absence_s) - there
-        return max(since + for_s, min(now + missing, since + for_s + 14 * 86400.0) if missing > 0 else 0.0)
+        due = max(since + for_s, min(now + missing, latest) if missing > 0 else 0.0)
+        for gone, back in sorted([(a[1], b[0]) for a, b in zip(self._there, self._there[1:])] + [(a, b) for a, b in self._quiet]) if self._quiet or len(self._there) > 1 else ():
+            if since < back and gone < due < back + self.hears_out_s:
+                due = min(back + self.hears_out_s, latest)
+        return due
 
     def _reclaimable_at(self, c: dict) -> float:
         """From then on a buyer to whom nothing has come can have its money back. (What is made when it is ordered may take as long as its seller has said before, and the

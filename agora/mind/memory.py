@@ -77,7 +77,7 @@ class Memory:
         self.bought = Recent()    # offers already bought for a request (see done_with)
         self.unsafe = Recent()    # offers turned down as unsafe/blocked/untrusted (never reconsidered)
         self.sent_back: dict[str, list[float]] = {}      # what went back (see shelf_mark) -> when, each time. And under "off:<producer>": when it had called off orders
-        self.let_down: dict[str, int] = {}       # a need -> how often what was being made for it was called off
+        self.let_down: dict[str, list[float]] = {}   # a need -> how often what was being made for it was called off and an hour had been lost, and what was lost since the last time
         self.read = Recent()      # hashes of texts the principal has: free ones they were shown, others they bought
         self.readings: dict[tuple[str, str], str] = {}   # (a need, the words of an offer) -> "fits", "open" or "no": read once, as neither changes
         self.offered = Recent()   # hashes of texts they were offered: the same one in a new offer is no news (they may still buy it)
@@ -119,10 +119,16 @@ class Memory:
         self.producers[producer].update(called_off=0, goods_off=0)
         self.sent_back.pop(f"off:{producer}", None)
 
-    def was_let_down(self, need_id: str) -> None:
-        self.let_down[need_id] = self.let_down.pop(need_id, 0) + 1
+    def was_let_down(self, need_id: str, lost_s: float) -> None:
+        """What was being made for this request was called off, so many seconds after it had been ordered. (A few seconds are no loss: the next one is asked at once.)"""
+        n, lost = self.let_down.pop(need_id, (0, 0.0))
+        lost += max(0.0, lost_s)
+        self.let_down[need_id] = [n + 1, 0.0] if lost >= 3600.0 else [n, lost]
         while len(self.let_down) > 500:
             del self.let_down[next(iter(self.let_down))]
+
+    def times_let_down(self, need_id: str) -> int:
+        return int(self.let_down.get(need_id, (0,))[0])
 
     def done_with(self, offer: dict, need=None) -> bool:
         """Not to be bought (for now), for this request or at all: unsafe, sent back lately, from somebody who does not deliver, or bought already. That holds for the request it was bought for, and

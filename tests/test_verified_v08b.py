@@ -517,16 +517,18 @@ def test_strangers_cannot_hold_a_request_for_months():
                         await s.cannot_make(eid)
             await alice.follow_up_orders()
             clock.get_clock().advance(HOUR)
-        assert need.status == "satisfied" and i <= 2 and clock.now() < began + 4 * DAY and alice.memory.let_down == {need.need_id: 1}
-        # somebody who has sold to anybody is believed twice more, and then only who has delivered something to this principal
+        assert need.status == "satisfied" and i <= 2 and clock.now() < began + 4 * DAY and alice.memory.times_let_down(need.need_id) == 1
+        # then somebody who has sold to anybody, the next time to three, then to nine, or who has delivered something to this principal
         offer = {"kind": PHYSICAL, "offerId": "x", "producer": "did:key:zSomebody", "shipping": {"days": 0, "leadDays": 3}}
         other = alice.profile.add_need(text="another", kind=PHYSICAL, category="apparel", max_price=40.0)
         assert not alice.no_use(other, offer)
-        alice.memory.was_let_down(other.need_id)
+        alice.memory.was_let_down(other.need_id, 2 * DAY)
         assert alice.no_use(other, offer) and not alice.no_use(other, {**offer, "shipping": {"days": 2}})
         alice.store.merchant_stats = lambda did: {"buyers": 4}
         assert not alice.no_use(other, offer)
-        alice.memory.was_let_down(other.need_id), alice.memory.was_let_down(other.need_id)
+        alice.memory.was_let_down(other.need_id, 2 * DAY)
+        assert not alice.no_use(other, offer)
+        alice.memory.was_let_down(other.need_id, 2 * DAY)
         assert alice.no_use(other, offer)
         alice.memory.producers["did:key:zSomebody"]["bought_ok"] = 1
         assert not alice.no_use(other, offer)

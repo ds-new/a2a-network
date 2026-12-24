@@ -1217,15 +1217,17 @@ class ConsumerAgent(AgoraAgent):
 
     def no_use(self, need, offer: dict) -> bool:
         """It is what was asked for, and is not to be ordered for this request all the same: it has just been tried and came to nothing; or its seller would take days to make
-        it, nobody knows that seller, and others like that have taken the money for this request before, and given it back days later. The first time, somebody who has sold
-        to anybody will do; after the third time only somebody from whom this principal has had something. (A name costs nothing, and the clock of a request stands still
-        while it is being made: under a new name each time a rival could keep it from being met for months. The seventeenth verification.)"""
+        it, too few know that seller, and others have taken the money for this request before, and given it back when time had been lost. After the first time somebody will do
+        who has sold to anybody, then who has sold to three, to nine and so on; and always somebody from whom this principal has had something. (A name costs nothing, and the
+        clock of a request stands still while it is being made: under a new name each time a rival could keep it from being met for months. The seventeenth verification. And
+        if three names that take the order and give it back in the same second were enough to rule out whoever this principal does not know, that would be another way to keep
+        it from being met. The eighteenth.)"""
         if self.memory.of_no_use(need, offer["offerId"]):
             return True
-        n = self.memory.let_down.get(need.need_id, 0)
+        n = self.memory.times_let_down(need.need_id)
         if not n or self.as_before or offer["kind"] != PHYSICAL or not (offer.get("shipping") or {}).get("leadDays") or (self.memory.producers.get(offer["producer"]) or {}).get("bought_ok"):
             return False
-        return n >= 3 or self.store.merchant_stats(offer["producer"])["buyers"] == 0
+        return self.store.merchant_stats(offer["producer"])["buyers"] < 3 ** (n - 1)
 
     def _came_to_nothing(self, c: Candidate, need, out: dict) -> None:
         """It was to be bought, and nothing came of it, for whatever reason: that offer does not stand in the way of others any more (see ``Memory.came_to_nothing``).
@@ -1812,15 +1814,17 @@ class ConsumerAgent(AgoraAgent):
         for i, n in enumerate(negs):
             if i != win and n["status"] == "agreed":
                 await self._walk(n)
+        again = False
         try:
             outcome = await self._settle(negs[win], need)
-            if outcome["status"] in ("service_away", "escrow_refused") and self._another_way():
+            if again := outcome["status"] in ("service_away", "escrow_refused") and self._another_way():
                 self.metrics.inc("paid_another_way")
                 outcome = await self.buy(options[win][0], reservation, quantity, need=need)
         except Exception as exc:  # noqa: BLE001
             await self._walk(negs[win])
             outcome = self._failed(options[win][0], exc)
-        self._came_to_nothing(options[win][0], need, outcome)
+        if not again:                                  # (``buy`` has seen to that)
+            self._came_to_nothing(options[win][0], need, outcome)
         for i in others if not self.as_before else ():        # it has gone back on its word, or cannot be paid: on to the one that was second
             if outcome["status"] not in NOTHING_CAME_OF_IT:
                 break
@@ -1999,8 +2003,8 @@ class ConsumerAgent(AgoraAgent):
             self.memory.called_off(o["producer"], at, goods=offer["kind"] == PHYSICAL)
         if status in ("cancelled", "reclaimed", "fund_refused") and need_id is not None and not self.as_before:
             self.memory.came_to_nothing(need_id, offer["offerId"])
-            if status != "fund_refused" and days_until_there(offer.get("shipping")):
-                self.memory.was_let_down(need_id)
+            if status != "fund_refused" and (offer.get("shipping") or {}).get("leadDays"):
+                self.memory.was_let_down(need_id, (clock.now() if at is None else at) - float(o.get("at") or 0.0))
         if status in ("completed", "refunded") and need_id is not None:      # (what the principal picks out may be bought again)
             self.memory.bought.add(offer["offerId"], at)
         if status == "refunded":
@@ -2053,7 +2057,7 @@ class ConsumerAgent(AgoraAgent):
     async def _fund(self, eid: str, order: dict) -> str:
         """Show the bank's receipt to the escrow. "funded", "returned" (it cannot use the payment and has sent it
         back) or "unknown" (try again: the receipt stays good)."""
-        d = self.status_data(await self.send(self.escrows[order["escrow"]].rpc_url, {
+        d = self.status_data(await self.ask(self.escrows[order["escrow"]], {
             "type": "agora.escrow.fund", "escrowId": eid, "receipt": order["receipt"]})) or {}
         if d.get("type") == "agora.escrow.funded":
             self._order_changed(eid, reclaimableAt=d.get("reclaimableAt"))
@@ -2139,7 +2143,7 @@ class ConsumerAgent(AgoraAgent):
                 return await self._conclude(eid, fulfil, c)
             # a seller that will not deliver cancels the escrow, which refunds the payer; if it did
             # neither, the order stays open and is followed up
-            st = self.status_data(await self.send(escrow.rpc_url, {"type": "agora.escrow.status", "escrowId": eid}),
+            st = self.status_data(await self.ask(escrow, {"type": "agora.escrow.status", "escrowId": eid}),
                                   "agora.escrow.status") or {}
             if st.get("status") == "cancelled":
                 self._order_over(eid, "cancelled")
@@ -2248,13 +2252,13 @@ class ConsumerAgent(AgoraAgent):
 
         if ok:
             instr = sign_instruction(self.key, {"type": "agora.release", "escrowId": eid})
-            st = self.status_data(await self.send(escrow.rpc_url, {"type": "agora.escrow.release",
+            st = self.status_data(await self.ask(escrow, {"type": "agora.escrow.release",
                                                                     "instruction": instr}), "agora.settlement")
             status = "completed" if st else "unsettled"   # not released just now: followed up, tried again
         else:
             why = self._why_back(order)
             instr = sign_instruction(self.key, {"type": "agora.dispute", "escrowId": eid, **({"reason": why} if why else {})})
-            d = self.status_data(await self.send(escrow.rpc_url, {"type": "agora.escrow.dispute", "instruction": instr,
+            d = self.status_data(await self.ask(escrow, {"type": "agora.escrow.dispute", "instruction": instr,
                                                                   "evidence": evidence})) or {}
             st = d if d.get("type") == "agora.settlement" else None
             rating = 1
@@ -2363,12 +2367,14 @@ class ConsumerAgent(AgoraAgent):
         closed, now = [], clock.now()
         for eid, o in list(self.open_orders.items()):
             escrow = self.escrows.get(o["escrow"])
-            asked = now - self._asked_at.get(eid, float("-inf"))
+            asked = now - (last := self._asked_at.get(eid, -math.inf))
+            if asked < 0 or self.back_at.get(o["escrow"], -math.inf) > last:          # (the clock was set back; or the escrow was away, and is there again)
+                asked = math.inf
             # (what should be here and is not: asked about often at first, and then less and less often, down to once in ten minutes, since a node has a round every two
             # seconds; and at once when a day comes on which something is to happen)
             days = [t for t in (float(o["at"]), o.get("dueAt"), o["reclaimableAt"], o.get("decideBy")) if t is not None and t <= now]
             if only not in (None, eid) or o.get("busy") or escrow is None or (o.get("returning") and asked < 600.0) or (self._nothing_new(o, now) and asked < 3600.0) \
-                    or (only is None and asked < min(600.0, 0.1 * (now - max(days, default=now))) and not any(now - asked < t for t in days)):
+                    or (only is None and asked < min(600.0, 0.1 * (now - max(days, default=now))) and not any(last < t for t in days)):
                 continue
             self._asked_at[eid] = now
             try:
@@ -2386,7 +2392,7 @@ class ConsumerAgent(AgoraAgent):
                         self._reopen_need((o.get("ctx") or {}).get("need"))
                         continue
                 ask = sign_instruction(self.key, {"type": "agora.collect", "target": escrow.did, "escrowId": eid})
-                got = self.status_data(await self.send(escrow.rpc_url, {"type": "agora.escrow.collect", "instruction": ask}),
+                got = self.status_data(await self.ask(escrow, {"type": "agora.escrow.collect", "instruction": ask}),
                                        "agora.escrow.proof")
                 if got is None:
                     continue
@@ -2427,7 +2433,7 @@ class ConsumerAgent(AgoraAgent):
                         continue
                 if not got.get("proof") and eid in self.open_orders and o["reclaimableAt"] is not None and now >= o["reclaimableAt"]:
                     instr = sign_instruction(self.key, {"type": "agora.reclaim", "escrowId": eid})
-                    st = self.status_data(await self.send(escrow.rpc_url, {"type": "agora.escrow.reclaim",
+                    st = self.status_data(await self.ask(escrow, {"type": "agora.escrow.reclaim",
                                                                            "instruction": instr}), "agora.settlement")
                     if st:
                         self._order_over(eid, "reclaimed")

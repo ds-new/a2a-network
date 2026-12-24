@@ -517,7 +517,7 @@ def restore_buyer(b, s: dict) -> None:
     b.shown_at.extend(s.get("shown_at") or [])
     b.strangers_at.extend(s.get("strangers_at") or [])
     b._shown_dear.update({(need, what): float(x) for need, what, x in s.get("shown_dear") or []})
-    b.memory.let_down.update(s.get("let_down") or {})
+    b.memory.let_down.update({k: [int(n), float(lost)] for k, (n, lost) in (s.get("let_down") or {}).items()})
     b.decoys = list(s.get("decoys") or [])
     if b.social is not None and s.get("social"):
         b.social.restore(s["social"])
@@ -792,7 +792,7 @@ def snapshot_escrow(esc) -> dict:
     # the receipts already acted on are part of the escrow's books: forgetting them would let an old
     # receipt be "returned" a second time out of other customers' money
     return {"contracts": esc.contracts, "receipts": dict(esc._receipts), "bounced": dict(esc._bounced), "returning": dict(esc._returning), "books": esc.books,
-            "seq": esc._seq, "read_until": esc._read_until, "there": esc._there, "unread": esc._unread}
+            "seq": esc._seq, "read_until": esc._read_until, "there": esc._there, "unread": esc._unread, "heard": esc._heard, "quiet": esc._quiet}
 
 
 def restore_escrow(esc, s: dict) -> None:
@@ -809,6 +809,8 @@ def restore_escrow(esc, s: dict) -> None:
     if s.get("there"):
         esc._there = [[float(a), float(b)] for a, b in s["there"]]
     esc._unread = [[float(a), float(b)] for a, b in s.get("unread", [])]
+    esc._heard = float(s.get("heard", esc._there[-1][1]))        # (when it is told something again, it finds out from this how long it was away)
+    esc._quiet = [[float(a), float(b)] for a, b in s.get("quiet", [])]
     for p in esc._returning.values():         # (a version before this one gives no date: it is not later than the last time that this escrow was there)
         p.setdefault("at", esc._there[-1][1])
     esc.books.update(s.get("books", {}))
@@ -834,6 +836,7 @@ def escrow_catches_up(esc, e: dict) -> None:
     from ..protocol.schema import checkout_hash  # noqa: PLC0415
 
     esc._there[-1][1] = max(esc._there[-1][1], e["t"])
+    esc._heard = max(esc._heard, e["t"])
     if e["op"] == "receipt":
         if e.get("returning"):
             esc._returning[e["id"]] = {"at": e["t"], **e["returning"]}

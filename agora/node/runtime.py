@@ -564,6 +564,7 @@ class Node:
                         cfg.name, len(since))
         if isinstance(agent, EscrowAgent):
             agent.patience_s = min(25.0, cfg.limits.answer_seconds / 2)      # with a carrier: less than others have with us
+            agent.quiet_s = max(60.0, 20 * self.tick_seconds)                # (whoever is waiting for something asks in every round)
             agent.notice_absence()
         if self.journal.damaged:
             log.warning("%s: %d lines of %s could not be read and are left out: offers, cards and records of others, which are to be had again from the network",

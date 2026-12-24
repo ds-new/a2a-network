@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import logging
+import math
 import random
 import sys
 from collections import OrderedDict
@@ -167,6 +168,7 @@ class AgoraAgent:
         self.store.known, self.store.owner, self.store.lot = self.knows, self.did, lot_of(self.did)
         self._reacting: set[asyncio.Task] = set()      # to what has come in: not while whoever brought it waits
         self.silent: dict[str, float] = {}             # a bank, an escrow or a carrier we work with that did not answer -> since when (see ``ask``)
+        self.back_at: dict[str, float] = {}            # ... and one that answers again -> since when
         self._turns: dict[tuple, tuple[int, float]] = {}     # what is asked again and again -> how often it was, and when last (see ``its_turn``)
         self.rng = random.Random(rng_seed)
         self.net_rng = random.Random(f"{rng_seed}/net")   # whom to gossip with: must not shift the draws decisions are made with
@@ -361,14 +363,18 @@ class AgoraAgent:
 
     def _is_back(self, did: str) -> None:
         if self.silent.pop(did, None) is not None:
+            self.back_at[did] = clock.now()
             self.fresh_start(did)
 
-    def its_turn(self, *key, most: float = 3600.0) -> bool:
+    def its_turn(self, *key, most: float = 3600.0, news: float = -math.inf) -> bool:
         """May this be asked (again) now? What was asked a moment ago has the same answer still. A node has a round every two seconds, and in every one of them it asked the same
         four sellers for the same thing that none of them had, seven thousand times an hour. So: three times at once, and then after twice as long every time, up to ``most``.
-        (A simulated round is eight hours: nothing changes there. ``fresh_start``: something has happened, and it begins anew.)"""
+        (A simulated round is eight hours: nothing changes there. ``fresh_start``: something has happened, and it begins anew; so it does if it happened at ``news``, after it
+        was asked last, or if the clock has been set back since.)"""
         n, at = self._turns.pop(key, (0, 0.0))
         now = clock.now()
+        if now < at or news > at:
+            n = 0
         if ok := n < 3 or now - at >= min(most, 2.0 ** (n - 1)):
             n, at = n + 1, now
         self._turns[key] = (n, at)
