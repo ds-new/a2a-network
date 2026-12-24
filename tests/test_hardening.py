@@ -358,7 +358,9 @@ def test_a_buying_agent_holds_mandates_and_not_the_key_that_signs_them():
         await w.up()
         tok = await shop.produce("coffee")
         assert (await carol.buy(cand(tok), reservation=40))["status"] == "completed"
-        assert (await carol.buy(cand(tok), reservation=40, quantity=2))["status"] == "rejected"   # mandate: one
+        assert (await carol.buy(cand(tok), reservation=40, quantity=2))["status"] == "skipped"    # mandate: one. It does not even ask,
+        carol.most_at_once = lambda kind, category: 99
+        assert (await carol.buy(cand(tok), reservation=40, quantity=2))["status"] == "rejected"   # and if it did, no seller would take the order
 
         # mandates for another agent, or from two different principals, are not taken
         other = standing_mandates(owner.key, alice.did, line_items=[{"maxQuantity": 1}], max_amount=1, budget=1,
