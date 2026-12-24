@@ -518,13 +518,16 @@ def test_strangers_cannot_hold_a_request_for_months():
             await alice.follow_up_orders()
             clock.get_clock().advance(HOUR)
         assert need.status == "satisfied" and i <= 2 and clock.now() < began + 4 * DAY and alice.memory.times_let_down(need.need_id) == 1
-        # then somebody who has sold to anybody or was there already, the next time to three, then to nine, or who has delivered something to this principal
+        # then somebody whom others have paid as much as this may cost, or who was there already, the next time three times as much, then nine times, or who has delivered something
+        # to this principal (friends who buy something for a cent do not count: the nineteenth verification)
         offer = {"kind": PHYSICAL, "offerId": "x", "producer": "did:key:zSomebody", "shipping": {"days": 0, "leadDays": 3}}
         other = alice.profile.add_need(text="another", kind=PHYSICAL, category="apparel", max_price=40.0)
         assert not alice.no_use(other, offer)
         alice.memory.was_let_down(other.need_id, "x", 2 * DAY, there=lambda: {"did:key:zThere"})
         assert alice.no_use(other, offer) and not alice.no_use(other, {**offer, "producer": "did:key:zThere"})
-        alice.store.merchant_stats = lambda did: {"buyers": 4}
+        alice.store.merchant_stats = lambda did: {"buyers": 81, "gmv": 0.81}
+        assert alice.no_use(other, offer)
+        alice.store.merchant_stats = lambda did: {"buyers": 4, "gmv": 120.0}
         assert not alice.no_use(other, offer)
         alice.memory.was_let_down(other.need_id, "x", 2 * DAY)
         assert not alice.no_use(other, offer)

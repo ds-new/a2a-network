@@ -2,13 +2,19 @@
 
 Every test here is one of its findings: it fails on the code that the verification was made on."""
 
+import math
+
 import pytest
-from test_hardening import shop_of
-from test_tried_out_first import HOUR
+from test_hardening import cand, shop_of
+from test_prosumer import peer
+from test_tried_out_first import HOUR, person
+from test_verified_v08a import jackets, on_disk
 from test_verified_v08c import away
 from test_what_can_be_paid import DAY, run
 
 from agora import clock
+from agora.node import store as st
+from agora.protocol.records import NOT_AS_DESCRIBED, NOT_WANTED, sign_instruction, verify_settlement
 
 
 @pytest.fixture(autouse=True)
@@ -61,4 +67,111 @@ def test_who_could_not_reach_it_when_the_time_ran_out_still_has_an_hour():
             away(w)
             await shop.is_there(shop.escrows[esc.did])
         assert esc._silent_until(t0, HOUR) == pytest.approx(t0 + 2.4 * HOUR)
+    run(scenario)
+
+
+# --------------------------------------------------------------------------- why it goes back
+
+
+@pytest.mark.parametrize("minutes, way_back", [(4.0, 0.0), (26.0, 0.0), (26.0, 300.0), (200.0, 0.0)])
+def test_why_something_goes_back_is_heard_though_the_escrow_was_away(minutes, way_back):
+    """She does not want it, and says so; it was as described. The carrier told the escrow first, and not why: that counted against a shop that had done nothing wrong, three
+    times out of three, and with three of them it was a cheat for the labelers."""
+    async def scenario(w):
+        shop, alice = shop_of(w), person(w)
+        alice.principal.inspect, alice.confirm_within_s = (lambda offer: None), 100 * HOUR
+        w.carrier.peers[w.escrow.did] = peer(w.escrow)                 # (as in a node: it says itself what it has delivered and what has come back)
+        home = [math.inf]
+        w.carrier.confirm_return = lambda co: clock.now() >= home[0]
+        await w.up()
+        got = await alice.buy(cand(await shop.produce("coffee")), reservation=40)
+        eid = got["escrowId"]
+        away(w, w.escrow)
+        home[0] = clock.now() + way_back
+        await alice.judge(eid, False, 1, NOT_AS_DESCRIBED)             # (the wrong button)
+        await alice.judge(eid, False, 1, NOT_WANTED)
+        until = clock.now() + minutes * 60.0
+        for _ in range(int(minutes * 30) + 400):
+            away(w, *[w.escrow] * (clock.now() < until))
+            for a in (w.carrier, shop, alice):                         # (the carrier is the first)
+                await (a.upkeep() if a is w.carrier else a.step())
+            clock.get_clock().advance(2.0)
+            if w.escrow.contracts[eid]["status"] != "funded":
+                break
+        st = verify_settlement(w.escrow.contracts[eid]["settlement"])
+        assert (st["status"], st["reason"], st["said"]) == ("refunded", "returned", NOT_WANTED)
+        for _ in range(400):
+            await alice.step()
+            clock.get_clock().advance(2.0)
+        assert w.escrow.books[shop.did]["notWanted"] == w.escrow.books[shop.did]["refunds"] == 1
+        assert not alice.open_orders and not [r for _, r in alice.store.reviews.values()]                     # (nor does she write a bad review)
+    run(scenario)
+
+
+def test_what_the_carrier_hands_on_is_the_buyers_word_and_nobody_elses():
+    async def scenario(w):
+        shop, alice, mallory = shop_of(w), person(w), w.person("mallory", ["coffee"])
+        alice.principal.inspect, alice.confirm_within_s = (lambda offer: None), 100 * HOUR
+        await w.up()
+        got = await alice.buy(cand(await shop.produce("coffee")), reservation=40)
+        esc, eid = w.escrow, got["escrowId"]
+        co = esc.contracts[eid]["checkout"]
+
+        def order(who, why, at=0.0, **kw):
+            clock.get_clock().advance(at)
+            return sign_instruction(who.key, {"type": "agora.return-order", "checkout": co, "reason": why, **kw})
+        for bad in (None, 7, "x", order(mallory, NOT_WANTED), order(shop, NOT_WANTED), order(alice, "a long story"), order(alice, NOT_WANTED, checkout="x"),
+                    sign_instruction(alice.key, {"type": "agora.release", "escrowId": eid, "checkout": co, "reason": NOT_WANTED})):
+            esc._handed_on(eid, bad)
+            assert esc.contracts[eid].get("said") is None
+        first, second = order(alice, NOT_AS_DESCRIBED), order(alice, NOT_WANTED, at=5.0)
+        esc._handed_on(eid, second)
+        esc._handed_on(eid, first)                                     # (what was said last counts, whatever comes last)
+        assert esc.contracts[eid]["said"] == NOT_WANTED
+    run(scenario)
+
+
+# --------------------------------------------------------------------------- the shelf
+
+
+def test_a_shop_whose_things_sell_to_new_customers_is_not_short_of_them():
+    """They pay after two and a half days. Until then all they had was counted as what might come back: in the first three weeks 80 of 168 found something on the shelf, where it
+    had been 101. But whoever takes the shelf home to send it back still has nothing made (test_verified_v08c)."""
+    async def scenario(w):
+        shop, now = jackets(w, shelf=True, wool=3000), clock.now()
+        await w.up()
+        await shop.produce("apparel", at_once=True)
+        assert shop._coming_back("apparel") == 0
+        clock.get_clock().advance(14 * DAY)
+
+        def orders(n, days_ago, **kw):
+            for _ in range(n):
+                eid = f"x{len(shop._orders)}"
+                shop._orders[eid] = {"category": "apparel", "sku": None, "qty": 1, "at": clock.now() - days_ago * DAY, "fulfil": "paper", **kw}
+                if kw.get("open"):
+                    shop.unsettled[eid] = 0.0
+        orders(25, 6)                                                  # paid for
+        orders(20, 1, open=True)                                       # with people who may still send it back
+        assert shop._coming_back("apparel") == pytest.approx(20 * 5 / 30)
+        assert shop.wanted_units("apparel") == shop._shelf("apparel") == 23 and now < clock.now()
+        orders(25, 6, back=True)                                       # as many as were paid for have come back
+        assert shop._coming_back("apparel") == pytest.approx(20 * 30 / 55)
+        assert shop.wanted_units("apparel") == 26 - 10
+    run(scenario)
+
+
+# --------------------------------------------------------------------------- small ones
+
+
+def test_a_state_in_which_a_request_was_let_down_once_can_be_read():
+    """It said how often, and nothing else, for a day while v0.8 was being made: such a node did not start."""
+    async def scenario(w):
+        alice, again = person(w), person(w, "again")
+        await w.up()
+        alice.memory.was_let_down("n", "somebody", DAY)
+        saved = on_disk(st.snapshot_buyer(alice))
+        assert saved["let_down"]["n"][0] == 1
+        saved["let_down"] = {"n": 1, "m": saved["let_down"]["n"]}
+        st.restore_buyer(again, saved)
+        assert again.memory.times_let_down("n") == again.memory.times_let_down("m") == 1
     run(scenario)

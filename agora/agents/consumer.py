@@ -1223,9 +1223,9 @@ class ConsumerAgent(AgoraAgent):
 
     def no_use(self, need, offer: dict) -> bool:
         """It is what was asked for, and is not to be ordered for this request all the same: it has just been tried and came to nothing; or too few know its seller, and others
-        have taken the money for this request before and not brought anything, when time had been lost. For a day after the first time it goes to somebody who has sold to
-        anybody, or who had such things on offer before that; for three days after the second to somebody who has sold to three, then for nine to nine, and so on (and for not
-        more than half of the time that is left for it). If there is nobody like that, anybody will do again: see ``buy_best``. (A name costs nothing, and the clock of a
+        have taken the money for this request before and not brought anything, when time had been lost. For a day after the first time it goes to somebody whom others have paid
+        as much as this may cost, or who had such things on offer before that; for three days after the second to somebody who has been paid three times as much, then for
+        nine days nine times, and so on (and for not more than half of the time that is left for it). If there is nobody like that, anybody will do again: see ``buy_best``. (A name costs nothing, and the clock of a
         request stands still while it is waited for: under a new name each time a rival could keep it from being met for months, with goods to be made, or with goods that are
         said to be there and never come. And if three names that take the order and give it back in the same second were enough to rule out whoever this principal does not
         know, that would be another way to keep it from being met. The seventeenth verification, and the eighteenth.)"""
@@ -1236,10 +1236,12 @@ class ConsumerAgent(AgoraAgent):
             and not self._known_enough(offer["producer"], need)
 
     def _known_enough(self, producer: str, need) -> bool:
-        """To get the order for a request that has been let down before."""
+        """To get the order for a request that has been let down before. (What others have paid them, as the escrows we trust have it, is what counts, and not how many they
+        were: eighty friends who buy something for a cent cost less than a dollar, and with that a request was held for a fortnight: the nineteenth verification.)"""
         n, _, _, there = self.memory.let_down.get(need.need_id, (0, 0.0, 0.0, ()))
         kept = sum(self.memory.kept_of(producer, self.trial_s)) if need.kind == PHYSICAL else (self.memory.producers.get(producer) or {}).get("bought_ok")
-        return n == 0 or n == 1 and producer in there or bool(kept) or self.store.merchant_stats(producer)["buyers"] >= 3 ** (n - 1)
+        return n == 0 or n == 1 and producer in there or bool(kept) \
+            or self.store.merchant_stats(producer)["gmv"] >= max(1.0, need.max_price * need.quantity) * 3 ** (n - 1)
 
     def _came_to_nothing(self, c: Candidate, need, out: dict) -> None:
         """It was to be bought, and nothing came of it, for whatever reason: that offer does not stand in the way of others any more (see ``Memory.came_to_nothing``).
@@ -2262,7 +2264,7 @@ class ConsumerAgent(AgoraAgent):
                     why = says(offer) if callable(says) else None
                     now_said = [False, rating, why if why in (NOT_AS_DESCRIBED, NOT_WANTED) else None]     # it goes back, however long it takes to settle that
                 self._give_back(eid, order, now_said)
-                evidence = await self._return_receipt(checkout_token)
+                evidence = await self._return_receipt(checkout_token, self._why_back(order))
                 if evidence is None and order.get("returning") and order.get("toldWhy") == self._why_back(order):       # the escrow knows, and the parcel is still on its way
                     return {**base, "status": "returning", "amount": amount, "escrowId": eid}
         elif shown == "delivered":
@@ -2340,10 +2342,10 @@ class ConsumerAgent(AgoraAgent):
         theirs = x["producer"] == co["merchant"] and x["buyer"] == self.did and x["offerId"] == offer["offerId"]
         return ("fraud" if theirs else "nothing"), x
 
-    async def _return_receipt(self, checkout_token: str) -> str | None:
+    async def _return_receipt(self, checkout_token: str, why: str | None = None) -> str | None:
         """Send goods back through their carrier. Its receipt for the parcel is what the money is given back for; None if it
-        does not have the parcel yet."""
-        order = sign_instruction(self.key, {"type": "agora.return-order", "checkout": checkout_token})
+        does not have the parcel yet. ``why`` goes along: the carrier hands it to the escrow, which it may reach before we do."""
+        order = sign_instruction(self.key, {"type": "agora.return-order", "checkout": checkout_token, **({"reason": why} if why else {})})
         carrier = self.carriers.get((jws_decode_unverified(checkout_token)[1].get("shipping") or {}).get("carrier"), self.logistics)
         try:
             got = self.status_data(await self.ask(carrier, {"type": "agora.return", "order": order}), "agora.delivery")
@@ -2470,7 +2472,7 @@ class ConsumerAgent(AgoraAgent):
                 self.metrics.inc("follow_up_errors")
                 if o["kind"] == PHYSICAL and escrow.did in self.silent and (o.get("verdict") or [True])[0] is False:
                     # (but the carrier can be told at once that the goods go back. Whoever asks the escrow for the money first when it is there again hears that they are expected)
-                    await self._return_receipt(o["checkout"])
+                    await self._return_receipt(o["checkout"], self._why_back(o))
         return closed
 
     def _money_came_back(self, o: dict, got: dict) -> bool:
@@ -2511,7 +2513,7 @@ class ConsumerAgent(AgoraAgent):
             status = "completed" if good else "dispute_rejected"
         else:
             good, rating, status = False, 1, "refunded"
-        rating, unwanted = rating if good else 1, not_wanted(st)
+        rating, unwanted = rating if good else 1, not_wanted(st) or status == "refunded" and self._why_back(o) == NOT_WANTED      # (nobody knows better than we do)
         await self.ingest([got["settlement"]] if unwanted else [got["settlement"], make_review(self.key, settlement_token=got["settlement"], rating=rating)])
         if good and hasattr(self.principal, "kept") and not o.get("kept"):
             self.principal.kept(c.offer, o["amount"])

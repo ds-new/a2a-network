@@ -3,6 +3,7 @@ what the simulation knows and no agent does: which points of the request a thing
 
     python scripts/how_it_read.py runs/v0.8/week-reads --seed 51 --weeks 2
     python scripts/how_it_read.py runs/v0.8/week-reads --seed 51 --weeks 2 --show          # ... and each reading that was not right, with the words that were read
+    python scripts/how_it_read.py runs/v0.8/week-reads --seed 51 --weeks 2 --write         # ... and the numbers into FOLDER/how_it_read.json, for scripts/results_v08.py
 
 FOLDER holds the answers.jsonl that scripts/live_runs.py has written. The other options are those of ``live_runs.py week`` (share of agents with the model, making to order).
 """
@@ -44,6 +45,7 @@ def main() -> int:
     ap.add_argument("--share", type=float, default=1.0)
     ap.add_argument("--to-order", type=float, default=1.0)
     ap.add_argument("--show", action="store_true")
+    ap.add_argument("--write", action="store_true")
     args = ap.parse_args()
     worlds, seen, tally, off, made = [], set(), Counter(), [], Counter()
     init, read, read_requests, configure = WM.World.__init__, Reader.read, Reader.read_requests, Reader.configure
@@ -120,6 +122,10 @@ def main() -> int:
         print(f"makers asked what to make | {can:20} -> {said:20} {n}")
     if args.show:
         print("\n" + "\n".join(off))
+    if args.write:
+        doc = {"readings": {who: {is_: {v: tally[who, is_, v] for v in ("fits", "open", "no")} for is_ in TRUTH} for who in ("buyers", "sellers")},
+               "makers": [{"what": can, "made": said, "times": n} for (can, said), n in sorted(made.items())], "not_right": off}
+        (args.folder / "how_it_read.json").write_text(json.dumps(doc, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
     return 0
 
 

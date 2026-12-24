@@ -1052,6 +1052,7 @@ class EscrowAgent(AgoraAgent):
             return None
         if d.get("type") not in ("agora.delivery", "agora.delivery.none"):      # an error is no answer: it may have the parcel, and
             return None                                                       # no room to write that down
+        self._handed_on(eid, d.get("order"))
         since = d.get("expected")
         if d.get("returned") is None and is_amount(since) and c.get("disputed_at") is None and c["status"] == "funded":
             self._change(eid, disputed_at=min(clock.now(), max(c["delivered_at"], since)))
@@ -1069,7 +1070,27 @@ class EscrowAgent(AgoraAgent):
             raise ProtocolError("there is no funded order to refund")
         if c["co"]["lineItems"][0]["kind"] != PHYSICAL or self._proves(c, data["proof"]) != "returned":
             raise ProtocolError("this is not proof that this order came back")
+        self._handed_on(eid, data.get("order"))
         return await self._refund(eid, "returned")
+
+    def _handed_on(self, eid: str, order) -> None:
+        """Why it goes back, in the words of the buyer, who has told the carrier. (The buyer tells us as well; but while this escrow was away it could not, and the carrier is
+        here first when it is back. Then all that was known was that the goods had come back, and that counted against a seller who had done nothing wrong, and three of
+        them made it a cheat in the eyes of the labelers: the nineteenth verification.)"""
+        c = self.contracts[eid]
+        if order is None or c["co"]["lineItems"][0]["kind"] != PHYSICAL:
+            return
+        try:
+            p = verify_instruction(order, "agora.return-order", max_age_s=math.inf)
+        except Exception:  # noqa: BLE001  what cannot be read says nothing
+            return
+        if p["by"] == c["co"]["buyer"] and p.get("checkout") == c["checkout"] and p["at"] >= (c.get("said_at") or 0.0):
+            self._says_why(eid, p)
+
+    def _says_why(self, eid: str, instr: dict) -> None:
+        """(Until it is settled, the last word counts: a person can press the wrong button.)"""
+        if (why := instr.get("reason")) in (NOT_AS_DESCRIBED, NOT_WANTED) and why != self.contracts[eid].get("said"):
+            self._change(eid, said=why, said_at=instr["at"])
 
     async def on_cancel(self, ctx, data, handle):
         """The seller calls an order off before it is settled (sold out, cannot ship): the payer gets
@@ -1115,8 +1136,8 @@ class EscrowAgent(AgoraAgent):
         co = c["co"]
         if instr["by"] != co["buyer"] or c["status"] != "funded":
             raise ProtocolError("only the buyer can dispute a funded escrow")
-        if co["lineItems"][0]["kind"] == PHYSICAL and (why := instr.get("reason")) in (NOT_AS_DESCRIBED, NOT_WANTED) and why != c.get("said"):
-            self._change(eid, said=why)      # (until it is settled, the last word counts: a person can press the wrong button)
+        if co["lineItems"][0]["kind"] == PHYSICAL:
+            self._says_why(eid, instr)
         try:
             reason = self._proves(c, data.get("evidence"))
         except Exception:  # noqa: BLE001  what cannot be read proves nothing
@@ -1282,7 +1303,8 @@ class LogisticsAgent(AgoraAgent):
             self._sign_for_return(h, parcel["expects"])         # (it is in the house, and nobody has looked yet)
         return reply({"type": "agora.delivery", "delivery": parcel["receipt"],
                       **({"returned": parcel["returned"]} if parcel["returned"] else
-                         {"expected": parcel["expectsSince"]} if parcel.get("expectsSince") else {})})
+                         {"expected": parcel["expectsSince"]} if parcel.get("expectsSince") else {}),
+                      **({"order": parcel["order"]} if parcel.get("order") else {})})
 
     @staticmethod
     def untold(parcel: dict) -> bool:
@@ -1300,7 +1322,8 @@ class LogisticsAgent(AgoraAgent):
             if not parcel.get(proof) or parcel.get(told):
                 continue
             try:
-                answer = self.status_data(await self.send(peer.rpc_url, {"type": what, "escrowId": parcel["escrowId"], "proof": parcel[proof]}))
+                answer = self.status_data(await self.send(peer.rpc_url, {"type": what, "escrowId": parcel["escrowId"], "proof": parcel[proof],
+                                                                         **({"order": parcel["order"]} if proof == "returned" and parcel.get("order") else {})}))
             except Exception:  # noqa: BLE001  not reachable: at the next tick
                 return
             if answer is None:
@@ -1330,6 +1353,10 @@ class LogisticsAgent(AgoraAgent):
         self.shipped[h]["returned"] = token
         self._to_tell[h] = None
 
+    @staticmethod
+    def _why(parcel: dict) -> str | None:
+        return jws_decode_unverified(parcel["order"])[1].get("reason") if parcel.get("order") else None      # (its signature was checked when it came)
+
     async def on_return(self, ctx, data, handle):
         """The buyer sends a parcel back. The answer is the receipt for it, once it is here; until then the buyer is told
         that it is expected, and asks again. The escrow hears of it from this carrier too: the buyer may be away when
@@ -1342,6 +1369,9 @@ class LogisticsAgent(AgoraAgent):
         parcel = self.shipped.get(h)
         if parcel is None or parcel.get("never"):
             raise ProtocolError("this carrier did not deliver that order")
+        if order.get("reason") in (NOT_AS_DESCRIBED, NOT_WANTED) and order["reason"] != self._why(parcel) and not parcel.get("toldBack"):
+            self.note("parcel", {"hash": h, "set": {"order": data["order"]}})       # (for the escrow, which believes the buyer's signature and not ours)
+            parcel["order"] = data["order"]
         if parcel["returned"] is None:
             if not self._is_back(order["checkout"]):
                 if not parcel.get("expects"):

@@ -518,7 +518,7 @@ def restore_buyer(b, s: dict) -> None:
     b.shown_at.extend(s.get("shown_at") or [])
     b.strangers_at.extend(s.get("strangers_at") or [])
     b._shown_dear.update({(need, what): float(x) for need, what, x in s.get("shown_dear") or []})
-    b.memory.let_down.update({k: [int(n), float(lost), float(at), list(there)] for k, (n, lost, at, there) in (s.get("let_down") or {}).items()})
+    b.memory.let_down.update({k: [int(x[0]), float(x[1]), float(x[2]), list(x[3])] if isinstance(x, list) else [int(x), 0.0, clock.now(), []] for k, x in (s.get("let_down") or {}).items()})
     b.memory.untried.update({did: [[float(t), float(x)] for t, x in xs] for did, xs in (s.get("untried") or {}).items()})
     b.decoys = list(s.get("decoys") or [])
     if b.social is not None and s.get("social"):

@@ -537,6 +537,23 @@ class MerchantAgent(AgoraAgent):
     def _may_come_back(self, eid: str, order: dict) -> bool:
         return order["fulfil"] is None or eid in self.unsettled
 
+    def _coming_back(self, category: str) -> float:
+        """Who has something for three days and sends it back has not bought it. So of what people have from the shelf and have not paid for yet, as much counts as ours as has come
+        back lately (at the beginning, as if one batch had): with what is on the shelf it is not to be more than twice of what was paid for in a week, or two batches. Else
+        somebody who takes the shelf home every three days, and wants none of it, has seventy jackets made in a fortnight (the eighteenth verification). And if all of it
+        counted, a shop whose things sell to people who have never bought there, and take three days to pay, would be short of them for weeks (the nineteenth)."""
+        lately, out, paid, back = clock.now() - self.stock_days * 86400.0, 0, 0, self.min_batch
+        for eid, o in self._orders.items():
+            if o.get("category") != category or (units := o["qty"] - int(o.get("made", 0))) <= 0 or self._by_hand(o):
+                continue
+            if o.get("back"):
+                back += units * (o.get("at", 0.0) > lately)
+            elif self._may_come_back(eid, o):
+                out += units
+            elif o.get("at", 0.0) > lately:
+                paid += units
+        return out * back / (back + paid)
+
     def takes_days(self, category: str) -> float:
         """How long it takes until something that is begun for the shelf is there."""
         if category in self.batch_days:
@@ -869,11 +886,7 @@ class MerchantAgent(AgoraAgent):
         if self._goes_by_orders(category):
             if category not in self.selling_since or not self.keeps_a_shelf:
                 return self.min_batch * self.keeps_a_shelf
-            # (Who has something for three days and sends it back has not bought it. So as long as they may, that counts as ours: with what is on the shelf it is not to be more
-            # than twice of what was paid for in a week, or two batches. Else somebody who takes the shelf home every three days, and wants none of it, has seventy jackets
-            # made in a fortnight: the eighteenth verification)
-            out = sum(units for eid, o, units in self._taken(category) if self._may_come_back(eid, o))
-            return max(0, min(self._shelf(category), 2 * max(self.min_batch, self._per_week(category, only_paid=True)) - out))
+            return max(0, min(self._shelf(category), math.ceil(2 * max(self.min_batch, self._per_week(category, only_paid=True)) - self._coming_back(category) - 1e-9)))
         asked, listed, least = 0, bool(self.makes.get(category)), self.least_for(category)
         for it in ((self.last_demand or {}).get(category) or {}).get("intents", ()):
             if not listed or it["maxPrice"] >= least and self.meant(it)[1] is not None:          # (who has no list of what it can make can only go by the category)

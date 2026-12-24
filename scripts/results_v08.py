@@ -207,6 +207,34 @@ def outage(root: Path, arms: list[tuple[str, str]], title: str) -> list[str]:
     return out
 
 
+def by_opus(root: Path) -> list[str]:
+    """Two weeks in which every agent reads with Opus 5.6, next to the same two weeks read by the stand-in, and by nobody; and what became of each reading."""
+    folder = root / "week-reads"
+    if not (folder / "report" / "report.json").exists():
+        return []
+    reps = [(L("Opus 5.6 来读", "read by Opus 5.6"), json.loads((folder / "report" / "report.json").read_text(encoding="utf-8")))]
+    for arm, name in (("standin2w", L("替身来读", "read by the stand-in")), ("nomodel2w", L("不会读，看品类和价格", "nobody reads: by category and price"))):
+        reps += [(name, r) for r in Arm(root, arm).reports.values()]
+    rows = [ROWS[0], ROWS[5], ROWS[7], ROWS[9], ROWS[10], ROWS[11], (L("买了不是要的东西（退回去的，和退不掉的文章）", "bought, and not what was asked for (sent back, or an article that cannot be)"),
+             lambda r: r["words"].get("sent_back_not_what_was_asked_for", 0) + r["words"].get("read_and_paid_for_not_what_was_asked_for", 0), 0),
+            (L("拿不准，拿去问人的（次）", "not sure, and the person was asked"), lambda r: r["words"].get("asked_about", 0), 0),
+            (L("照求购做出来的（件）", "things made as a request had asked"), lambda r: r["words"].get("made_as_asked", 0), 0),
+            (L("问模型的次数（买方 + 卖方）", "questions to the model (buyers + sellers)"), lambda r: r["words"].get("questions_to_the_model", 0) + r["words"].get("sellers_questions", 0), 0)]
+    out = ["", L("## 5. 由 Opus 5.6 来读：两周，没见过的种子 51，56 个智能体人人都用它", "## 5. Read by Opus 5.6: two weeks, seed 51 (not used before), all 56 agents"), "",
+           L("（一个种子，两周：看得出读得对不对，看不出小的差别。）", "(One seed, two weeks: enough to tell whether it reads well, not for small differences.)"), "", *head("", *(n for n, _ in reps))]
+    out += [row(label, *(f"{get(r):.{places}f}" for _, r in reps)) for label, get, places in rows]
+    if (folder / "how_it_read.json").exists():
+        how = json.loads((folder / "how_it_read.json").read_text(encoding="utf-8"))
+        names = {"meets every point": L("每一条都符合", "meets every point"), "misses one point": L("差一条", "misses one point"), "misses more": L("差几条", "misses more"),
+                 "another kind of thing": L("根本是另一种东西", "another kind of thing"), "buyers": L("买方读报价", "buyers reading offers"), "sellers": L("卖方读求购", "sellers reading requests")}
+        out += ["", L("每一次读（`python scripts/how_it_read.py runs/v0.8/week-reads --seed 51 --weeks 2`）和真相对照：", "Every reading against what is true (`python scripts/how_it_read.py runs/v0.8/week-reads --seed 51 --weeks 2`):"), "",
+                *head("", L("它说「符合」", "it said \"fits\""), L("它说「有一条没写明，问人」", "it said \"a point is left open, ask\""), L("它说「不是」", "it said \"no\""))]
+        out += [row(f"{names[who]}: {names[is_]}", n["fits"], n["open"], n["no"]) for who, t in how["readings"].items() for is_, n in t.items() if sum(n.values())]
+        right, all_ = sum(m["times"] for m in how["makers"] if m["made"] == ("what was asked for" if m["what"] == "can be made here" else "nothing")), sum(m["times"] for m in how["makers"])
+        out += ["", L(f"没人有货的求购，拿给厂商的模型看「能不能照着做一件」：{all_} 次，对了 {right} 次。", f"Requests that nobody could meet, shown to a maker's model (\"can you make that?\"): {all_}, of which right: {right}.")]
+    return out
+
+
 def slim(src: Path, dst: Path) -> int:
     n = 0
     for p in sorted(src.glob("*/report.json")):
@@ -269,6 +297,7 @@ def main() -> int:
     out += side_by_side(root, [("now", L("v0.8（同一款，各不相同）", "v0.8 (one line, all different)")), ("batches", L("一批一样", "batches of one thing")), ("noshelf", L("不备现货", "nothing on the shelf")),
                                ("full", L("v0.7 的备法", "as v0.7 did it")), ("all", before)],
                         L("## 4. 货架怎么备（种子 27、28，开发时用过的）", "## 4. What to keep on a shelf (seeds 27 and 28, used while developing)"), FEW) if (root / "arms" / "now-27").exists() else []
+    out += by_opus(root)
     out += [""]
     (root / ("RESULTS.md" if ZH else "RESULTS.en.md")).write_text("\n".join(out).rstrip() + "\n", encoding="utf-8")
     if "--into" in sys.argv:
