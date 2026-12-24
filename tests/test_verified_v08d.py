@@ -6,8 +6,8 @@ import math
 
 import pytest
 from test_hardening import cand, shop_of
-from test_prosumer import peer
-from test_tried_out_first import HOUR, person
+from test_prosumer import goods, peer
+from test_tried_out_first import HOUR, asks, person
 from test_verified_v08a import jackets, on_disk
 from test_verified_v08c import away
 from test_what_can_be_paid import DAY, run
@@ -15,6 +15,7 @@ from test_what_can_be_paid import DAY, run
 from agora import clock
 from agora.node import store as st
 from agora.protocol.records import NOT_AS_DESCRIBED, NOT_WANTED, sign_instruction, verify_settlement
+from agora.protocol.schema import PHYSICAL
 
 
 @pytest.fixture(autouse=True)
@@ -174,4 +175,39 @@ def test_a_state_in_which_a_request_was_let_down_once_can_be_read():
         saved["let_down"] = {"n": 1, "m": saved["let_down"]["n"]}
         st.restore_buyer(again, saved)
         assert again.memory.times_let_down("n") == again.memory.times_let_down("m") == 1
+    run(scenario)
+
+
+def test_an_hour_is_an_hour_in_however_many_pieces_for_its_seller_too():
+    """(Read by the nineteenth verification, and not run: who calls an order off after fifty-nine minutes, again and again, lost nothing by it.)"""
+    async def scenario(w):
+        alice = person(w)
+        await w.up()
+        m, bar = alice.memory, lambda: bool(alice.memory.sent_back.get("off:shop"))
+        for lost, off in ((3540.0, 0), (3540.0, 1), (3540.0, 1), (3540.0, 2)):
+            m.called_off("shop", lost_s=lost)
+            assert m.producers["shop"]["called_off"] == off and bar() == (off >= 2)
+        m.delivered("shop")                                            # (something has come and was kept: that is forgotten)
+        for _ in range(4):
+            m.called_off("shop", lost_s=2.0)                           # somebody else was quicker, and it says so at once
+        assert m.producers["shop"]["called_off"] == 0 and not bar()
+    run(scenario)
+
+
+def test_who_came_after_it_was_not_there_before_it_after_a_crash_either():
+    """Who had such things on offer before a request was let down is worked out again when the log is read, from what is known by then."""
+    async def scenario(w):
+        shop, late, alice = shop_of(w), w.seller("late", {"coffee": {"kind": PHYSICAL, "unit_cost": 5.0, "base_price": 20.0}}, goods("coffee")), person(w)
+        await w.up()
+        need = asks(alice)
+        await alice.ingest([await shop.produce("coffee")])
+        at = clock.now() + 2 * HOUR
+        clock.get_clock().advance(3 * HOUR)
+        await alice.ingest([await late.produce("coffee")])
+        order = {"offer": next(t for t, p in shop.active_offer_tokens()), "producer": "did:key:zSomebody", "at": at - 2 * HOUR, "amount": 24.0, "ctx": {"need": need.need_id}}
+        alice.order_ended(dict(order), "cancelled", at)
+        assert alice.memory.let_down[need.need_id][3] == [shop.did]
+        alice.memory.let_down.clear()
+        alice.order_ended(dict(order), "cancelled")
+        assert alice.memory.let_down[need.need_id][3] == sorted([shop.did, late.did])
     run(scenario)

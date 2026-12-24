@@ -2027,7 +2027,8 @@ class ConsumerAgent(AgoraAgent):
             self.memory.came_to_nothing(need_id, offer["offerId"])
             if status != "fund_refused":
                 self.memory.was_let_down(need_id, o["producer"], (clock.now() if at is None else at) - float(o.get("at") or 0.0), at,
-                                         lambda: {p["producer"] for _, p in self.store.offers.values() if p["category"] == offer["category"] and p["kind"] == offer["kind"]})
+                                         lambda: {p["producer"] for _, p in self.store.offers.values() if p["category"] == offer["category"] and p["kind"] == offer["kind"]
+                                                  and (at is None or p["createdAt"] <= at)})
         if status in ("completed", "refunded") and need_id is not None:      # (what the principal picks out may be bought again)
             self.memory.bought.add(offer["offerId"], at)
         if status == "refunded":

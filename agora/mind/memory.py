@@ -80,6 +80,7 @@ class Memory:
         self.sent_back: dict[str, list[float]] = {}      # what went back (see shelf_mark) -> when, each time. And under "off:<producer>": when it had called off orders
         self.untried: dict[str, list[list[float]]] = {}  # a seller -> what this principal has of its goods, and has not had for long: [when it came, what it cost]
         self.no_at_once: dict[str, list[float]] = {}     # a seller -> when it last took back what it had agreed to, in that same moment (the last five times)
+        self.lost_to: dict[str, float] = {}      # a seller -> how much time went by, in pieces of less than an hour, until it called off what had been paid for
         # a need -> how often what was paid for it did not come and an hour had been lost; what was lost since the last time; when that was; and who had such things on offer
         # already when it happened first (but not whoever it was)
         self.let_down: dict[str, list] = {}
@@ -114,12 +115,16 @@ class Memory:
         order for a while, whatever it has on offer (longer every time, until it has delivered something): a maker that can make nothing would otherwise have the same request,
         and the money for it, for weeks, two days at a time. (That is what it costs: time. A shop of single pieces that has sold one to somebody who was quicker says so in the
         same second, and the next best is bought: that says nothing about the shop, and who came second three days running was not to buy there for weeks. Only whoever does
-        it five times in a day is not asked again on that day. The eighteenth verification.)"""
-        if lost_s < 3600.0:
+        it five times in a day is not asked again on that day. The eighteenth verification. And an hour is an hour in however many pieces, here as for the request.)"""
+        self.lost_to[producer] = lost = self.lost_to.pop(producer, 0.0) + max(0.0, lost_s)
+        while len(self.lost_to) > 1_000:
+            del self.lost_to[next(iter(self.lost_to))]
+        if lost < 3600.0:
             self.no_at_once[producer] = [*self.no_at_once.pop(producer, [])[-4:], clock.now() if at is None else at]
             while len(self.no_at_once) > 1_000:
                 del self.no_at_once[next(iter(self.no_at_once))]
             return
+        del self.lost_to[producer]
         c = self.producers[producer]
         c["called_off"] += 1
         c["goods_off"] += goods
@@ -129,6 +134,7 @@ class Memory:
     def delivered(self, producer: str) -> None:
         """Something of theirs has come and was kept: what they called off before that is forgotten."""
         self.producers[producer].update(called_off=0, goods_off=0)
+        self.lost_to.pop(producer, None)
         self.sent_back.pop(f"off:{producer}", None)
 
     def kept_of(self, producer: str, after_s: float) -> tuple[float, float]:
