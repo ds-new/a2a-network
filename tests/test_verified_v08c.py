@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 from test_hardening import cand, shop_of
 from test_made_to_order import Reads, to_order
-from test_made_when_it_is_paid import stranger
+from test_made_when_it_is_paid import ask, stranger
 from test_prosumer import RAW, goods, peer
 from test_tried_out_first import HOUR, asks, person
 from test_verified_v08a import jackets, on_disk
@@ -680,4 +680,19 @@ def test_what_is_due_first_is_on_the_page():
         assert len(making) > 20
         said = sellers_view(shop)["sold"]
         assert [o["readyAt"] for o in said if "readyAt" in o] == making == [o["readyAt"] for o in said[:len(making)]]
+    run(scenario)
+
+
+def test_nobody_buys_wool_in_three_goes_for_a_free_question():
+    """With no more than a cap on what is ordered at a time the maker bought forty-two pieces for forty jackets that nobody meant."""
+    async def scenario(w):
+        shop, short = jackets(w, wool=8), []
+        shop.on_shortage, shop.most_input = lambda ic, units: short.append((ic, units)), lambda ic: 20
+        await w.up()
+        for quantity, lacks in ((40, []), (29, []), (28, [(RAW, 20)]), (12, [(RAW, 4)]), (8, [])):
+            short.clear()
+            await shop.ingest([ask(stranger(f"nobody{quantity}"), text=f"a winter jacket, with a hood, in L, for {quantity}", quantity=quantity, max_price=60.0, hours=2.0)])
+            await shop.make_to_order()
+            assert short == lacks, quantity
+            clock.get_clock().advance(3 * HOUR)
     run(scenario)

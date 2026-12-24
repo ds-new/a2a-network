@@ -98,7 +98,8 @@ PRICE_SLACK = 1.25     # a proposal may be this far over the ceiling on the card
 PAY_WITHIN_S = 3600.0  # how long an order to pay is good for
 BANK_SAID_NO_S = 12 * 3600.0       # a bank has turned a payment down: so long as much is not tried again there (or until money comes back, or a new mandate)
 CAME_BACK = frozenset({"payment_refused", "never_paid", "fund_refused", "cancelled", "reclaimed", "refunded"})      # ends of an order after which the money is where it was
-# ... and ends of an attempt to buy after which nothing is ordered, and there is no use in trying the same again at once: the next best has its turn
+
+
 def round_step(x: float) -> float:
     """The next round number under it: 1, 1.25, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10, 12.5 ..."""
     x = max(x, 0.01)
@@ -106,7 +107,8 @@ def round_step(x: float) -> float:
     return max(0.01, round(step * max(s for s in (1, 1.25, 1.5, 2, 2.5, 3, 4, 5, 6, 8) if s * step <= x + 1e-9), 2))
 
 
-REFUSED_FOR_S = 3600.0       # an escrow that did not take an order is not the first choice for so long
+REFUSED_FOR_S = 3600.0       # an escrow that did not take an order is the last choice for so long
+# ends of an attempt to buy after which nothing is ordered, and there is no use in trying the same again at once: the next best has its turn
 NOTHING_CAME_OF_IT = frozenset({"rejected", "walked", "skipped", "failed", "escrow_refused", "payment_refused", "fund_refused", "cancelled", "cannot_pay"})
 SAID_BY_MODEL = tuple(r for r in REASONS if r not in ("need-match", "relevant", "rate-limit", "blocked"))   # what a model may hold against an offer (the rest is praise, or the code's to say)
 READ_AS = {FITS: "it is what the words ask for", OPEN: "it does not say all that is asked"}

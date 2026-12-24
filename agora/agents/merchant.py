@@ -188,6 +188,7 @@ class MerchantAgent(AgoraAgent):
         self.input_cost: dict[str, float] = {}     # what a unit of each input last cost
         self.min_batch = min_batch                 # smallest batch of goods worth making
         self.on_shortage: Callable[[str, int], None] | None = None   # (input category, units missing)
+        self.most_input: Callable[[str], float] = lambda input_cat: math.inf   # how many of an input may be ordered at a time
         self.advice: dict[tuple[str, str], dict] = {}   # (producer, category) -> {"score", "at"}: what we tested ourselves
         self.advise_min = 0.7                      # endorse only what we scored at least this
         self._endorsed: dict[str, str] = {}
@@ -1342,8 +1343,11 @@ class MerchantAgent(AgoraAgent):
                 todo.append(r)                   # (or what could be made, and not by then: that it is asked for is worth knowing, see ``_make_for_the_shelf``)
             elif self.could_make_for(r, inputs=False) and self.on_shortage is not None:
                 qty = int(r.get("quantity") or 1)      # it could be made, and what it is made from is not there: that is something to order (v0.7)
-                for ic, per in self.inputs_of(r["category"]).items():
-                    short[ic] = max(short.get(ic, 0), int(math.ceil(per * qty - self.stock[ic])))
+                lacks = {ic: int(math.ceil(per * qty - self.stock[ic])) for ic, per in self.inputs_of(r["category"]).items()}
+                if any(n > self.most_input(ic) for ic, n in lacks.items()):
+                    continue                     # (more than our principal lets us order at a time. Asking is free: nobody buys forty pieces of wool in three goes for that)
+                for ic, n in lacks.items():
+                    short[ic] = max(short.get(ic, 0), n)
         for ic, units in short.items():
             if units > 0:
                 self.on_shortage(ic, units)

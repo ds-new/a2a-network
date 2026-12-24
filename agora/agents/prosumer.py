@@ -87,6 +87,7 @@ class ProsumerAgent(AgoraAgent):
             self._adopt(face)
         if self.seller is not None:
             self.seller.on_shortage = self._on_shortage
+            self.seller.most_input = self._most_input
         if self.buyer is not None:
             self.buyer.on_purchase = self._on_purchase
             if self.seller is not None:
@@ -228,6 +229,9 @@ class ProsumerAgent(AgoraAgent):
             quantity=qty, purpose="input", ttl_s=cfg.get("ttl_s", 48 * 3600))
         self.metrics.inc("input_needs")
         return need
+
+    def _most_input(self, input_cat: str) -> float:
+        return 0 if self.buyer is None or input_cat not in self.inputs_cfg else self.buyer.most_at_once(self.inputs_cfg[input_cat].get("kind", PHYSICAL), input_cat)
 
     def _on_shortage(self, input_cat: str, units: int) -> None:
         self.metrics.inc("shortages")
