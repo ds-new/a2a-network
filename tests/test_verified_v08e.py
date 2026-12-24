@@ -187,6 +187,45 @@ def test_the_carrier_writes_down_why_and_nothing_else():
     run(scenario)
 
 
+@pytest.mark.parametrize("why, stars", [(NOT_WANTED, []), (NOT_AS_DESCRIBED, [1])])
+def test_nobody_writes_one_star_for_what_was_as_described(why, stars):
+    """She does not want it, and says so, and never brings the parcel to the post: the shop is paid, as it should be. Her agent gave it one star."""
+    async def scenario(w):
+        shop, alice = shop_of(w), person(w)
+        alice.principal.inspect, alice.confirm_within_s = (lambda offer: None), 100 * HOUR
+        w.carrier.confirm_return = lambda co: False
+        await w.up()
+        eid = (await alice.buy(cand(await shop.produce("coffee")), reservation=40))["escrowId"]
+        await alice.judge(eid, False, 1, why)
+        for _ in range(24 * 12):
+            clock.get_clock().advance(HOUR)
+            await shop.step()
+            await alice.step()
+        assert w.escrow.contracts[eid]["status"] == "released" and not alice.open_orders
+        assert [r["rating"] for _, r in alice.store.reviews.values()] == stars
+    run(scenario)
+
+
+# --------------------------------------------------------------------------- who is known enough
+
+
+def test_a_shop_with_a_few_customers_is_known_enough_for_what_it_sells():
+    """It asks 22 for what she would pay 40 for at most, and three have bought there. Two free names that had such things on offer too, and give the order back after an hour, kept
+    it from the order for three days."""
+    async def scenario(w):
+        shop, alice = shop_of(w), person(w)
+        await w.up()
+        need, offer = asks(alice, ttl_s=9 * DAY), cand(await shop.produce("coffee")).offer
+        sold = {"n": 0}
+        alice.store.merchant_stats = lambda did: {"buyers": sold["n"], "gmv": 22.0 * sold["n"]}
+        for times, enough in ((1, 1), (2, 3), (3, 9)):
+            alice.memory.was_let_down(need.need_id, "somebody", HOUR)
+            for n in (enough - 1, enough):
+                sold["n"] = n
+                assert alice.no_use(need, offer) == (n < enough), (times, n)
+    run(scenario)
+
+
 # --------------------------------------------------------------------------- small ones
 
 

@@ -1224,7 +1224,7 @@ class ConsumerAgent(AgoraAgent):
     def no_use(self, need, offer: dict) -> bool:
         """It is what was asked for, and is not to be ordered for this request all the same: it has just been tried and came to nothing; or too few know its seller, and others
         have taken the money for this request before and not brought anything, when time had been lost. For a day after the first time it goes to somebody whom others have paid
-        as much as this may cost, or who had such things on offer before that; for three days after the second to somebody who has been paid three times as much, then for
+        about as much as this costs, or who had such things on offer before that; for three days after the second to somebody who has been paid three times as much, then for
         nine days nine times, and so on (and for not more than half of the time that is left for it). If there is nobody like that, anybody will do again: see ``buy_best``. (A name costs nothing, and the clock of a
         request stands still while it is waited for: under a new name each time a rival could keep it from being met for months, with goods to be made, or with goods that are
         said to be there and never come. And if three names that take the order and give it back in the same second were enough to rule out whoever this principal does not
@@ -1236,12 +1236,14 @@ class ConsumerAgent(AgoraAgent):
             and not self._known_enough(offer["producer"], need)
 
     def _known_enough(self, producer: str, need) -> bool:
-        """To get the order for a request that has been let down before. (What others have paid them, as the escrows we trust have it, is what counts, and not how many they
-        were: eighty friends who buy something for a cent cost less than a dollar, and with that a request was held for a fortnight: the nineteenth verification.)"""
+        """To get the order for a request that has been let down before. What others have paid them, as the escrows we trust have it, is what counts, and not how many they were:
+        eighty friends who buy something for a cent cost less than a dollar, and with that a request was held for a fortnight (the nineteenth verification). It is held
+        against half of what the request may cost at most, which is what such things go for, more or less; not against what they ask, which who never delivers can
+        put as low as they like. (A history can be bought all the same. It costs the escrow's fee: some dollars for every week in which a request is held.)"""
         n, _, _, there = self.memory.let_down.get(need.need_id, (0, 0.0, 0.0, ()))
         kept = sum(self.memory.kept_of(producer, self.trial_s)) if need.kind == PHYSICAL else (self.memory.producers.get(producer) or {}).get("bought_ok")
         return n == 0 or n == 1 and producer in there or bool(kept) \
-            or self.store.merchant_stats(producer)["gmv"] >= max(1.0, need.max_price * need.quantity) * 3 ** min(n - 1, 20)
+            or self.store.merchant_stats(producer)["gmv"] >= max(1.0, 0.5 * need.max_price * need.quantity) * 3 ** min(n - 1, 20)
 
     def _came_to_nothing(self, c: Candidate, need, out: dict) -> None:
         """It was to be bought, and nothing came of it, for whatever reason: that offer does not stand in the way of others any more (see ``Memory.came_to_nothing``).
@@ -2519,7 +2521,7 @@ class ConsumerAgent(AgoraAgent):
             status = "completed" if good else "dispute_rejected"
         else:
             good, rating, status = False, 1, "refunded"
-        rating, unwanted = rating if good else 1, not_wanted(st) or status == "refunded" and self._why_back(o) == NOT_WANTED      # (nobody knows better than we do)
+        rating, unwanted = rating if good else 1, not_wanted(st) or self._why_back(o) == NOT_WANTED      # (nobody knows better than we do; also if the parcel never came back)
         await self.ingest([got["settlement"]] if unwanted else [got["settlement"], make_review(self.key, settlement_token=got["settlement"], rating=rating)])
         if good and hasattr(self.principal, "kept") and not o.get("kept"):
             self.principal.kept(c.offer, o["amount"])
