@@ -427,7 +427,8 @@ def test_answers_brought_to_the_queue_are_kept_and_an_experiment_can_be_run_agai
         return rows, relay.stats["answered"]
     rows, n = asyncio.run(first())
     assert words.score(rows)["as_it_should_be"] == 1.0
-    lines = [json.loads(line) for line in (tmp_path / "said.jsonl").read_text().splitlines()]
+    prompt, *lines = [json.loads(line) for line in (tmp_path / "said.jsonl").read_text().splitlines()]
+    assert prompt["system"].startswith("You read for the agent of a person") and all(x["prompt"] == prompt["prompt"] for x in lines)      # what it was told to be is there, once
     assert len(lines) == n == 12 and {x["by"] for x in lines} <= {"w1", "w2"} and all(x["model"] == "m" and x["asked"] and x["text"] for x in lines)
 
     async def again():
@@ -454,6 +455,48 @@ def test_an_answer_in_another_format_is_handed_back(tmp_path):
         rows = await asking
         assert rows[0]["bought"] is None
     asyncio.run(scenario())
+
+
+def test_who_leaves_gives_back_what_he_holds_and_a_conversation_that_goes_on_says_which(tmp_path):
+    """Two things a week with workers showed. One of them took eight questions with his last answers and left: everybody waited ten minutes for him.
+    And of a conversation that went on only the new turn was printed: "SKILL_RESULT ...", the same in several of his conversations, and no word on which."""
+    from agora.sim.relay import show  # noqa: PLC0415
+
+    async def scenario():
+        relay = Relay()
+        asking = asyncio.create_task(words.run(2, seed=3, client=relay.client()))
+        await asyncio.sleep(0.05)
+        from httpx import ASGITransport, AsyncClient  # noqa: PLC0415
+        async with AsyncClient(transport=ASGITransport(app=relay.app), base_url="http://relay") as http:
+            async def post(who, **kw):
+                return (await http.post("/work", json={"as": who, **kw})).json()
+            mine = [str(q["n"]) for q in (await post("w", most=1))["questions"]]
+            held = [str(q["n"]) for q in (await post("w", most=1))["questions"]]                        # (the one he had, again, and no second one: he has not answered)
+            assert len(mine) == 1 and held == mine and (await post("other"))["questions"] != []
+            relay2 = Relay()
+            asking2 = asyncio.create_task(words.run(2, seed=3, client=relay2.client()))
+            await asyncio.sleep(0.05)
+        async with AsyncClient(transport=ASGITransport(app=relay2.app), base_url="http://relay") as http:
+            async def post2(who, **kw):
+                return (await http.post("/work", json={"as": who, **kw})).json()
+            both = [str(q["n"]) for q in (await post2("w"))["questions"]]
+            assert len(both) == 2 and (await post2("other"))["questions"] == []                        # he holds them
+            d = await post2("w", answers={both[0]: {"requests": [], "steers": []}}, most=0)              # ... answers one, and leaves
+            assert d["questions"] == [] and d["open"] == 1 and "w" not in relay2.heard
+            got = (await post2("other"))["questions"]
+            assert [str(q["n"]) for q in got] == [both[1]]                                             # the other one is there for somebody else at once
+            await post2("other", answers={both[1]: {"requests": [], "steers": []}})
+        assert len(await asking2) == 2
+        asking.cancel()
+    asyncio.run(scenario())
+    seen: dict = {}
+    first = {"system": "S", "schema": None, "messages": [{"role": "user", "content": "what is on offer"}]}
+    text = show([("8301-7", first), ("8301-8", {**first, "messages": [{"role": "user", "content": "something else on offer"}]})], seen)
+    assert "QUESTION 8301-7 (system prompt" in text and "goes on" not in text
+    later = [("8301-31", {**first, "messages": [*first["messages"], {"role": "assistant", "content": "{}"}, {"role": "user", "content": "SKILL_RESULT {}"}]})]
+    text = show(later, seen)
+    assert "##### QUESTION 8301-31 (system prompt S-" in text and "goes on from QUESTION 8301-7: its conversation, and now)" in text and "what is on offer" not in text
+    assert "goes on from QUESTION 8301-31" in show([("8301-40", {**first, "messages": [*later[0][1]["messages"], {"role": "assistant", "content": "{}"}, {"role": "user", "content": "SKILL_RESULT 2"}]})], seen)
 
 
 def test_the_command_that_brings_answers_says_when_nobody_asks(capsys, tmp_path):

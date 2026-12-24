@@ -12,6 +12,7 @@ Whoever brings them (a program, a person, or an agent with that model behind it)
 
     python -m agora.sim.relay --ports 8111 8112 --as w1                          # prints the next questions
     python -m agora.sim.relay --ports 8111 8112 --as w1 --answers answers.json   # hands in {"8111-7": {...}, ...}, prints the next
+    python -m agora.sim.relay --ports 8111 8112 --as w1 --answers answers.json --last    # ... and takes no more
 """
 
 from __future__ import annotations
@@ -58,8 +59,8 @@ class Relay:
     """``wait``: a question nobody has answered yet waits for its answer. Otherwise it is turned away for now, which leaves the agent to
     its rules, and kept in ``open``: ``answered()`` waits until somebody has seen to all of them, and then the same can be run again."""
 
-    def __init__(self, path: Path | None = None, *, wait: bool = True):
-        self.path, self.wait = path, wait
+    def __init__(self, path: Path | None = None, *, wait: bool = True, gone_after: float = GONE_AFTER_S):
+        self.path, self.wait, self.gone_after = path, wait, gone_after
         self.known: dict[str, str] = {}
         self.open: dict[int, Question] = {}
         self.queue: list[Question] = []            # asked, and not told the answer yet: in the order of asking
@@ -67,10 +68,14 @@ class Relay:
         self.stats: Counter = Counter()
         self._n, self._releasing, self._news, self._server = 0, None, asyncio.Event(), None
         self.owner: dict[str, str] = {}            # a conversation goes on with the one it began with
+        self._prompts: set[str] = set()            # the system prompts that are in the file already
         if path is not None and path.exists():
             for line in path.read_text(encoding="utf-8").splitlines():
                 rec = json.loads(line)
-                self.known[rec["key"]] = rec["text"]
+                if "key" in rec:
+                    self.known[rec["key"]] = rec["text"]
+                else:
+                    self._prompts.add(rec["prompt"])
         self.api = MessagesAPI(self.answer)
         self.app = Starlette(routes=[*self.api.app.routes, Route("/work", self.work, methods=["POST"])])
 
@@ -120,10 +125,12 @@ class Relay:
 
     # ------------------------------------------------------------ those who bring the answers
     async def work(self, request: Request) -> JSONResponse:
-        """{"as": name, "model": what it is, "answers": {n: object}, "most": 8, "chars": 18000} -> {"wrong": {n: why}, "questions": [...]}"""
+        """{"as": name, "model": what it is, "answers": {n: object}, "most": 8, "chars": 18000} -> {"wrong": {n: why}, "questions": [...]}
+        ``most`` 0: this is the last that is heard of him. What he holds and has not answered, and the conversations he began, are for the others."""
         d = await request.json()
         who, now = str(d.get("as") or "?"), time.monotonic()
         self.heard[who] = now
+        leaves = int(d.get("most", 8)) <= 0
         wrong = {}
         for n, said in (d.get("answers") or {}).items():
             q = self.open.get(int(n))
@@ -137,11 +144,17 @@ class Relay:
                     wrong[n] = why
                     continue
             self._take(q, json.dumps(said, ensure_ascii=False), who, str(d.get("model") or ""))
+        if leaves:
+            for q in self.open.values():
+                q.by = None if q.by == who else q.by
+            self.owner = {talk: w for talk, w in self.owner.items() if w != who}
+            del self.heard[who]
+            return JSONResponse({"wrong": wrong, "questions": [], "open": len(self.open)})
         given, size = [], 0
         for q in self.open.values():
             talk = key_of(Ask("", q.ask.system, q.ask.messages[:1], None, None, 0))
             other = q.by or self.owner.get(talk)
-            if other not in (None, who) and now - self.heard.get(other, 0.0) < GONE_AFTER_S:
+            if other not in (None, who) and now - self.heard.get(other, 0.0) < self.gone_after:
                 continue
             n = sum(len(m["content"]) for m in q.ask.messages)
             if str(q.n) in wrong or len(given) >= int(d.get("most", 8)) or (given and size + n > int(d.get("chars", 18_000))):
@@ -158,10 +171,14 @@ class Relay:
             same.text = text
         self.stats["answered"] += 1
         if self.path is not None:
+            name = "S-" + hashlib.sha256(q.ask.system.encode()).hexdigest()[:4]       # (as the worker saw it named)
             with open(self.path, "a", encoding="utf-8") as f:
+                if name not in self._prompts:      # what the model was told to be, once: without it nobody can tell what an answer answers
+                    self._prompts.add(name)
+                    f.write(json.dumps({"prompt": name, "system": q.ask.system}, ensure_ascii=False) + "\n")
                 f.write(json.dumps({"key": q.key, "by": who, "model": model, "seconds": round(time.monotonic() - q.since, 1),
                                     "chars": [len(q.ask.system), sum(len(m["content"]) for m in q.ask.messages), len(text)],
-                                    "asked": q.ask.messages, "text": text}, ensure_ascii=False) + "\n")
+                                    "prompt": name, "asked": q.ask.messages, "text": text}, ensure_ascii=False) + "\n")
         self._news.set()
 
     async def serve(self, port: int) -> None:
@@ -190,7 +207,8 @@ async def quiet() -> None:
 
 
 def show(questions: list[tuple[str, dict]], seen: dict[str, str]) -> str:
-    """The batch as a text. A system prompt or a format that this worker has had before is only named."""
+    """The batch as a text. A system prompt or a format that this worker has had before is only named, and of a conversation that goes on only what
+    is new is printed, with the name of the question it goes on from: several of his conversations can look the same at that point."""
     def name(kind: str, text: str) -> tuple[str, bool]:
         h = kind + hashlib.sha256(text.encode()).hexdigest()[:4]
         new = h not in seen
@@ -206,8 +224,9 @@ def show(questions: list[tuple[str, dict]], seen: dict[str, str]) -> str:
             out.append(f"##### JSON SCHEMA {f} (the answer must have this format)\n{form}")
         talk = "talk " + hashlib.sha256((q["system"] + q["messages"][0]["content"]).encode()).hexdigest()[:12]
         had = int(seen.get(talk, 0)) if int(seen.get(talk, 0)) < len(q["messages"]) else 0
-        msgs, seen[talk] = q["messages"][had:], str(len(q["messages"]))
-        out.append(f"##### QUESTION {qid} (system prompt {s}, schema {f}{', goes on from what you were asked before' if had else ''})\n"
+        before = seen.get("at " + talk, "what you were asked before") if had else ""
+        msgs, seen[talk], seen["at " + talk] = q["messages"][had:], str(len(q["messages"])), f"QUESTION {qid}"
+        out.append(f"##### QUESTION {qid} (system prompt {s}, schema {f}{f', goes on from {before}: its conversation, and now' if had else ''})\n"
                    + "\n".join(f"[{m['role']}] {m['content']}" for m in msgs))
     return "\n\n".join(out)
 
@@ -222,6 +241,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--most", type=int, default=8)
     ap.add_argument("--chars", type=int, default=18_000)
     ap.add_argument("--wait", type=float, default=540.0, help="seconds to wait for questions")
+    ap.add_argument("--last", action="store_true", help="hand the answers in and take no more questions (who takes some and leaves keeps the others waiting for them)")
     args = ap.parse_args(argv)
     state = args.state or Path(f"relay-{args.who}.json")
     seen = json.loads(state.read_text()) if state.exists() else {}
@@ -231,6 +251,16 @@ def main(argv: list[str] | None = None) -> int:
         said.setdefault(port, {})[n] = a
     until, alive = time.monotonic() + args.wait, True
     got: list[tuple[str, dict]] = []
+    if args.last:
+        for port in args.ports:
+            try:
+                r = httpx.post(f"http://127.0.0.1:{port}/work", timeout=60, trust_env=False, json={"as": args.who, "model": args.model, "answers": said.pop(str(port), {}), "most": 0}).json()
+            except httpx.HTTPError:
+                continue
+            for n, why in r["wrong"].items():
+                print(f"!!!!! {port}-{n} was not taken: {why}. It stays open for somebody else.")
+        print("HANDED IN. No more questions for you.")
+        return 0
     while alive and not got:
         alive = False
         for port in args.ports:
