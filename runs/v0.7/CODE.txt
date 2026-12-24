@@ -45,5 +45,12 @@ How a run is made again (OUT is a new folder):
                          order1/order0: --to-order 1 or nothing; half: --to-order 0.5; guess: --to-order 1 --at-a-guess-too)
   week-reads            python scripts/live_runs.py week OUT --answers runs/v0.7/week-reads/answers.jsonl --seed 41 --share 0.25 --to-order 1 --say-why 1
   week-decides          python scripts/live_runs.py week OUT --answers runs/v0.7/week-decides/answers.jsonl --seed 41 --share 0.25 --decides --to-order 1 --say-why 1
-  the tables            python scripts/results_v07.py runs/v0.7
+  the tables            python scripts/results_v07.py runs/v0.7 zh   (and "en" for RESULTS.en.md: one language a run)
+  localnet.txt          python -m agora.sim.mock_llm --port 8455 &    (the stand-in: no model behind it)
+                        AGORA_LLM_BASE_URL=http://127.0.0.1:8455 ANTHROPIC_API_KEY=none python -m agora.node.localnet --to-order --dir OUT
+                        (with a real key and no AGORA_LLM_BASE_URL a real model answers; the ticks and the wall seconds differ from run to run,
+                         because these processes run on the clock of this machine)
+
+After the fifteenth verification's fixes the demo was run once more, from a clean clone of the delivered bundle: the same fourteen processes,
+all exit codes 0, nine escrows released, the books balanced to the cent, and both things made to order sold and paid out.
 
