@@ -160,7 +160,7 @@ class AgoraAgent:
         self.peers: dict[str, Peer] = {}
         self.max_peers = 60                       # peers kept, beyond the pinned ones
         self.hints: OrderedDict[str, frozenset | None] = OrderedDict()   # base URL -> topics, of agents heard of
-        self.nobody_there: OrderedDict[str, float] = OrderedDict()       # base URL -> when nobody sensible answered there
+        self.nobody_there: OrderedDict[str, tuple[float, int]] = OrderedDict()       # base URL -> when nobody sensible answered there last, and how often by now
         self.known_topics: OrderedDict[str, None] = OrderedDict()        # topics heard of (to explore, and to hide among)
         self.carry: set[str] | None | str = "auto"   # topics to carry: worked out from what the agent does, or set by hand
         self.max_peers_per_host: int | None = None   # a node on the open network sets this: many names, one machine ...
@@ -441,8 +441,10 @@ class AgoraAgent:
                 raise ValueError("the card is not where the agent is")       # (else forty agents of one machine can have forty addresses)
         except Exception as exc:  # noqa: BLE001  not reachable, not signed, or not a card
             log.debug("discover %s failed: %s", base_url, exc)
-            self.nobody_there[base_url] = clock.now()      # not tried again for a while, nor passed on: else an address
-            while len(self.nobody_there) > MAX_HINTS:      # where nobody is would go round among the agents for ever
+            # not tried again for a while, nor passed on: else an address where nobody is would go round among the agents for ever. (For ten seconds, then a minute, six, and so
+            # on up to six hours. Until v0.8 it was six hours at once: who was heard of in the second in which its node was being started did not exist for the rest of the day)
+            self.nobody_there[base_url] = (clock.now(), self.nobody_there.pop(base_url, (0.0, 0))[1] + 1)
+            while len(self.nobody_there) > MAX_HINTS:
                 self.nobody_there.popitem(last=False)
             return None
         peer = Peer(did, base_url, url, list(roles), card["name"], topics=said, pinned=pinned, machine=machine_at(address) if address else _host(base_url))
@@ -562,7 +564,7 @@ class AgoraAgent:
             i = {"base": i, "topics": []} if isinstance(i, str) else i if isinstance(i, dict) else {}
             base = i.get("base")
             if (not isinstance(base, str) or len(base) > 500 or base == self.base_url or base in have
-                    or clock.now() - self.nobody_there.get(base, float("-inf")) < 6 * 3600.0):
+                    or self._nobody_there_yet(base)):
                 continue
             topics, _ = read_want(i)
             self.hints.pop(base, None)
@@ -571,6 +573,10 @@ class AgoraAgent:
                 self._hear_of_topic(t)
         while len(self.hints) > MAX_HINTS:
             self.hints.popitem(last=False)
+
+    def _nobody_there_yet(self, base: str) -> bool:
+        at, times = self.nobody_there.get(base, (0.0, 0))
+        return times > 0 and 0 <= clock.now() - at < min(6 * 3600.0, 10.0 * 6 ** (times - 1))
 
     def _hear_of_topic(self, t: str) -> None:
         if t not in self.known_topics and not t.startswith("labels:"):

@@ -640,3 +640,24 @@ def test_a_free_request_for_forty_does_not_leave_the_house_without_wool():
         out = await buy.buy(cand(farm.offer_of_sku[next(iter(farm.offer_of_sku))][0]), reservation=20.0, quantity=most + 1)
         assert out["status"] == "skipped" and farm.did not in buy.memory.no_at_once
     run(scenario)
+
+
+def test_who_was_heard_of_a_moment_before_its_node_was_up_is_tried_again_soon():
+    """(Found on the way: once in twenty times a network that was started all at once had two who did not find each other, on a machine with other things to do.) Nobody answered
+    at that address the first time, and then it was not tried again for six hours, whoever spoke of it."""
+    async def scenario(w):
+        shop, alice = shop_of(w), buyer(w)
+        w.net.register(alice.base_url, alice.app)
+        tried = 0
+        for i in range(60):
+            alice.hear_of([{"base": shop.base_url, "topics": ["coffee"]}])
+            if shop.base_url in alice.hints:
+                tried += 1
+                assert await alice.discover(shop.base_url) is None
+            clock.get_clock().advance(10.0)
+        assert tried == 4                                   # at once, after ten seconds, after another minute and after six; the next time is half an hour later
+        w.net.register(shop.base_url, shop.app)
+        clock.get_clock().advance(2160.0)
+        alice.hear_of([{"base": shop.base_url, "topics": ["coffee"]}])
+        assert (await alice.discover(shop.base_url)).did == shop.did
+    run(scenario)
