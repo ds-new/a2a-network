@@ -2117,7 +2117,7 @@ class ConsumerAgent(AgoraAgent):
             return {**base, "status": "service_away", "service": escrow.did}
         if opened is None:
             await self._walk(neg)
-            if not self.as_before and len(self.escrows) > 1:       # another one is asked for the next hour, and this one what its terms are now
+            if not self.as_before:       # another one is asked first for the next hour, if there is one; and this one what its terms are now
                 self._refused_at[escrow.did] = clock.now()
                 self.goes_by.pop(escrow.did, None)
                 self._asked_terms.pop(escrow.did, None)

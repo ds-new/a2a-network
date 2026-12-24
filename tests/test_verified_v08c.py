@@ -8,14 +8,14 @@ import pytest
 from test_hardening import cand, shop_of
 from test_made_to_order import Reads, to_order
 from test_made_when_it_is_paid import stranger
-from test_prosumer import RAW, goods
+from test_prosumer import RAW, goods, peer
 from test_tried_out_first import HOUR, asks, person
 from test_verified_v08a import jackets, on_disk
 from test_verified_v08b import no_room_on_the_disk
 from test_what_can_be_paid import DAY, buyer, everybody, run, two_of_each
 
 from agora import clock
-from agora.agents.infra import EscrowAgent
+from agora.agents.infra import EscrowAgent, LogisticsAgent
 from agora.agents.merchant import Listing, NotWritten
 from agora.node import store as st
 from agora.protocol.records import NOT_AS_DESCRIBED, NOT_WANTED, sign_instruction
@@ -591,4 +591,25 @@ def test_who_cannot_make_it_hears_who_else_has_ordered_the_very_same_thing():
         assert shop.ordered_as_well(first) == [second] and shop.ordered_as_well(second) == [first]
         await shop.cannot_make(first)
         assert shop.ordered_as_well(second) == []
+    run(scenario)
+
+
+def test_the_only_escrow_is_asked_for_its_terms_again_when_it_turns_an_order_down():
+    """It takes the word of another carrier now, one that she has as well: thirty orders turned down, until her node was started again."""
+    async def scenario(w):
+        carrier2 = LogisticsAgent("carrier-2", port=next(w.port), **w.kw)
+        w.agents.append(carrier2)
+        both = [peer(w.carrier), peer(carrier2)]
+        shop, alice = shop_of(w), buyer(w, logistics=both)
+        shop.carriers = {p.did: p for p in both}
+        alice.profile.browse = False
+        await w.up()
+        await alice.learn_terms()
+        w.escrow.carriers = {carrier2.did}
+        need = alice.profile.add_need(text="coffee item", kind=PHYSICAL, category="coffee", max_price=40.0, ttl_s=2 * DAY)
+        await alice.ingest([await shop.produce("coffee")])
+        for _ in range(3):
+            await alice.step()
+            clock.get_clock().advance(601.0)
+        assert need.status == "satisfied"
     run(scenario)
