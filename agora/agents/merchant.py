@@ -125,6 +125,10 @@ class Listing:
 
 
 MAX_ROUNDS = 20        # quotes in one negotiation
+class NotWritten(OSError):
+    """What was to be done could not be written down (the disk is full, say), and has not been done."""
+
+
 BEGUN = ""             # (``produce``: it has been begun, and there is nothing to offer yet)
 
 
@@ -392,9 +396,8 @@ class MerchantAgent(AgoraAgent):
             if lst.to_order and self.shows and not lst.made_already and not self._ordered_lately(sku):
                 continue              # (it has had its week in the window, and nobody wanted it: it makes room for something else)
             if lst.kind == PHYSICAL and self.can_be_had(lst) >= lst.min_quantity and p["expiresAt"] < now + before_s:
-                if not self._there_at_once(lst) and lst.to_order:      # how many of it could be made now: what its inputs allow, as the offer says
-                    lst.inventory = self.can_be_had(lst)
-                await self.publish(lst)
+                # (made to order: how many of it could be made now is what its inputs allow, as the offer says)
+                await self._publish_as(lst, **(self._at_once(lst) or ({"inventory": self.can_be_had(lst)} if lst.to_order else {})))
                 renewed += 1
         self.metrics.inc("offers_renewed", renewed)
         return renewed
@@ -408,21 +411,19 @@ class MerchantAgent(AgoraAgent):
 
     def _goes_by_orders(self, category: str) -> bool:
         """Is what it makes in this category made to order, and nothing else (no list of things that it makes by the batch)?"""
-        return bool(self.shows) and self.follows_sales and self.makes_to_order(category) and not self.makes.get(category)
+        return self.follows_sales and self.makes_to_order(category) and not self.makes.get(category)
 
     def _ordered_lately(self, sku: str) -> int:
         """How many of an article were ordered in the last ``stock_days`` (and did not come back)."""
         since = clock.now() - self.stock_days * 86400.0
         return sum(o["qty"] for o in self._orders.values() if o.get("sku") == sku and o.get("at", 0.0) > since and not o.get("back"))
 
-    def _there_at_once(self, lst: Listing) -> bool:
+    def _at_once(self, lst: Listing) -> dict:
         """One that was made to order, and came back: it lies on the shelf, and is an offer like any other from there: to be had at once, and by who cannot wait. (When it
-        is sold it is made to order again: ``keep_offers_true``.)"""
+        is sold it is made to order again: ``keep_offers_true``.) What is to be changed about it."""
         if not self.says_what_is_gone or not lst.to_order or lst.made_already < max(1, lst.min_quantity):
-            return False
-        lst.to_order, lst.lead_days, lst.inventory, lst.made_already = False, 0, lst.made_already, 0
-        self.metrics.inc("there_at_once")
-        return True
+            return {}
+        return {"to_order": False, "lead_days": 0, "inventory": lst.made_already, "made_already": 0}
 
     async def keep_offers_true(self, only: str | None = None) -> int:
         """An offer is good for a week, and what it offers can be sold in an hour. Until v0.8 it went on being offered, by everybody who had heard of it: in a
@@ -434,35 +435,32 @@ class MerchantAgent(AgoraAgent):
             lst, p = self.listings[sku], self.offer_of_sku[sku][1]
             if lst.kind != PHYSICAL or p["expiresAt"] < now or not self.says_what_is_gone:
                 continue
-            if self._there_at_once(lst):
-                await self.publish(lst)
-                changed += 1
-                continue
             gone, said = self.can_be_had(lst) < lst.min_quantity, p["inventory"] < p.get("minQuantity", 1)
-            if lst.inventory < lst.min_quantity and self.makes_to_order(lst.category) and sku in self.recipes and lst.least is None and self.makeable_units(lst.category, 1):
-                lst.to_order, lst.inventory, lst.made_already = True, self.min_batch, 0
-                lst.lead_days = int(self.capabilities[lst.category].get("lead_days", 3))
-                lst.cost, lst.list_price = self.unit_cost(lst.category, alone=True), self.asked_for_one(lst.category)
-                self.metrics.inc("offered_again_to_order")
-            elif gone == said:
-                continue
-            else:
-                self.metrics.inc("said_to_be_gone" if gone else "there_again")
-            await self.publish(lst)
+            new, what = self._at_once(lst), "there_at_once"
+            if not new and lst.inventory < lst.min_quantity and self.makes_to_order(lst.category) and sku in self.recipes and lst.least is None and self.makeable_units(lst.category, 1) \
+                    and len(self._on_show(lst.category, now) - {self.recipes[sku]}) < self.shows:
+                new, what = {"to_order": True, "inventory": self.min_batch, "made_already": 0, "lead_days": int(self.capabilities[lst.category].get("lead_days", 3)),
+                             "cost": self.unit_cost(lst.category, alone=True), "list_price": self.asked_for_one(lst.category)}, "offered_again_to_order"
+            elif not new:
+                if gone == said:
+                    continue
+                what = "said_to_be_gone" if gone else "there_again"
+            await self._publish_as(lst, **new)
+            self.metrics.inc(what)
             changed += 1
         return changed
 
     async def dress_the_window(self) -> int:
-        """Whoever makes to order has nothing on the shelf, and a card that says so in one line. What can be made is shown by a few things that could be
-        ordered (v0.8): what others have asked for lately, or else whatever comes next. It has cost nothing until somebody orders it."""
+        """Whoever makes to order can have nothing on the shelf, and a card that says so in one line. What can be made is shown by a few things that could be
+        ordered (v0.8): what others have asked for lately, or else whatever comes next. It has cost nothing until somebody orders it. But it takes up somebody's
+        attention, and is worth less to them than what is there: so it fills the window up, to ``shows`` different things with what is on the shelf, and no more. (With
+        three of them next to a full shelf people bought a sixth less of everything else.)"""
         shown, now = 0, clock.now()
         for cat in sorted(c for c in self.lines if self.makes_to_order(c)) if self.shows else ():
             if not self.makeable_units(cat, 1):
                 continue                         # (nothing to make it from: what is on show says so, and there is no use in showing more of what is not to be had)
-            # (what is on show, whether or not it can be made just now: one has not run out because there is no wool today)
-            on_show = [sku for sku, (_, p) in self.offer_of_sku.items() if p["category"] == cat and p["expiresAt"] >= now and self.listings[sku].to_order and sku in self.recipes]
-            there = {self.recipes[sku] for sku in on_show}
-            for _ in range(self.shows - len(on_show)):
+            there = self._on_show(cat, now)
+            for _ in range(self.shows - len(there)):
                 if (recipe := self._something_else(cat, there)) is None:
                     break                        # (all that there is, or nearly)
                 if await self.produce(cat, units=self.min_batch, wish={"line": self.lines[cat][recipe[1]], "choice": list(recipe[2])}) is None:
@@ -472,12 +470,18 @@ class MerchantAgent(AgoraAgent):
         self.metrics.inc("shown_to_order", shown)
         return shown
 
+    def _on_show(self, category: str, now: float) -> set:
+        """The different things of a category that are on offer: from the shelf, or to order. (Whether or not they can be made just now: one has not run out because there
+        is no wool today. What is not from a line of ours counts by its number.)"""
+        return {self.recipes.get(sku, sku) for sku, (_, p) in self.offer_of_sku.items() if p["category"] == category and p["expiresAt"] >= now and p["kind"] == PHYSICAL
+                and ((lst := self.listings[sku]).to_order and sku in self.recipes or lst.made_yet() >= max(1, lst.min_quantity))}
+
     def _something_to_make(self, category: str, there: set) -> tuple:
         """One thing of all that could be made in this category: what was ordered or asked for most of late, if it is not ``there``, or else any."""
         lines = self.lines[category]
         asked = [r for r in self.in_demand if r[0] == category and r not in there and self.in_words(r) is not None and self.still_makes(r)]
         if asked:                                # (what was paid for comes before what was only asked for: asking costs nothing)
-            return max(asked, key=lambda r: (sum(n for _, n in self.in_demand[r]), len(self.in_demand[r])))
+            return max(asked, key=lambda r: (sum(n > 0 for _, n in self.in_demand[r]), len(self.in_demand[r])))
         k = self.rng.randrange(len(lines))
         return category, k, tuple(self.rng.randrange(len(group)) for group in lines[k]["choices"])
 
@@ -502,9 +506,10 @@ class MerchantAgent(AgoraAgent):
         return self.not_made.get(self.in_words(recipe) or (), 0.0) <= clock.now()
 
     def _sold_from_the_shelf(self, category: str) -> int:
-        """Units that somebody took from the shelf in the last ``stock_days``, and not what was made for them."""
+        """Units that somebody took from the shelf in the last ``stock_days``, and not what was made for them. (Nor what our principal has put on offer by hand, as in ``sales_per_day``.)"""
         since = clock.now() - self.stock_days * 86400.0
-        return sum(o["qty"] - int(o.get("made", 0)) for o in self._orders.values() if o.get("category") == category and o.get("at", 0.0) > since and not o.get("back"))
+        return sum(o["qty"] - int(o.get("made", 0)) for o in self._orders.values() if o.get("category") == category and o.get("at", 0.0) > since and not o.get("back")
+                   and not self._by_hand(o))
 
     def takes_days(self, category: str) -> float:
         """How long it takes until something that is begun for the shelf is there."""
@@ -519,16 +524,16 @@ class MerchantAgent(AgoraAgent):
     async def _make_for_the_shelf(self, category: str, at_once: bool = False) -> str | None:
         """What a maker to order keeps on its shelf (v0.8), for those who cannot wait and those who are only looking. What people ask for differs, so one piece each of
         five things is as good a shelf as five of one thing is a bad one, though a piece costs more to make alone (``by_the_piece``). First what was ordered lately, or
-        asked for sooner than it could be made, then whatever has not been there; and a batch of what as many have paid for. (What is only asked for says which thing is made next
-        and not how many: asking costs nothing, and forty pieces do.) (the last offer; None if nothing could be made)"""
+        asked for sooner than it could be made, then whatever has not been there; and a batch of what so many have paid for, if the shelf has room for one. (What is only asked for
+        says which thing is made next and not how many: asking costs nothing, and forty pieces do.) (the last offer; None if nothing could be made)"""
         n, last = max(1, self.wanted_units(category) - self.unsold_units(category) - self.coming_units(category)), None
         there = {b["recipe"] for b in self.workshop.values()} | {self.recipes.get(self.sku_of_offer[p["offerId"]]) for _, p in self.active_offer_tokens() if p["category"] == category and not self.listings[self.sku_of_offer[p["offerId"]]].to_order}
         while n > 0:
             recipe = self._something_else(category, there)
             if recipe is None:
                 break
-            often = sum(units for _, units in self.in_demand.get(recipe, ()))
-            units = min(self.max_batch, max(self.min_batch, often)) if often >= self.min_batch or not self.by_the_piece else 1
+            often = sum(units > 0 for _, units in self.in_demand.get(recipe, ()))            # (by how many: somebody who has ordered thirty has them)
+            units = min(self.max_batch, max(self.min_batch, min(often, n))) if min(often, n) >= self.min_batch or not self.by_the_piece else 1
             token = await self._put_on_the_shelf(recipe, units, at_once)
             if token is None:
                 break
@@ -544,17 +549,18 @@ class MerchantAgent(AgoraAgent):
             return await self.produce(category, units=units, wish={"line": self.lines[category][line], "choice": list(choice), "shelf": True}, at_once=at_once)
         lst = replace(self.listings[sku], to_order=False, lead_days=0, inventory=units, made_already=0,
                       list_price=self.price_for(category) if units >= self.min_batch else self.asked_for_one(category))
-        if not self._take_inputs(lst):
-            return None
-        self._count_batch(lst)
-        return await self._there_now(lst) if at_once or not self.takes_days(category) else self._begin(lst)
+        with self._drawn():
+            if not self._take_inputs(lst):
+                return None
+            self._count_batch(lst)
+            return await self._there_now(lst) if at_once or not self.takes_days(category) else self._begin(lst)
 
     def _begin(self, lst: Listing) -> str:
         """A batch for the shelf is begun: what it is made of is drawn now, and it is on offer when it is ready. (In a node its principal finds it on the page, and says when that is, or that
         it cannot be made. Who says nothing has made it by the day that was reckoned with.)"""
         now, bid = clock.now(), ids.new_id()
         batch = {"listing": lst, "recipe": self.recipes.get(lst.sku), "at": now, "readyAt": now + 86400.0 * self.takes_days(lst.category)}
-        self.note("batch_begun", {"id": bid, "batch": batch_written(batch), "stock": dict(self.stock)})
+        self._write("batch_begun", {"id": bid, "batch": batch_written(batch), "stock": dict(self.stock)})
         self.workshop[bid] = batch
         self.metrics.inc("batches_begun")
         return BEGUN
@@ -564,15 +570,8 @@ class MerchantAgent(AgoraAgent):
         cur = self.listings.get(made.sku)
         if cur is None:
             return await self.publish(made, batch=batch)
-        before = asdict(cur)
-        cur.inventory = made.inventory + (cur.made_already if cur.to_order else cur.inventory)
-        cur.to_order, cur.lead_days, cur.made_already, cur.list_price, cur.cost = False, 0, 0, made.list_price, made.cost
-        try:
-            return await self.publish(cur, batch=batch)
-        except Exception:
-            for k, v in before.items():            # (it could not be written down: then it has not happened)
-                setattr(cur, k, v)
-            raise
+        return await self._publish_as(cur, batch, inventory=made.inventory + (cur.made_already if cur.to_order else cur.inventory), to_order=False, lead_days=0, made_already=0,
+                                      list_price=made.list_price, cost=made.cost)
 
     async def _batch_ready(self, bid: str) -> str:
         b = self.workshop.pop(bid)
@@ -580,8 +579,8 @@ class MerchantAgent(AgoraAgent):
             self.recipes[b["listing"].sku] = b["recipe"]
         try:
             return await self._there_now(b["listing"], bid)
-        except Exception:
-            self.workshop.setdefault(bid, b)
+        except NotWritten:                       # (it is ready, and is on offer as soon as there is room to write that down)
+            self.workshop[bid] = b
             raise
 
     async def finish_batches(self) -> int:
@@ -601,14 +600,17 @@ class MerchantAgent(AgoraAgent):
         self.metrics.inc("units_made", -lst.inventory)
         self.metrics.inc("made_at_cost", -lst.inventory * lst.cost)
         self._cannot_be_made(b["recipe"], now)
-        for sku in [s for s, r in self.recipes.items() if r == b["recipe"]]:
-            del self.recipes[sku]
-            if (shown := self.listings.get(sku)) is not None and shown.to_order:
-                shown.inventory = shown.made_already
 
     def _cannot_be_made(self, recipe: tuple | None, now: float) -> None:
-        if recipe is not None and (words := self.in_words(recipe)) is not None:       # not in the window, not for the shelf, and not for whoever asks for it next
+        """Not in the window, not for the shelf, and not for whoever asks for it next; nor under another number, where it was made for several who had asked."""
+        if recipe is None:
+            return
+        if (words := self.in_words(recipe)) is not None:
             self.not_made[words] = now + self.not_again_days * 86400.0
+        for sku in [s for s, r in self.recipes.items() if r == recipe]:
+            del self.recipes[sku]
+            if (shown := self.listings.get(sku)) is not None and shown.to_order:
+                shown.inventory = shown.made_already                  # (one that came back is there, and can be had)
 
     def _count_batch(self, lst: Listing) -> None:
         self.batches[lst.category] += 1
@@ -617,9 +619,44 @@ class MerchantAgent(AgoraAgent):
         self.metrics.inc("made_at_cost", lst.inventory * lst.cost)
 
     # ------------------------------------------------------------ publishing
+    def _write(self, op: str, data: dict) -> None:
+        """``note``, for what whoever called has to take back if it cannot be written down (the disk is full)."""
+        try:
+            self.note(op, data)
+        except Exception as exc:
+            raise NotWritten(str(exc)) from exc
+
+    @contextlib.contextmanager
+    def _drawn(self):
+        """What is drawn from the stock in here is there again, and nothing was made, if it could not be written down. (With a disk that was full for a minute a node's wool was gone, a piece
+        in every round, and nothing had been made of it: the seventeenth verification.)"""
+        were = [(x, dict(x)) for x in (self.stock, self.batches, self.selling_since)]
+        made = {k: self.metrics.counters.get(k, 0) for k in ("units_made", "made_at_cost")}
+        try:
+            yield
+        except NotWritten:
+            for now, before in were:
+                now.clear()
+                now.update(before)
+            self.metrics.counters.update(made)
+            raise
+
+    async def _publish_as(self, listing: Listing, batch: str | None = None, **new) -> str:
+        """An article of ours is something else from now on (there are more of it, it is made to order); or, if that cannot be written down, what it was."""
+        before = {k: getattr(listing, k) for k in new}
+        for k, v in new.items():
+            setattr(listing, k, v)
+        try:
+            return await self.publish(listing, batch=batch)
+        except NotWritten:
+            for k, v in before.items():
+                setattr(listing, k, v)
+            raise
+
     async def publish(self, listing: Listing, swept: list[str] | None = None, made_for: dict | None = None, batch: str | None = None) -> str:
         """``swept``: the articles whose last pieces are part of this one now. ``made_for``: the request that it was made for, if it was. ``batch``: what was being made for
-        the shelf until now, and is this."""
+        the shelf until now, and is this. (NotWritten: it is not on offer.)"""
+        was = self.listings.get(listing.sku), self.offer_of_sku.get(listing.sku)
         self.listings[listing.sku] = listing
         priced_info = listing.kind == INFORMATION and listing.list_price > 0
         token, offer = make_offer(
@@ -635,9 +672,15 @@ class MerchantAgent(AgoraAgent):
             trade=bool(self.capabilities.get(listing.category, {}).get("trade")), after=self.offer_of_sku[listing.sku][1]["createdAt"] if listing.sku in self.offer_of_sku else None)
         self.offer_of_sku[listing.sku] = (token, offer)
         self.sku_of_offer[offer["offerId"]] = listing.sku
-        self.note("published", {"listing": listing.written(), "least": listing.least, "offer": token, "stock": dict(self.stock), **({"recipe": self.recipes[listing.sku]} if listing.sku in self.recipes else {}),
-                                **({"toOrder": [True, listing.lead_days, listing.inventory, listing.made_already]} if listing.to_order else {}), **({"swept": swept} if swept else {}), **({"batch": batch} if batch else {}),
-                                **({"madeFor": [made_for["intentId"], str(made_for["text"])[:300]]} if made_for is not None else {})})
+        try:
+            self._write("published", {"listing": listing.written(), "least": listing.least, "offer": token, "stock": dict(self.stock), **({"recipe": self.recipes[listing.sku]} if listing.sku in self.recipes else {}),
+                                      **({"toOrder": [True, listing.lead_days, listing.inventory, listing.made_already]} if listing.to_order else {}), **({"swept": swept} if swept else {}), **({"batch": batch} if batch else {}),
+                                      **({"madeFor": [made_for["intentId"], str(made_for["text"])[:300]]} if made_for is not None else {})})
+        except NotWritten:
+            del self.sku_of_offer[offer["offerId"]]
+            for at, before in zip((self.listings, self.offer_of_sku), was):
+                at.pop(listing.sku) if before is None else at.update({listing.sku: before})
+            raise
         if made_for is not None:
             self.was_made_for(made_for["intentId"], str(made_for["text"])[:300], offer)
         await self.ingest([token])
@@ -725,6 +768,10 @@ class MerchantAgent(AgoraAgent):
         back = min(listing.made_already, listing.inventory)
         return back + min(listing.inventory - back, self.makeable_units(listing.category, listing.inventory - back))
 
+    def _by_hand(self, order: dict) -> bool:
+        """Was it for something that our principal has put on offer themselves?"""
+        return (lst := self.listings.get(order.get("sku"))) is not None and lst.least is not None
+
     def sales_per_day(self, category: str, days: float = 3.0) -> float:
         """Units sold per day lately. (Orders that came back do not count; nor does what our principal has put on offer by hand: selling one grinder is no
         reason to make ten spoons.)"""
@@ -733,8 +780,7 @@ class MerchantAgent(AgoraAgent):
             return 0.0
         span = min(days, max(1.0, (now - began) / 86400.0))
         return sum(o["qty"] for o in self._orders.values()
-                   if o.get("category") == category and not o.get("back") and o.get("at", 0.0) > now - span * 86400.0
-                   and ((lst := self.listings.get(o.get("sku"))) is None or lst.least is None)) / span
+                   if o.get("category") == category and not o.get("back") and o.get("at", 0.0) > now - span * 86400.0 and not self._by_hand(o)) / span
 
     def wanted_units(self, category: str) -> int:
         """How many units of retail goods to have on the shelf: what sells in ``cover_days`` at the recent rate,
@@ -906,6 +952,12 @@ class MerchantAgent(AgoraAgent):
             listing.inventory = int(units) if wish is not None and wish.get("shelf") else max(1, min(listing.inventory, max(int(units), min(pieces, self.max_batch))))
         if wish is not None and wish.get("shelf") and listing.inventory < self.min_batch:
             listing.list_price = max(listing.list_price, self.asked_for_one(category))
+        with self._drawn():
+            return await self._make(listing, at_once, wish)
+
+    async def _make(self, listing: Listing, at_once: bool, wish: dict | None) -> str | None:
+        """It is made of what there is to make it from, and put on offer; or begun, if it takes some days."""
+        category = listing.category
         if not self._take_inputs(listing):
             self.recipes.pop(listing.sku, None)
             return None
@@ -917,10 +969,16 @@ class MerchantAgent(AgoraAgent):
         # of one line carry one title and say different things of themselves, and whoever buys the lot is to get what its words say)
         ends = [x for x in self.listings.values() if (x.category, x.title) == (category, listing.title) and not x.to_order
                 and 0 < x.inventory < x.min_quantity] if listing.min_quantity > 1 else []
+        lots = [(x, x.inventory) for x in ends]
         for x in ends:
             listing.inventory += x.inventory
             x.inventory = 0
-        return await self.publish(listing, [x.sku for x in ends], made_for=wish.get("for") if wish is not None and "line" in wish else None)
+        try:
+            return await self.publish(listing, [x.sku for x in ends], made_for=wish.get("for") if wish is not None and "line" in wish else None)
+        except NotWritten:
+            for x, units in lots:
+                x.inventory = units
+            raise
 
     async def publish_report(self, *, sample: dict, score: float, settlement: str, title: str | None = None,
                              body: str | None = None, quality: float = 0.8, honest: bool = True) -> str:
@@ -1690,15 +1748,15 @@ class MerchantAgent(AgoraAgent):
         """Our principal says that it cannot be made after all: its buyer has the money back now, and not when the escrow's waiting time is over. Once that is said
         nothing is sent for this order any more, whatever comes in between, and the escrow is told until it has heard it. Nor is the same thing offered again."""
         if eid in self.workshop:
-            sku = self.workshop[eid]["listing"].sku
+            same = self._same_as(self.workshop[eid]["recipe"], self.workshop[eid]["listing"].sku)
             self.note("batch_off", {"id": eid})
             self.batch_off(eid)
-            if sku in self.offer_of_sku:
-                await self.keep_offers_true(sku)
+            await self._say_so(same)
             return True
         order = self._orders.get(eid)
         if order is None or not self.being_made(order):
             return False
+        same = self._same_as(self.recipes.get(order["sku"]), order["sku"])
         if not order.get("off"):
             recipe = self.recipes.get(order["sku"])
             self.note("order_off", {"id": eid})
@@ -1706,16 +1764,25 @@ class MerchantAgent(AgoraAgent):
             for bid in [x for x, b in self.workshop.items() if recipe is not None and b["recipe"] == recipe]:      # (nor for the shelf, where it was begun as well)
                 self.note("batch_off", {"id": bid})
                 self.batch_off(bid)
+        await self._say_so(same)                     # (first of all: nobody else is to pay for it while the carrier or the escrow is away)
         with contextlib.suppress(Exception):         # (the escrow is away: the next tick will do)
             await self._finish_order(eid)
-        if order["sku"] in self.offer_of_sku:
-            await self.keep_offers_true(order["sku"])
+        await self._say_so([order["sku"]])
         return True
+
+    def _same_as(self, recipe: tuple | None, sku: str) -> list[str]:
+        """The numbers under which the same thing is on offer."""
+        return [sku, *(s for s, r in self.recipes.items() if r == recipe and s != sku and recipe is not None)]
+
+    async def _say_so(self, skus: list[str]) -> None:
+        for sku in skus:
+            if sku in self.offer_of_sku:
+                await self.keep_offers_true(sku)
 
     def order_off(self, eid: str, at: float | None = None) -> None:
         order = self._orders[eid]
         order["off"] = True
-        recipe = self.recipes.pop(order["sku"], None)
+        recipe = self.recipes.get(order["sku"])
         self._cannot_be_made(recipe, clock.now() if at is None else at)
         if (said := self.in_demand.get(recipe or ())) and (order["at"], order["qty"]) in said:
             said.remove((order["at"], order["qty"]))

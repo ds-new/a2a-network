@@ -186,8 +186,11 @@ def test_the_shelf_holds_one_each_of_several_things_and_is_as_long_as_it_sells()
         assert shop._sold_from_the_shelf("apparel") == 2 and shop.wanted_units("apparel") == 6 > shop.unsold_units("apparel") == 3       # two in a week: six in three
         await shop.produce("apparel", at_once=True)
         assert shop.unsold_units("apparel") == 6 and shop.metrics.counters["units_made"] == 8
+        # that is window enough: things to order are shown where there is less on the shelf
+        assert await shop.dress_the_window() == 0
+        shop.shows = 8
+        assert await shop.dress_the_window() == 2
         # what is made to order does not count: it is no reason to have more of anything lying there
-        assert await shop.dress_the_window() == 3
         jacket = one_made(shop)
         assert (await alice.buy(cand(shop.offer_of_sku[jacket.sku][0]), reservation=60.0))["status"] == "being_made" and shop._sold_from_the_shelf("apparel") == 2
         clock.get_clock().advance(15 * DAY)
@@ -195,16 +198,16 @@ def test_the_shelf_holds_one_each_of_several_things_and_is_as_long_as_it_sells()
     run(scenario)
 
 
-def test_what_as_many_have_wanted_as_a_batch_holds_is_made_in_a_batch():
+def test_what_as_many_have_ordered_as_a_batch_holds_is_made_in_a_batch():
     async def scenario(w):
         shop = w["shop"]
         maker(shop)
         shop.lines["apparel"][0]["choices"] = MANY
-        shop.in_demand[("apparel", 0, (2, 0, 1))] = [(clock.now(), 4), (clock.now(), 3)]
-        shop.in_demand[("apparel", 0, (1, 0, 1))] = [(clock.now(), 1)]
+        shop.in_demand[("apparel", 0, (2, 0, 1))] = [(clock.now(), 1)] * 7
+        shop.in_demand[("apparel", 0, (1, 0, 1))] = [(clock.now(), 30)]                       # (one customer, and thirty of it: they have them)
         await shop.produce("apparel", at_once=True)
         (lst,) = shop.listings.values()
-        assert (lst.description, lst.inventory, lst.cost, lst.list_price) == ("size L with a hood red", 7, shop.unit_cost("apparel"), shop.price_for("apparel"))
+        assert (lst.description, lst.inventory, lst.cost, lst.list_price) == ("size L with a hood red", 5, shop.unit_cost("apparel"), shop.price_for("apparel"))
     run(scenario)
 
 

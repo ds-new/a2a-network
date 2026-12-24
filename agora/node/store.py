@@ -550,6 +550,11 @@ def buyer_catches_up(b, e: dict, on_end=None) -> None:
         n = e.get("need")
         if n is not None and all(x.need_id != n["need_id"] for x in b.profile.needs):
             b.profile.needs.append(_made(Need, {**n, "by": e.get("neededBy")}))
+        o = b.open_orders[e["id"]]
+        if "verdict" in e["set"]:
+            b.found_out(o)
+        if e["set"].get("kept") is False:
+            b.not_theirs(o)
     elif e["op"] == "order_over":
         o = b.open_orders.pop(e["id"], None)
         if o is not None:           # (every order was written down when it was paid for)

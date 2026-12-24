@@ -1462,11 +1462,15 @@ class ConsumerAgent(AgoraAgent):
             raise ProtocolError("no open order by that id")
         order = self.open_orders[eid]
         self._order_changed(eid, verdict=[True, max(1, min(5, int(rating)))] if ok else [False, 1, why if why in (NOT_AS_DESCRIBED, NOT_WANTED) else None])
-        if order.get("looksGood") and not ok and why != NOT_WANTED:       # it had looked right, and was not: as with a complaint, they deal with that seller no more
-            self.blocked.add(order["producer"])
-            self.subscriptions.pop(order["producer"], None)
+        self.found_out(order)
         self._asked_at.pop(eid, None)      # now, not when its turn comes
         return await self.settle_waiting(eid)
+
+    def found_out(self, order: dict) -> None:
+        """It had looked right, and was not what the offer said: as with a complaint, they deal with that seller no more. (Also what the log means that is read after a crash.)"""
+        if order.get("looksGood") and order.get("verdict") and not order["verdict"][0] and self._why_back(order) != NOT_WANTED:
+            self.blocked.add(order["producer"])
+            self.subscriptions.pop(order["producer"], None)
 
     async def settle_waiting(self, only: str | None = None) -> list[tuple[Candidate, dict]]:
         """Follow up open orders (or this one) now, and book what comes of it as a step does."""
@@ -1933,6 +1937,8 @@ class ConsumerAgent(AgoraAgent):
         if status == "completed":
             seller["bought_ok"] += 1
             seller["called_off"] = 0
+            if offer["kind"] == PHYSICAL:
+                seller["goods_kept"] = round(seller["goods_kept"] + float(o.get("amount") or 0.0), 2)
         elif status == "refunded" and self._why_back(o) == NOT_WANTED:
             seller["not_wanted"] += 1                   # (what we had from them was what they said it was)
         elif status in ("refunded", "reclaimed"):       # sent back; or paid and never served
@@ -2171,9 +2177,7 @@ class ConsumerAgent(AgoraAgent):
                 self._order_changed(eid, kept=False)
                 if hasattr(self.principal, "gave_back"):
                     self.principal.gave_back(offer, amount)
-                need = self.need_of((order.get("ctx") or {}).get("need"))
-                if need is not None and need.status == "satisfied" and need.satisfied_by == offer["offerId"]:
-                    need.status, need.satisfied_by = "pending", None
+                self.not_theirs(order)
             if not ok:
                 if not order.get("verdict"):
                     says = getattr(self.principal, "why_back", None)
@@ -2225,6 +2229,12 @@ class ConsumerAgent(AgoraAgent):
         return {**base, "status": status, "amount": amount, "unitPrice": order["unitPrice"],
                 "listPrice": order["listPrice"], "rating": rating, "referrers": len(co["referral"]["chain"]),
                 "settlement": settlement, "escrowId": eid, **({"notWanted": True} if unwanted else {})}
+
+    def not_theirs(self, order: dict) -> None:
+        """They had it, and it goes back: what it was for is as unmet as before."""
+        need = self.need_of((order.get("ctx") or {}).get("need"))
+        if need is not None and need.status == "satisfied" and need.satisfied_by == jws_decode_unverified(order["offer"])[1]["offerId"]:
+            need.status, need.satisfied_by = "pending", None
 
     @staticmethod
     def _why_back(order: dict) -> str | None:
@@ -2281,9 +2291,10 @@ class ConsumerAgent(AgoraAgent):
         """What arrives can look right and not be. Found out the day after, it goes back like anything else as long as the money is still with the escrow; after
         that there is a complaint to be made and no money to be had. So what a seller gets from somebody who has never kept anything of its is not paid out in
         the moment it arrives. (A long list of sales does not make a seller known: its customers may be its own. Something that this principal has bought and
-        kept cannot be made up.) It costs an honest seller two or three days, once with each customer."""
+        kept cannot be made up. But a text for a cent says nothing about a coat for fifty, and so a seller is known only for goods, and up to twice of what they have
+        kept of its goods in all: the seventeenth verification.) It costs an honest seller two or three days, as a rule once with each customer."""
         return self.trial_s > 0 and offer["kind"] == PHYSICAL and not self.profile.trade and (order.get("ctx") or {}).get("purpose", "use") == "use" \
-            and (self.memory.producers.get(order["producer"]) or {}).get("bought_ok", 0) < 1
+            and float(order["amount"]) > 2 * (self.memory.producers.get(order["producer"]) or {}).get("goods_kept", 0.0)
 
     async def follow_up_orders(self, only: str | None = None) -> list[tuple[Candidate, dict]]:
         """Orders paid into escrow that did not come to a close in the buying flow itself: the seller's
