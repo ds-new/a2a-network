@@ -167,7 +167,7 @@
 | `agora.escrow.dispute` | 买方 | `evidence`：退货回执，或哈希不符而有卖方签名的内容。成立就全额退款。实物退回来要时间，所以可以先说一声：没有证据的第一次争议返回 `agora.dispute.noted {until}`，卖方领款的时间推迟到 7 天后，其间承运方收到退货就退款；过了 `until` 还没有，返回 `agora.dispute.rejected`，货款归卖方。只能推迟一次：说了退却留着货的人，除了让卖方多等几天什么也得不到 |
 | `agora.escrow.reclaim` | 买方 | 注资满 24 小时（锁定过则从锁定算）而没有交付记录，全额取回。卖方锁定过的实物订单，托管方先让承运方撤单（`agora.call-off`）：送到了就登记交付、不退；没送过的以后也不会再送；承运方联系不上，最多再等 7 天。卖方锁定过才记一次退款（`refunded`）；从没锁定过的记作取消（`cancelled`），不进卖方的记录：否则谁都可以付款、不告诉卖方、一天后取回，白白弄脏它的名声 |
 | `agora.escrow.claim` | 卖方 | 交付满 72 小时而买方没有确认（说过要退货的，满 7 天而没退回来），按正常放款分账。实物先问承运方包裹是不是回来了：回来了就退款给买方，不管买方在不在线；正在回来的路上，就当买方说过要退货；承运方联系不上，或者答的是一个错误，最多再等 7 天。问完之后时间再核对一次：买方可能就在这时候说了要退货 |
-| `agora.escrow.returned` | 承运方 | `escrowId`, `proof`：退货回执。包裹回到承运方手里，由它自己来说一声，合约当场退款 |
+| `agora.escrow.returned` | 承运方 | `escrowId`, `proof`：退货回执；`order?`：买方签名的退货单，写了 `reason` 的才带（v0.8）。包裹回到承运方手里，由它自己来说一声，合约当场退款；买方自己还没来得及说为什么的，按退货单上的记进结算 |
 | `agora.escrow.cancel` | 卖方 | 未结算的合约，全额退给付款人，记作取消。**送到了的不能取消**：锁定过的实物订单先问承运方，送到了就登记交付，指令作废（它可能是迟到的）。送到之后仍愿意退钱的，指令里写明 `delivered: true`，那是一次退款，照样进卖方的记录 |
 | `agora.escrow.complain` | 买方 | 已放款的订单，60 天内发现货不对版，记进卖方的记录。每单一次；统计的是投诉过的**买家数**。返回 `agora.escrow.complaint_noted` |
 | `agora.record` | 任何人 | `sellers[]`（最多 100）→ `agora.records {record}`：这个托管方给这些卖方结算过多少，一份签名文件（第 3 节） |
@@ -189,8 +189,8 @@
 |---|---|---|
 | `agora.ship` | 承运方 | `order`：卖方签名的 `agora.ship-order {checkout, escrowId}` → `agora.delivery {delivery}`。只接报价单上写着自己的单，而且先问托管方：钱在托管里才发货（一家托管方都不认识的承运方只能信卖方的话）。同一张报价单再发一次，得到同一张回执，不会多发一件。承运方自己去托管方登记，登记不上每轮重试 |
 | `agora.call-off` | 承运方 | `order`：卖方或托管方签名的 `{checkout, escrowId?}`：这一单不发了。发过的返回 `agora.delivery {delivery}`；没发过的返回 `agora.delivery.none`，从此不会再发，迟到的发货单到了也不执行 |
-| `agora.return` | 承运方 | `order`：买方签名的 `agora.return-order {checkout}` → 收到退件后 `agora.delivery`（status=returned），还没收到 `agora.return.expected`，过一阵再问。只对自己送过的订单签，每单一次。退件到了，承运方同时告诉托管方 |
-| `agora.track` | 承运方 | `checkout` → `agora.delivery {delivery, returned?, expected?}`（`returned` 是退货回执，包裹回来了才有；`expected` 是买方从什么时候起说要退、而包裹还没到）或 `agora.delivery.none` |
+| `agora.return` | 承运方 | `order`：买方签名的 `agora.return-order {checkout, reason?}`（`reason` 同 `agora.dispute`，v0.8；承运方原样转交给托管方）→ 收到退件后 `agora.delivery`（status=returned），还没收到 `agora.return.expected`，过一阵再问。只对自己送过的订单签，每单一次。退件到了，承运方同时告诉托管方 |
+| `agora.track` | 承运方 | `checkout` → `agora.delivery {delivery, returned?, expected?, order?}`（`order` 是买方写了原因的退货单；`returned` 是退货回执，包裹回来了才有；`expected` 是买方从什么时候起说要退、而包裹还没到）或 `agora.delivery.none` |
 | `agora.labels.query` | 标注方 | `subject` → `agora.labels {labels[]}` |
 
 承运方配置了 `confirm_delivery` / `confirm_return` 时，只有确认包裹真的交接了才签字；没配置的照单签收，只适合演示。
@@ -251,7 +251,7 @@
 | `agora.release` / `agora.dispute` / `agora.reclaim` / `agora.complain` | 买方 | `escrowId`, `reason?` | 签名者是该合约的买家 |
 | `agora.collect` | 买方 | `target`（托管方）, `escrowId` | 签名者是该合约的买家；nonce 没用过 |
 | `agora.lock` / `agora.cancel` / `agora.claim` | 卖方 | `escrowId`, `reason?`；`cancel` 另有 `delivered?` | 签名者是报价单上的商家；合约尚未结算 |
-| `agora.ship-order` / `agora.return-order` | 卖方 / 买方 | `checkout`, `escrowId?` | 签名者是报价单上的商家 / 买家；报价单上的承运方是自己 |
+| `agora.ship-order` / `agora.return-order` | 卖方 / 买方 | `checkout`, `escrowId?`；退货单还可以有 `reason` | 签名者是报价单上的商家 / 买家；报价单上的承运方是自己 |
 | `agora.call-off` | 卖方或托管方 | `checkout`, `escrowId?` | 签名者是报价单上的商家或托管方 |
 | `agora.paid` | 买方智能体 | `reference` | 签名者是所附开放授权委托的那个智能体 |
 | `agora.transfer-order` | 付款方 | `to`, `amount`, `currency`, `reference` | 签名者即付款方；金额为正；余额充足；参考号没用过，或者就是同一笔 |
@@ -394,6 +394,7 @@ v0.8 的节点和 v0.7 的能互通：
 | 几天能到不算「另一件货」 | v0.7 的节点把货架上的和接单再做的看成两件，两张都留着；拿旧的那张来问，得到今天的这一张 |
 | `carriers[]`、`agora.escrow.terms` | v0.7 的不认识，也不需要：各自只有一家 |
 | 支付授权写明银行 | v0.7 的银行不看 `payment_instrument.bank` |
+| 退货单上写原因 | v0.7 的承运方不转交，v0.7 的托管方不看：托管方不在的那几分钟里说的「东西没问题、我不要了」，它可能听不到；v0.8 的买方至少自己不会因此写差评 |
 
 v0.5 的节点和 v0.4 的能互通：
 
