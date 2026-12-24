@@ -2466,6 +2466,9 @@ class ConsumerAgent(AgoraAgent):
                                               "followedUp": True}))
             except Exception:  # noqa: BLE001  the escrow could not be reached: next tick
                 self.metrics.inc("follow_up_errors")
+                if o["kind"] == PHYSICAL and escrow.did in self.silent and (o.get("verdict") or [True])[0] is False:
+                    # (but the carrier can be told at once that the goods go back. Whoever asks the escrow for the money first when it is there again hears that they are expected)
+                    await self._return_receipt(o["checkout"])
         return closed
 
     def _money_came_back(self, o: dict, got: dict) -> bool:

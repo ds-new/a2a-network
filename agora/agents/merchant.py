@@ -1855,6 +1855,13 @@ class MerchantAgent(AgoraAgent):
         """The numbers under which the same thing is on offer."""
         return [sku, *(s for s, r in self.recipes.items() if r == recipe and s != sku and recipe is not None)]
 
+    def ordered_as_well(self, eid: str) -> list[str]:
+        """Other orders for the very same thing that is being made, as this one or for the shelf: whoever cannot make it can presumably not make it for them either, and has to
+        say so for each. (Nobody else can know: there may have been cloth for one more.)"""
+        sku = self.workshop[eid]["listing"].sku if eid in self.workshop else (self._orders.get(eid) or {}).get("sku")
+        same = set(self._same_as(self.workshop[eid]["recipe"] if eid in self.workshop else self.recipes.get(sku), sku))
+        return [x for x, o in self._orders.items() if x != eid and o["sku"] in same and self.being_made(o) and not o.get("off")]
+
     async def _say_so(self, skus: list[str]) -> None:
         for sku in skus:
             if sku in self.offer_of_sku:

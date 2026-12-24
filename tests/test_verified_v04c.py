@@ -41,12 +41,11 @@ def later(seconds):
 
 
 async def days(w, n, *also):
-    """So many days pass as they pass for nodes that are switched on: the escrow (and ``also``) looks after its things every eight hours, and hears from somebody."""
+    """So many days pass as they pass for nodes that are switched on: the escrow (and ``also``) looks after its things every eight hours."""
     for _ in range(round(3 * n)):
         later(8 * HOUR)
         for a in (w.escrow, *also):
             await a.upkeep()
-        w.escrow._heard = clock.now()
 
 
 def thing(sku="t", price=20.0, *, title="mug", description="a mug", category="coffee", **kw):
@@ -132,16 +131,14 @@ def test_goods_back_money_back_also_when_the_buyer_is_away(told):
             await mei.judge(eid, False)
             later(2 * DAY)
             back["arrived"] = True
-            await days(w, 5)
-            later(60)
+            later(5 * DAY + 60)
         else:                          # it goes off in the moment in which the carrier signs: nobody has told the escrow
             held_up(mei, w.escrow.rpc_url, "agora.escrow.dispute")
             w.carrier._to_tell.clear()
             await mei.judge(eid, False)
             w.carrier._to_tell.clear()
             assert w.escrow.contracts[eid].get("disputed_at") is None and w.carrier.metrics.counters["returns"] == 1
-            await days(w, 3)
-            later(60)
+            later(3 * DAY + 60)
         await shop.follow_up_orders()                                  # the shop asks for its money
         assert w.escrow.contracts[eid]["status"] == "refunded" and w.bank.balances[mei.principal_did] == 300.0
         later(HOUR)

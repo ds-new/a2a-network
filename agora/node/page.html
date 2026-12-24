@@ -114,7 +114,7 @@ const WORDS = {
     readsForYou: "{name} reads what is offered for you. Asked {n} times so far.", looksOn: "{name} only looks on: it is asked and its answers are recorded, and your agent goes by the rules. Asked {n} times so far.",
     notReading: "{name} does not answer: {why}. Until it does, your agent goes by the words alone, and what comes closest is put before you.", badKey: "the API key is wrong, or may not use this model", noCredit: "there is no credit left on the account",
     getting: "Getting for you", gettingNone: "No open requests.", cancel: "Stop looking", tries: "looked {n} times", readSome: "Your agent read {n} offers for this; {k} are what you asked for.", onTheWay: "paid, on its way", hereNow: "arrived: keep it, or send it back?", noMoney: "waits: what your agent may spend is used up", tooLittle: "found, and it costs more than your agent may spend now: it waits, and goes on looking", dueIn: "needed in {n} day(s)",
-    making: "Being made for you", makingText: "{q} × {title}: ready on {when}. The {n} you have paid wait with the escrow until it is here.", isReady: "It is ready: send it", beingMade: "being made, due {when}", sentNow: "It is on its way.", cannotMake: "I cannot make it", giveBack: "Give the {n} back, and call it off?", calledOff: "Called off. The money goes back.", off: "called off, the money goes back",
+    making: "Being made for you", makingText: "{q} × {title}: ready on {when}. The {n} you have paid wait with the escrow until it is here.", isReady: "It is ready: send it", beingMade: "being made, due {when}", sentNow: "It is on its way.", cannotMake: "I cannot make it", giveBack: "Give the {n} back, and call it off?", calledOff: "Called off. The money goes back.", alsoOrdered: "The same thing has been ordered {n} more time(s), and is still being made: if you cannot make those either, say so for each.", off: "called off, the money goes back",
     got: "got it", ranOut: "stopped", bought: "Bought", boughtNone: "No purchases yet.", what: "What", paid: "Paid",
     wrong: "Not as promised", complainDone: "It is on the seller's record now.", library: "Yours to read", people: "People",
     peopleOff: "Your agent does not look for people. To let it, fill in [buy.social] in its configuration.",
@@ -160,7 +160,7 @@ const WORDS = {
     readsForYou: "由 {name} 替你读报价，已经问过 {n} 次。", looksOn: "{name} 只在旁观：照样问它、记下来，智能体照规则办。已经问过 {n} 次。",
     notReading: "{name} 没有回答：{why}。在它回答之前，智能体只按字面找，把最像的拿来给你看。", badKey: "API key 不对，或者不能用这个模型", noCredit: "账户里没有余额了",
     getting: "正在替你找", gettingNone: "没有进行中的需求。", cancel: "不找了", tries: "找过 {n} 次", readSome: "智能体为此读了 {n} 份报价，其中 {k} 份是你要的。", onTheWay: "已付款，在路上", hereNow: "到了，等你说收不收", noMoney: "先等着：智能体能花的额度用完了", tooLittle: "找到了合适的，但比现在能花的多：先留着，继续找", dueIn: "{n} 天内要到",
-    making: "正在为你做", makingText: "{q} × {title}：{when} 做好。你付的 {n} 在托管方手里，东西到了才算数。", isReady: "做好了，发出去", beingMade: "在做，{when} 交货", sentNow: "已经发出。", cannotMake: "做不了", giveBack: "退回 {n}，取消这一单？", calledOff: "已取消，钱退回去。", off: "已取消，钱正在退回去",
+    making: "正在为你做", makingText: "{q} × {title}：{when} 做好。你付的 {n} 在托管方手里，东西到了才算数。", isReady: "做好了，发出去", beingMade: "在做，{when} 交货", sentNow: "已经发出。", cannotMake: "做不了", giveBack: "退回 {n}，取消这一单？", calledOff: "已取消，钱退回去。", alsoOrdered: "同样的东西还有 {n} 单在做；那几单也做不了的话，请分别按。", off: "已取消，钱正在退回去",
     got: "已买到", ranOut: "已停止", bought: "买到的", boughtNone: "还没有购买记录。", what: "内容", paid: "实付",
     wrong: "与承诺不符", complainDone: "已经记入卖家的记录。", library: "买来阅读的", people: "交友",
     peopleOff: "智能体现在不替你找人。需要的话，在配置里填写 [buy.social]。",
@@ -383,7 +383,7 @@ function offerForm(s) {
 const forWhom = (o) => o.madeFor ? el("div", { class: "soft small" }, t("madeFor"), " ", el("span", { class: "others" }, o.madeFor), o.description ? [" → ", el("span", { class: "others" }, o.description)] : null) : null;
 // (it cannot be taken back: so the button says what it does before it does it)
 const cannot = (id, sure, done) => btn(t("cannotMake"), "plain", (b) => {
-  if (b.dataset.sure) return act(b, "cannot", { escrowId: id }, done);
+  if (b.dataset.sure) return act(b, "cannot", { escrowId: id }, (d) => d.alsoOrdered ? `${done} ${t("alsoOrdered", { n: d.alsoOrdered })}` : done);
   b.dataset.sure = "yes";
   b.textContent = sure;
 });

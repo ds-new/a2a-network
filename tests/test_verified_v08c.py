@@ -35,13 +35,17 @@ def away(w, *agents):
 # --------------------------------------------------------------------------- an escrow that could not be reached
 
 
+@pytest.mark.parametrize("carrier", ["there", "away as well"])
 @pytest.mark.parametrize("gone, says, back", [(57.0, 58.0, 75.07), (70.0, 70.5, 71.95), (70.0, 70.5, 72.4)])
-def test_who_says_no_while_the_escrow_is_away_is_heard_when_it_is_back(gone, says, back):
-    """Her agent asked it every ten minutes by then, and the seller's every two seconds: the seller had the money before she was heard, in every case."""
+def test_who_says_no_while_the_escrow_is_away_is_heard_when_it_is_back(gone, says, back, carrier):
+    """Her agent asked it every ten minutes by then, and the seller's every two seconds: the seller had the money before she was heard, in every case. Now the carrier is told,
+    who tells the escrow when it is asked for the money; and if the carrier is away as well, there is another hour."""
     async def scenario(w):
         shop, alice = shop_of(w), person(w)
         alice.principal.inspect, alice.confirm_within_s = (lambda offer: None), 100 * HOUR
-        w.escrow.quiet_s = 60.0                               # (as in a node)
+        w.carrier.confirm_return = lambda co: True
+        if carrier != "there":
+            w.escrow.quiet_s = 60.0                           # (as in a node)
         await w.up()
         asks(alice)
         t0 = clock.now()
@@ -51,7 +55,7 @@ def test_who_says_no_while_the_escrow_is_away_is_heard_when_it_is_back(gone, say
         while w.escrow.contracts[eid]["status"] == "funded":
             hour = (clock.now() - t0) / HOUR
             assert hour < back + 0.5
-            away(w, *[w.escrow] * (gone <= hour < back))
+            away(w, *([w.escrow] if carrier == "there" else [w.escrow, w.carrier]) * (gone <= hour < back))
             if hour >= says and not said:
                 said = True
                 await alice.judge(eid, False, 1, NOT_AS_DESCRIBED)
@@ -567,4 +571,24 @@ def test_what_came_this_afternoon_has_not_been_kept_yet():
             assert not alice._on_trial({**order, "amount": 20.0}, goods)
             mem.untried.setdefault(shop.did, []).append([clock.now(), 20.0])
             clock.get_clock().advance(DAY)
+    run(scenario)
+
+
+def test_who_cannot_make_it_hears_who_else_has_ordered_the_very_same_thing():
+    """The second order stayed "being made", and was sent as made on its day. Nothing told the owner."""
+    async def scenario(w):
+        shop = jackets(w, shows=0, how=(0, [2, 0, 1]))
+        people = [buyer(w, n) for n in ("alice", "bob")]
+        await w.up()
+        for p in people:
+            p.profile.browse = False
+            n = p.profile.add_need(text="a winter jacket: with a hood, in L, red", kind=PHYSICAL, category="apparel", max_price=60.0, ttl_s=5 * DAY)
+            await shop.ingest([await p.publish_intent(n)])
+        await shop.step()
+        outs = [await p.buy(cand(tok), reservation=60.0) for p, (tok, _) in zip(people, list(shop.offer_of_sku.values()))]
+        first, second = (o["escrowId"] for o in outs)
+        assert [o["status"] for o in outs] == ["being_made"] * 2 and shop._orders[first]["sku"] != shop._orders[second]["sku"]
+        assert shop.ordered_as_well(first) == [second] and shop.ordered_as_well(second) == [first]
+        await shop.cannot_make(first)
+        assert shop.ordered_as_well(second) == []
     run(scenario)

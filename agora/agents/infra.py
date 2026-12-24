@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import bisect
 import logging
+import math
 import time
 from collections import defaultdict
 
@@ -345,7 +346,7 @@ class EscrowAgent(AgoraAgent):
         self._read_until = self._read_at = 0.0  # the bank's statement: up to when, and when it was read last
         self.absence_s = 12 * 3600.0       # away for longer than this (switched off, asleep), it could not be told anything ...
         self._there = [[clock.now(), clock.now()]]     # ... and this is when it could: from, to
-        self.quiet_s = 12 * 3600.0         # if nobody has said anything to it for longer than this, then perhaps because nobody could reach it (a node: for a minute) ...
+        self.quiet_s = math.inf            # if nobody has said anything to it for longer than this, then because nobody could reach it (a node, in a network that is alive: a minute) ...
         self._heard = clock.now()                      # ... when somebody has last ...
         self._quiet: list[list[float]] = []            # ... and when it was as quiet as that: from, to
         self.hears_out_s = 3600.0          # so long after that nobody has run out of time

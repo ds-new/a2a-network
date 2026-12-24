@@ -249,9 +249,10 @@ class Page:
         from .runtime import sell_face  # noqa: PLC0415
         s, eid = sell_face(self.node.agent), str(body.get("escrowId"))
         shelf = s is not None and eid in s.workshop
+        others = [] if s is None else s.ordered_as_well(eid)
         if s is None or not await s.cannot_make(eid):
             raise NoSuchThing("nothing is being made under that id")
-        return {"escrowId": eid, **({"offTheList": True} if shelf else {"moneyIsBack": eid not in s._orders})}
+        return {"escrowId": eid, "alsoOrdered": len(others), **({"offTheList": True} if shelf else {"moneyIsBack": eid not in s._orders})}
 
     async def offer(self, body: dict) -> dict:
         from .runtime import _offer_brief, sell_face  # noqa: PLC0415
