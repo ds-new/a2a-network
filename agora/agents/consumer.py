@@ -1231,12 +1231,13 @@ class ConsumerAgent(AgoraAgent):
             return True
         n, _, at, _ = self.memory.let_down.get(need.need_id, (0, 0.0, 0.0, ()))
         return n > 0 and not self.as_before and clock.now() < at + min(86400.0 * 3 ** (n - 1), 0.5 * max(0.0, (need.deadline or math.inf) - at)) \
-            and not self._known_enough(offer["producer"], need.need_id)
+            and not self._known_enough(offer["producer"], need)
 
-    def _known_enough(self, producer: str, need_id: str) -> bool:
+    def _known_enough(self, producer: str, need) -> bool:
         """To get the order for a request that has been let down before."""
-        n, _, _, there = self.memory.let_down.get(need_id, (0, 0.0, 0.0, ()))
-        return n == 0 or n == 1 and producer in there or bool((self.memory.producers.get(producer) or {}).get("bought_ok")) or self.store.merchant_stats(producer)["buyers"] >= 3 ** (n - 1)
+        n, _, _, there = self.memory.let_down.get(need.need_id, (0, 0.0, 0.0, ()))
+        kept = (self.memory.producers.get(producer) or {}).get("goods_kept" if need.kind == PHYSICAL else "bought_ok")
+        return n == 0 or n == 1 and producer in there or bool(kept) or self.store.merchant_stats(producer)["buyers"] >= 3 ** (n - 1)
 
     def _came_to_nothing(self, c: Candidate, need, out: dict) -> None:
         """It was to be bought, and nothing came of it, for whatever reason: that offer does not stand in the way of others any more (see ``Memory.came_to_nothing``).
@@ -1501,18 +1502,22 @@ class ConsumerAgent(AgoraAgent):
         if eid not in self.open_orders:
             raise ProtocolError("no open order by that id")
         order = self.open_orders[eid]
-        self._order_changed(eid, verdict=[True, max(1, min(5, int(rating)))] if ok else [False, 1, why if why in (NOT_AS_DESCRIBED, NOT_WANTED) else None])
-        self.found_out(order)
-        self._give_back(eid, order)
+        if ok:
+            self._order_changed(eid, verdict=[True, max(1, min(5, int(rating)))])
+        else:
+            self._give_back(eid, order, [False, 1, why if why in (NOT_AS_DESCRIBED, NOT_WANTED) else None])
+            self.found_out(order)
         self._asked_at.pop(eid, None)      # now, not when its turn comes
         return await self.settle_waiting(eid)
 
-    def _give_back(self, eid: str, order: dict) -> None:
+    def _give_back(self, eid: str, order: dict, verdict: list | None = None) -> None:
         """It was theirs for a day or two, and is not what it seemed to be: they still need one. (Said at once, and not when the carrier or the escrow has been heard: if one of
-        them was away, the request counted as met for good.)"""
-        if order.get("kept") and order.get("verdict") and not order["verdict"][0]:
+        them was away, the request counted as met for good. ``verdict``: that they say so now. It is written down with one stroke.)"""
+        theirs = order.get("kept") and (verdict is not None or order.get("verdict") and not order["verdict"][0])
+        if verdict is not None or theirs:
+            self._order_changed(eid, **({"verdict": verdict} if verdict is not None else {}), **({"kept": False} if theirs else {}))
+        if theirs:
             offer = jws_decode_unverified(order["offer"])[1]
-            self._order_changed(eid, kept=False)
             if hasattr(self.principal, "gave_back"):
                 self.principal.gave_back(offer, order["amount"])
             self.not_theirs(order)
@@ -1815,7 +1820,7 @@ class ConsumerAgent(AgoraAgent):
             self._came_to_nothing(c, need, n.get("outcome") or {})
         # (who lets people down has a better price than the others every time: it is never paid. So for a request that has been let down whoever is known comes first, and among
         # those whom nobody knows it goes by lot)
-        agreed = [((True, w * min(reservation, self.max_item_price) - n["unitPrice"]) if need is None or self.as_before or self._known_enough(c.producer, need.need_id)
+        agreed = [((True, w * min(reservation, self.max_item_price) - n["unitPrice"]) if need is None or self.as_before or self._known_enough(c.producer, need)
                    else (False, self.rng.random()), -i) for i, ((c, w), n) in enumerate(zip(options, negs)) if n["status"] == "agreed"]
         self.metrics.inc("quotes_compared", len(agreed))
         if not agreed:
@@ -2248,11 +2253,12 @@ class ConsumerAgent(AgoraAgent):
                         "listPrice": order["listPrice"], "escrowId": eid, **({"looksGood": True} if order.get("looksGood") else {})}
             ok, rating = verdict
             if not ok:
+                now_said = None
                 if not order.get("verdict"):
                     says = getattr(self.principal, "why_back", None)
                     why = says(offer) if callable(says) else None
-                    self._order_changed(eid, verdict=[False, rating, why if why in (NOT_AS_DESCRIBED, NOT_WANTED) else None])     # it goes back, however long it takes to settle that
-                self._give_back(eid, order)
+                    now_said = [False, rating, why if why in (NOT_AS_DESCRIBED, NOT_WANTED) else None]     # it goes back, however long it takes to settle that
+                self._give_back(eid, order, now_said)
                 evidence = await self._return_receipt(checkout_token)
                 if evidence is None and order.get("returning") and order.get("toldWhy") == self._why_back(order):       # the escrow knows, and the parcel is still on its way
                     return {**base, "status": "returning", "amount": amount, "escrowId": eid}

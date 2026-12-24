@@ -456,7 +456,7 @@ def test_whoever_wins_the_comparison_and_goes_back_on_its_word_keeps_nobody_from
             await alice.step()
             came.append(need.status)
             clock.get_clock().advance(HOUR)
-        assert came == ["satisfied"] * 4 and 1 <= alice.memory.producers[bad.did]["off_at_once"] <= 4
+        assert came == ["satisfied"] * 4 and 1 <= len(alice.memory.no_at_once[bad.did]) <= 4
     run(scenario)
 
 

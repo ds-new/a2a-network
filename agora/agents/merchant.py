@@ -825,9 +825,11 @@ class MerchantAgent(AgoraAgent):
         return True
 
     def unsold_units(self, category: str) -> int:
-        """Units of this category sitting on the shelf in live offers. (What is made to order is not on it: see ``Listing.made_yet``.)"""
-        return sum(self.listings[self.sku_of_offer[p["offerId"]]].made_yet()
-                   for _, p in self.active_offer_tokens() if p["category"] == category and p["kind"] == PHYSICAL)
+        """Units of this category sitting on the shelf in live offers. (What is made to order is not on it: see ``Listing.made_yet``. Nor is, for a maker to order, what its
+        principal has put on offer themselves: three old hats are no reason not to make jackets, as selling them is none to make more.)"""
+        ours = self._goes_by_orders(category)
+        here = (self.listings[self.sku_of_offer[p["offerId"]]] for _, p in self.active_offer_tokens() if p["category"] == category and p["kind"] == PHYSICAL)
+        return sum(lst.made_yet() for lst in here if not (ours and lst.least is not None))
 
     def can_be_had(self, listing: Listing) -> int:
         """How many of it somebody can order now: what is on the shelf, or for what is made to order what the inputs allow (and no more than was asked for).

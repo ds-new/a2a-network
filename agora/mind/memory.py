@@ -78,6 +78,7 @@ class Memory:
         self.bought = Recent()    # offers already bought for a request (see done_with)
         self.unsafe = Recent()    # offers turned down as unsafe/blocked/untrusted (never reconsidered)
         self.sent_back: dict[str, list[float]] = {}      # what went back (see shelf_mark) -> when, each time. And under "off:<producer>": when it had called off orders
+        self.no_at_once: dict[str, list[float]] = {}     # a seller -> when it last took back what it had agreed to, in that same moment (the last five times)
         # a need -> how often what was paid for it did not come and an hour had been lost; what was lost since the last time; when that was; and who had such things on offer
         # already when it happened first (but not whoever it was)
         self.let_down: dict[str, list] = {}
@@ -111,16 +112,22 @@ class Memory:
         """It took an order that was paid, and gave the money back. That can happen: somebody else was quicker, or it cannot be made. Whoever does it twice running gets no
         order for a while, whatever it has on offer (longer every time, until it has delivered something): a maker that can make nothing would otherwise have the same request,
         and the money for it, for weeks, two days at a time. (That is what it costs: time. A shop of single pieces that has sold one to somebody who was quicker says so in the
-        same second, and the next best is bought. That counts a fifth, and says nothing about what one would get from it: see ``trust``. The eighteenth verification.)"""
+        same second, and the next best is bought: that says nothing about the shop, and who came second three days running was not to buy there for weeks. Only whoever does
+        it five times in a day is not asked again on that day. The eighteenth verification.)"""
+        if lost_s < 3600.0:
+            self.no_at_once[producer] = [*self.no_at_once.pop(producer, [])[-4:], clock.now() if at is None else at]
+            while len(self.no_at_once) > 1_000:
+                del self.no_at_once[next(iter(self.no_at_once))]
+            return
         c = self.producers[producer]
-        c["called_off" if lost_s >= 3600.0 else "off_at_once"] += 1
+        c["called_off"] += 1
         c["goods_off"] += goods
-        if c["called_off"] + c["off_at_once"] / 5 >= 2:
+        if c["called_off"] >= 2:
             self._not_again(f"off:{producer}", at)
 
     def delivered(self, producer: str) -> None:
         """Something of theirs has come and was kept: what they called off before that is forgotten."""
-        self.producers[producer].update(called_off=0, off_at_once=0, goods_off=0)
+        self.producers[producer].update(called_off=0, goods_off=0)
         self.sent_back.pop(f"off:{producer}", None)
 
     def was_let_down(self, need_id: str, by: str, lost_s: float, at: float | None = None, there: Callable[[], set[str]] = set) -> None:
@@ -146,6 +153,8 @@ class Memory:
         if offer["kind"] == INFORMATION and offer["price"]["amount"] > 0 and offer.get("contentHash") in self.read:
             return True
         if oid in self.bought and (need is None or offer["kind"] == INFORMATION or need.purpose != "input" and need.created_at <= self.bought.since(oid)):
+            return True
+        if len(noes := self.no_at_once.get(offer["producer"], ())) >= 5 and clock.now() - noes[0] < 86400.0:
             return True
         return any((times := self.sent_back.get(mark)) and clock.now() < times[-1] + NOT_AGAIN_S * 4 ** (len(times) - 1)
                    for mark in ((shelf_mark(offer), f"off:{offer['producer']}") if self.sent_back else ()))

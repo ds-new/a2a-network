@@ -2,6 +2,8 @@
 
 Every test here is one of its findings: it fails on the code that the verification was made on."""
 
+from pathlib import Path
+
 import pytest
 from test_hardening import cand, shop_of
 from test_made_to_order import Reads, to_order
@@ -172,7 +174,7 @@ def test_who_gives_an_order_back_in_the_same_second_rules_nobody_else_out():
             await alice.ingest([t for t, _ in s.active_offer_tokens()])
             await alice.step()
             clock.get_clock().advance(2.0)
-        assert all(alice.memory.producers[s.did]["off_at_once"] == 1 for s in cheats) and need.is_open()
+        assert all(len(alice.memory.no_at_once[s.did]) == 1 for s in cheats) and need.is_open()
         assert alice.memory.times_let_down(need.need_id) == 0
         clock.get_clock().advance(600.0)
         await honest.dress_the_window()
@@ -224,7 +226,7 @@ def test_sold_out_once_is_counted_once(how):
         need = alice.profile.add_need(text="coffee item", kind=PHYSICAL, category="coffee", max_price=40.0)
         it, out = await alice.buy_best([(cand(first), 1.0), (cand(second), 0.6)], 40.0, need=need)
         assert out["status"] == "completed" and it.producer == other.did
-        assert alice.memory.producers[shop.did]["off_at_once"] == 1 and not alice.memory.done_with(cand(first).offer)
+        assert len(alice.memory.no_at_once[shop.did]) == 1 and not alice.memory.done_with(cand(first).offer)
     run(scenario)
 
 
@@ -381,14 +383,14 @@ def test_a_shop_of_single_pieces_is_not_barred_for_who_came_second():
         accept, quick = shop.handlers["agora.accept"], []
 
         async def somebody_was_quicker(ctx, data, handle):
-            if len(quick) < 6:
+            if len(quick) < 14:
                 quick.append(1)
                 for lst in shop.listings.values():
                     lst.inventory = 0
             return await accept(ctx, data, handle)
         shop.handlers["agora.accept"] = somebody_was_quicker
         need = alice.profile.add_need(text="coffee item", kind=PHYSICAL, category="coffee", max_price=40.0, ttl_s=20 * DAY)
-        for _ in range(7):
+        for _ in range(15):
             assert need.is_open()
             tok = await shop.produce("coffee")
             await alice.ingest([tok])
@@ -397,11 +399,16 @@ def test_a_shop_of_single_pieces_is_not_barred_for_who_came_second():
             await shop.keep_offers_true()                       # (it says that there are none left of this one)
             await alice.ingest([t for t, _ in shop.offer_of_sku.values()])
             clock.get_clock().advance(DAY)
-        assert len(quick) == 6 and need.status == "satisfied"
-        # but whoever does nothing else is not asked for ever
-        for _ in range(10):
+        assert len(quick) == 14 and need.status == "satisfied"
+        # but whoever does nothing else is not asked every other second
+        offer = {**cand(shop.offer_of_sku[next(iter(shop.offer_of_sku))][0]).offer, "producer": "did:key:zNever"}
+        for i in range(5):
+            assert not alice.memory.done_with(offer)
             alice.memory.called_off("did:key:zNever", lost_s=0.0)
-        assert alice.memory.done_with({**cand(shop.offer_of_sku[next(iter(shop.offer_of_sku))][0]).offer, "producer": "did:key:zNever"})
+            clock.get_clock().advance(60.0)
+        assert alice.memory.done_with(offer)
+        clock.get_clock().advance(DAY)
+        assert not alice.memory.done_with(offer)
     run(scenario)
 
 
@@ -464,3 +471,74 @@ def test_what_is_on_trial_is_not_asked_about_every_other_second():
             clock.get_clock().advance(min(HOUR, left))
         assert await shop.follow_up_orders() == 1 and c["status"] == "released"
     run(scenario)
+
+
+def test_one_no_is_one_entry_in_the_log():
+    """The node died between the two of them, and came back when the seller had its money: the request counted as met by what had gone back."""
+    async def scenario(w):
+        shop, alice = shop_of(w), person(w)
+        await w.up()
+        need = asks(alice, ttl_s=4 * DAY)
+        await alice.ingest([await shop.produce("coffee")])
+        (first,) = (await alice.step())["purchases"]
+        assert need.status == "satisfied"
+        clock.get_clock().advance(20 * HOUR)
+        snapshot, log = on_disk(st.snapshot_buyer(alice)), []
+
+        class Dead(BaseException):
+            pass
+
+        def note(op, data):
+            log.append(on_disk({"op": op, "t": clock.now(), **data}))
+            raise Dead
+        alice.note = note
+        with pytest.raises(Dead):
+            await alice.judge(first["escrowId"], False, 1, NOT_AS_DESCRIBED)
+        w.net._apps.pop(f"127.0.0.1:{alice.port}")
+        again = person(w, "alice")
+        st.restore_buyer(again, snapshot)
+        st.catch_up(again, log)
+        (n,) = again.profile.needs
+        assert n.status != "satisfied" and shop.did in again.blocked
+    run(scenario)
+
+
+def test_a_text_for_a_cent_makes_nobody_known_for_goods_here_either():
+    async def scenario(w):
+        shop, alice = shop_of(w), buyer(w)
+        await w.up()
+        offer = cand(await shop.produce("coffee")).offer
+        need = alice.profile.add_need(text="coffee item", kind=PHYSICAL, category="coffee", max_price=40.0, ttl_s=9 * DAY)
+        alice.memory.was_let_down(need.need_id, "somebody", DAY)
+        alice.memory.producers[shop.did]["bought_ok"] = 1
+        assert alice.no_use(need, offer)
+        alice.memory.producers[shop.did]["goods_kept"] = 24.0
+        assert not alice.no_use(need, offer)
+    run(scenario)
+
+
+def test_what_was_put_there_by_hand_is_not_what_is_made_for_the_shelf():
+    """Three second-hand hats, and the maker had nothing of its own on offer: none on the shelf, and none to order."""
+    async def scenario(w):
+        shop, likes = jackets(w, shelf=True, wool=300), buyer(w)
+        likes.profile.likes["apparel"], likes.profile.price_max["apparel"], likes.profile.browse = 0.8, 60.0, False
+        await w.up()
+        for i in range(6):
+            await shop.publish(Listing(sku=f"hat{i}", kind=PHYSICAL, title=f"an old hat {i}", description="", category="apparel", tags=["apparel"], list_price=9.0, cost=1.0,
+                                       inventory=1, ship_regions=["SG"], least=5.0))
+        assert shop.unsold_units("apparel") == 0
+        for _ in range(3 * 4):
+            await shop.ingest([await likes.share_card()])
+            await shop.step()
+            clock.get_clock().advance(8 * HOUR)
+        assert shop.unsold_units("apparel") == 5
+    run(scenario)
+
+
+def test_the_page_has_words_for_every_way_an_order_can_end():
+    from agora.agents.consumer import CAME_BACK
+    from agora.node import page
+    from agora.node.runtime import NOTHING_MOVED
+    text = (Path(page.__file__).parent / "page.html").read_text()
+    said = NOTHING_MOVED | CAME_BACK | {"completed", "delivered", "being_made", "undelivered", "unsettled", "returning"}
+    assert [s for s in said if text.count(f"{s}: \"") < 2] == []
