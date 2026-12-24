@@ -280,7 +280,7 @@ def signed_query(agent, target: str, need, **extra) -> dict:
 
 async def ask_peers(agent, need, limit: int = 3) -> list[Candidate]:
     """Ask friends' agents whether they know something that satisfies this need."""
-    friends = [f for f in sorted(agent.friends.items(), key=lambda kv: (agent.times_asked("friend", need.need_id, kv[0]), -agent.memory.friend_precision(kv[0])))[:limit]
+    friends = [f for f in sorted(agent.friends.items(), key=lambda kv: (0 if agent.as_before else agent.times_asked("friend", need.need_id, kv[0]), -agent.memory.friend_precision(kv[0])))[:limit]
                if agent.its_turn("friend", need.need_id, f[0])]
     out: list[Candidate] = []
     for did, res in await _all_answers(agent, {did: (url, signed_query(agent, did, need)) for did, url in friends}):

@@ -1236,7 +1236,7 @@ class ConsumerAgent(AgoraAgent):
     def _known_enough(self, producer: str, need) -> bool:
         """To get the order for a request that has been let down before."""
         n, _, _, there = self.memory.let_down.get(need.need_id, (0, 0.0, 0.0, ()))
-        kept = (self.memory.producers.get(producer) or {}).get("goods_kept" if need.kind == PHYSICAL else "bought_ok")
+        kept = sum(self.memory.kept_of(producer, self.trial_s)) if need.kind == PHYSICAL else (self.memory.producers.get(producer) or {}).get("bought_ok")
         return n == 0 or n == 1 and producer in there or bool(kept) or self.store.merchant_stats(producer)["buyers"] >= 3 ** (n - 1)
 
     def _came_to_nothing(self, c: Candidate, need, out: dict) -> None:
@@ -2010,7 +2010,8 @@ class ConsumerAgent(AgoraAgent):
             if offer["kind"] == PHYSICAL or not seller["goods_off"]:           # (a text for a cent does not make good that a coat never came)
                 self.memory.delivered(o["producer"])
             if offer["kind"] == PHYSICAL:
-                seller["goods_kept"] = round(seller["goods_kept"] + float(o.get("amount") or 0.0), 2)
+                self.memory.untried.setdefault(o["producer"], []).append([float(o.get("deliveredAt") or (clock.now() if at is None else at)), float(o.get("amount") or 0.0)])
+                self.memory.kept_of(o["producer"], self.trial_s)
         elif status == "refunded" and self._why_back(o) == NOT_WANTED:
             seller["not_wanted"] += 1                   # (what we had from them was what they said it was)
         elif status in ("refunded", "reclaimed"):       # sent back; or paid and never served
@@ -2373,8 +2374,10 @@ class ConsumerAgent(AgoraAgent):
         the moment it arrives. (A long list of sales does not make a seller known: its customers may be its own. Something that this principal has bought and
         kept cannot be made up. But a text for a cent says nothing about a coat for fifty, and so a seller is known only for goods, and up to twice of what they have
         kept of its goods in all: the seventeenth verification.) It costs an honest seller two or three days, as a rule once with each customer."""
-        return self.trial_s > 0 and offer["kind"] == PHYSICAL and not self.profile.trade and (order.get("ctx") or {}).get("purpose", "use") == "use" \
-            and float(order["amount"]) > 2 * (self.memory.producers.get(order["producer"]) or {}).get("goods_kept", 0.0)
+        if self.trial_s <= 0 or offer["kind"] != PHYSICAL or self.profile.trade or (order.get("ctx") or {}).get("purpose", "use") != "use":
+            return False
+        kept, lately = self.memory.kept_of(order["producer"], self.trial_s)
+        return float(order["amount"]) + lately > 2 * kept          # (together with what has been paid on arrival and may still turn out to be something else)
 
     async def follow_up_orders(self, only: str | None = None) -> list[tuple[Candidate, dict]]:
         """Orders paid into escrow that did not come to a close in the buying flow itself: the seller's

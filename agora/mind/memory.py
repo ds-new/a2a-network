@@ -78,6 +78,7 @@ class Memory:
         self.bought = Recent()    # offers already bought for a request (see done_with)
         self.unsafe = Recent()    # offers turned down as unsafe/blocked/untrusted (never reconsidered)
         self.sent_back: dict[str, list[float]] = {}      # what went back (see shelf_mark) -> when, each time. And under "off:<producer>": when it had called off orders
+        self.untried: dict[str, list[list[float]]] = {}  # a seller -> what this principal has of its goods, and has not had for long: [when it came, what it cost]
         self.no_at_once: dict[str, list[float]] = {}     # a seller -> when it last took back what it had agreed to, in that same moment (the last five times)
         # a need -> how often what was paid for it did not come and an hour had been lost; what was lost since the last time; when that was; and who had such things on offer
         # already when it happened first (but not whoever it was)
@@ -129,6 +130,19 @@ class Memory:
         """Something of theirs has come and was kept: what they called off before that is forgotten."""
         self.producers[producer].update(called_off=0, goods_off=0)
         self.sent_back.pop(f"off:{producer}", None)
+
+    def kept_of(self, producer: str, after_s: float) -> tuple[float, float]:
+        """What the goods of this seller cost that were kept and have been here for so long that it would have been found out if they were something else; and what those
+        cost that came since. (One good jacket for thirty, and then three that are none, for sixty, a hundred and eighty and five hundred, all in one afternoon, and each
+        of them paid on arrival for the one before it: the eighteenth verification.)"""
+        lately, now = self.untried.get(producer, []), clock.now()
+        if tried := [x for x in lately if now >= x[0] + after_s]:
+            c = self.producers[producer]
+            c["goods_kept"] = round(c["goods_kept"] + sum(cost for _, cost in tried), 2)
+            self.untried[producer] = lately = [x for x in lately if now < x[0] + after_s]
+        if not lately:
+            self.untried.pop(producer, None)
+        return (self.producers.get(producer) or {}).get("goods_kept", 0.0), round(sum(cost for _, cost in lately), 2)
 
     def was_let_down(self, need_id: str, by: str, lost_s: float, at: float | None = None, there: Callable[[], set[str]] = set) -> None:
         """What was paid for this request was called off, or never came, so many seconds after it had been ordered. (A few seconds are no loss: the next one is asked at once.)"""

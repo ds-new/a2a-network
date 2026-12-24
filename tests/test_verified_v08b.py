@@ -530,7 +530,7 @@ def test_strangers_cannot_hold_a_request_for_months():
         assert not alice.no_use(other, offer)
         alice.memory.was_let_down(other.need_id, "x", 2 * DAY)
         assert alice.no_use(other, offer)
-        alice.memory.producers["did:key:zSomebody"]["bought_ok"] = 1
+        alice.memory.producers["did:key:zSomebody"]["goods_kept"] = 20.0
         assert not alice.no_use(other, offer)
     run(scenario)
 

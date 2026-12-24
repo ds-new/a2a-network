@@ -542,3 +542,29 @@ def test_the_page_has_words_for_every_way_an_order_can_end():
     text = (Path(page.__file__).parent / "page.html").read_text()
     said = NOTHING_MOVED | CAME_BACK | {"completed", "delivered", "being_made", "undelivered", "unsettled", "returning"}
     assert [s for s in said if text.count(f"{s}: \"") < 2] == []
+
+
+def test_what_came_this_afternoon_has_not_been_kept_yet():
+    """One good jacket for thirty; then one that was none for sixty, one for a hundred and eighty and one for five hundred and forty, within three hours, and each of them was paid
+    on arrival, for the sake of the one before it."""
+    async def scenario(w):
+        shop, alice = shop_of(w), person(w)
+        await w.up()
+        mem, order = alice.memory, {"producer": shop.did, "ctx": {}}
+        goods = {"kind": PHYSICAL}
+        mem.producers[shop.did]["goods_kept"] = 30.0
+        assert not alice._on_trial({**order, "amount": 60.0}, goods)
+        mem.untried[shop.did] = [[clock.now(), 60.0]]                       # (that was paid on arrival)
+        assert alice._on_trial({**order, "amount": 1.0}, goods)
+        again = person(w, "alice")
+        st.restore_buyer(again, on_disk(st.snapshot_buyer(alice)))
+        assert again._on_trial({**order, "amount": 1.0}, goods)
+        clock.get_clock().advance(alice.trial_s)
+        assert not alice._on_trial({**order, "amount": 180.0}, goods) and alice._on_trial({**order, "amount": 181.0}, goods)
+        assert mem.producers[shop.did]["goods_kept"] == 90.0 and shop.did not in mem.untried
+        # what somebody buys every day from one they know is paid on arrival all the same
+        for _ in range(10):
+            assert not alice._on_trial({**order, "amount": 20.0}, goods)
+            mem.untried.setdefault(shop.did, []).append([clock.now(), 20.0])
+            clock.get_clock().advance(DAY)
+    run(scenario)
