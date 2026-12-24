@@ -272,6 +272,9 @@ def test_what_cannot_be_made_after_all_is_called_off_and_paid_back(tmp_path):
         clock.get_clock().advance(6 * DAY)            # ... and the day it was promised for goes by
         await s.follow_up_orders()
         assert not any(x["receipt"] for x in w.carrier.shipped.values()) and out["escrowId"] in s._orders
+        away(w, w.carrier)                            # the escrow is back, and will not say that nothing was sent before the carrier has said so
+        await s.follow_up_orders()
+        assert out["escrowId"] in s._orders and w.escrow.contracts[out["escrowId"]]["status"] == "funded"
         away(w)
         await s.follow_up_orders()
         assert out["escrowId"] not in s._orders and w.escrow.contracts[out["escrowId"]]["status"] == "cancelled" and not any(x["receipt"] for x in w.carrier.shipped.values())

@@ -1344,14 +1344,15 @@ class MerchantAgent(AgoraAgent):
                                           "amount": co["total"]["amount"]}))
         return None
 
-    async def _cancel_escrow(self, escrow: Peer, escrow_id: str, reason: str) -> None:
-        """We will not deliver: tell the escrow to send the buyer's money back."""
+    async def _cancel_escrow(self, escrow: Peer, escrow_id: str, reason: str) -> bool:
+        """We will not deliver: tell the escrow to send the buyer's money back. (False: it has not done so. It may want to hear from the carrier first.)"""
         instr = sign_instruction(self.key, {"type": "agora.cancel", "escrowId": escrow_id, "reason": reason})
         res = await self.ask(escrow, {"type": "agora.escrow.cancel", "instruction": instr})
         st = self.status_data(res, "agora.settlement")
         if st:
             await self.ingest([st["settlement"]])
             self.metrics.inc("orders_cancelled")
+        return bool(st)
 
     def _why_not(self, neg: dict | None, co_token: str, co: dict, data: dict, escrow_id: str) -> str | None:
         """Why an order whose money is in escrow cannot be filled, or None. No awaits: what this finds true
@@ -1618,8 +1619,8 @@ class MerchantAgent(AgoraAgent):
         if order.get("off"):          # (no carrier has ever heard of it. The escrow comes first: as long as it holds the money, we have to know what for)
             order["busy"] = True
             try:
-                if st["status"] in ("open", "funded"):
-                    await self._cancel_escrow(escrow, eid, "it cannot be made")
+                if st["status"] in ("open", "funded") and not await self._cancel_escrow(escrow, eid, "it cannot be made"):
+                    return                       # (the next tick will do)
             finally:
                 order.pop("busy", None)
             self.note("order_undone", {"id": eid})
