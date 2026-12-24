@@ -484,7 +484,8 @@ class ConsumerAgent(AgoraAgent):
         cap = card_price_cap(card, kind, cat)
         why = ("disliked-category" if cat in self.profile.dislikes else
                "min-quantity" if offer.get("minQuantity", 1) > card.get("maxQuantity", 1) else
-               "not-shippable" if kind == PHYSICAL and self.region not in offer["shipping"]["regions"] else
+               "not-shippable" if kind == PHYSICAL and (self.region not in offer["shipping"]["regions"]
+                                                        or int(offer["shipping"].get("leadDays", 0)) > self.profile.max_lead_days) else
                "too-expensive" if cap is not None and offer["price"]["amount"] > PRICE_SLACK * cap else None)
         return "subscribed" if producer in self.subscriptions else "cold", why
 
@@ -1375,7 +1376,7 @@ class ConsumerAgent(AgoraAgent):
                 # and only what is what the need asks for: before v0.7 a model could put a hundred free advertisements of any category before its principal
                 it, n = by_id[d.target], needs[d.args["need"]]
                 if need_fit(self, it, n) < NEED_FIT_MIN or n.need_id in free_for:
-                    veto(d, "duplicate" if n.need_id in free_for else "off-topic")
+                    veto(d, "off-topic" if need_fit(self, it, n) < NEED_FIT_MIN else "duplicate")
                     continue
                 d.action, d.args["free"] = "accept", True
                 free_for.add(n.need_id)
@@ -1545,6 +1546,7 @@ class ConsumerAgent(AgoraAgent):
             if (len(items) != 1 or items[0]["offerId"] != c.offer_id or items[0]["quantity"] != quantity
                     or items[0]["kind"] != c.kind or co["buyer"] != self.did or co["escrow"] not in self.escrows
                     or co["referral"]["chain"] != expected_chain or co["total"]["currency"] != offer["price"]["currency"]
+                    or (c.kind == PHYSICAL and int((co.get("shipping") or {}).get("leadDays", 0)) > self.profile.max_lead_days)
                     or (c.kind == PHYSICAL and (co.get("shipping") or {}).get("region") != self.region)
                     or (c.kind == PHYSICAL and co["shipping"].get("carrier") != self.logistics.did)
                     or (c.kind == INFORMATION and co.get("contentHash") != offer.get("contentHash"))):

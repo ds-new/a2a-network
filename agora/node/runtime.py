@@ -199,7 +199,7 @@ def _profile(cfg: NodeConfig) -> UserProfile:
     return UserProfile(likes=likes, dislikes=set(b.dislikes), stated_likes=set(likes), price_max=price_max,
                        default_price_max=b.default_price_max, info_price_max=b.info_price_max,
                        attention_per_tick=b.attention_per_tick, attention_per_day=b.attention_per_day,
-                       exact_words=b.exact_words, max_quantity=max_q, trade=trade, explore=b.explore,
+                       exact_words=b.exact_words, max_quantity=max_q, max_lead_days=b.max_lead_days, trade=trade, explore=b.explore,
                        browse=b.browse if b.browse is not None else not trade,
                        use_evidence=b.use_evidence, compare_quotes=b.compare_quotes, region=b.region,
                        disclosure=b.disclosure)

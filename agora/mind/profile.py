@@ -75,6 +75,8 @@ class UserProfile:
     explore: bool = True                 # may the agent occasionally show something outside stated interests?
     browse: bool = True                  # with attention to spare, does it look for what they might like among all it knows of?
     max_quantity: int = 2                # most units of one thing bought at once (a business buying inputs sets this high)
+    max_lead_days: int = 14              # goods that are made when they are ordered: how long this principal will wait for them, and
+    #                                      how long their money may be held for that (``shipping.leadDays`` of the offer and the checkout)
     trade: bool = False                  # buys inputs for its own production (raw materials, datasets)
     use_evidence: bool = True            # look for independent test reports before buying goods for a need
     compare_quotes: bool = True          # negotiate with several sellers for a need before committing to one

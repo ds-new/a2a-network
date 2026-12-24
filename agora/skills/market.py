@@ -49,7 +49,9 @@ def could_be(agent, item: Candidate, need) -> bool:
     return (o["kind"] == need.kind and o["category"] == need.category and o["producer"] != agent.did and o["producer"] not in agent.blocked
             and (not need.only_producer or o["producer"] == need.only_producer) and o.get("minQuantity", 1) <= need.quantity
             and price <= need.max_price * (1.15 if agent.haggle else 1.0) and not agent.done_with(o, need) and agent.memory.may_ask(o["offerId"])
-            and (o["kind"] != PHYSICAL or agent.profile.region in o["shipping"]["regions"]) and (price > 0 or o["offerId"] not in agent.memory.decided))
+            and (o["kind"] != PHYSICAL or (agent.profile.region in o["shipping"]["regions"]
+                                            and int(o["shipping"].get("leadDays", 0)) <= agent.profile.max_lead_days))
+            and (price > 0 or o["offerId"] not in agent.memory.decided))
 
 
 NEED_FIT_MIN = 0.55    # an offer with at least this fit is what a need asks for

@@ -106,9 +106,11 @@ class Listing:
     spec: dict | None = None         # its properties, where they matter (agora/sim/worded.py)
 
     def written(self) -> dict:
-        """As a node writes it down. v0.4 stops at an article with a field that it does not know, so what is newer (``least``, and from v0.7 ``to_order`` and
-        ``lead_days``) stands beside it: whoever goes back finds his shelf."""
-        return {k: v for k, v in asdict(self).items() if k not in ("least", "spec", "to_order", "lead_days")}
+        """As a node writes it down. v0.4 stops at an article with a field that it does not know, so what is newer (``least``, and from v0.7 ``to_order``
+        and ``lead_days``) stands beside it: whoever goes back finds his shelf. What is made to order is written down with nothing on the shelf, which is
+        the truth of it: a version that does not know the field finds no stock to sell instead of goods that were never made."""
+        return {k: v for k, v in asdict(self).items() if k not in ("least", "spec", "to_order", "lead_days")} | (
+            {"inventory": 0} if self.to_order else {})
 
     def made_yet(self) -> int:
         """Units of it that are made and not sold. What is made to order is made when it is paid for: until then there is nothing on any shelf, and nothing
@@ -356,7 +358,7 @@ class MerchantAgent(AgoraAgent):
             self.key, producer_url=self.rpc_url, kind=listing.kind, title=listing.title,
             description=listing.description, category=listing.category, tags=listing.tags,
             price=listing.list_price, inventory=listing.inventory if listing.kind == PHYSICAL else None,
-            ship_regions=listing.ship_regions or None, ship_days=3, lead_days=listing.lead_days,
+            ship_regions=listing.ship_regions or None, ship_days=3, lead_days=listing.lead_days if listing.to_order else 0,
             content=None if priced_info else listing.content,
             paid_content=listing.content if priced_info else None, teaser=listing.teaser,
             referral_bps=self.referral_bps,
@@ -366,7 +368,7 @@ class MerchantAgent(AgoraAgent):
         self.offer_of_sku[listing.sku] = (token, offer)
         self.sku_of_offer[offer["offerId"]] = listing.sku
         self.note("published", {"listing": listing.written(), "least": listing.least, "offer": token, "stock": dict(self.stock),
-                                **({"toOrder": [listing.to_order, listing.lead_days]} if listing.to_order else {}), **({"swept": swept} if swept else {}),
+                                **({"toOrder": [True, listing.lead_days, listing.inventory]} if listing.to_order else {}), **({"swept": swept} if swept else {}),
                                 **({"madeFor": [made_for["intentId"], str(made_for["text"])[:300]]} if made_for is not None else {})})
         if made_for is not None:
             self.was_made_for(made_for["intentId"], str(made_for["text"])[:300], offer)
@@ -856,8 +858,8 @@ class MerchantAgent(AgoraAgent):
         """A question that got no answer, or an answer that says nothing about these requests. If the service itself was not there, that says nothing about
         them. If it answered, something in them is what it would not answer: after the second time such a request is given up, so that it does not keep
         everybody else's from being answered."""
-        if not getattr(reader, "there", True):
-            return
+        if not getattr(reader, "there", True) or not getattr(reader, "put_it", True):
+            return                       # nobody was there, or nobody was asked (the day's questions were used up): no fault of theirs
         for r in requests:
             rid = r["intentId"]
             self._bad_asks[rid] += 1

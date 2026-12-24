@@ -112,6 +112,7 @@ class Reader:
         self.log, self.looks_on = log, looks_on
         self.answering = True            # (the last time it was asked)
         self.there = True                # ... and whether the service answered at all (False: it could not be reached)
+        self.put_it = True               # ... and whether the last question was put at all (False: the day's questions were used up)
         self._looked_at: set[tuple[str, str]] = set()      # while it only looks on: what it has been asked about
         self._calls = (0, 0)             # (day, calls made)
         self._for_others = 0             # ... of these, to read what others ask for
@@ -299,7 +300,9 @@ class Reader:
             return {}
         if not self._may_call(for_others=True, making=True):
             agent.metrics.inc("reader_waits")
+            self.put_it = False          # nobody was asked: that says nothing about these requests (they are asked about later)
             return None
+        self.put_it = True
         names, ids, shown = ShortNames(), {}, []
         for k, line in enumerate(lines):
             groups = []

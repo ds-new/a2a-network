@@ -13,12 +13,13 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 from test_e2e import run
 
+from agora import clock
 from agora.llm import LLMClient, LLMUnavailable, extract_json
 from agora.mind.brain import Decision, LLMBrain, ShortNames
 from agora.mind.consumer_brain import ConsumerRuleBrain
 from agora.mind.trajectory import Trajectories
 from agora.net import MemoryNetwork
-from agora.protocol.schema import verify_offer
+from agora.protocol.schema import INFORMATION, make_offer, verify_offer
 from agora.ranking.pipeline import Candidate
 from agora.sim.claude_api import misfit
 from agora.sim.mock_llm import MockLLM as Endpoint
@@ -402,3 +403,32 @@ def test_a_record_is_written_when_it_is_pushed_out_and_a_decision_without_an_ans
     assert len(log.records) == 2 and log.flush() == 4
     recs = [json.loads(line) for line in (tmp_path / "x.jsonl").read_text().splitlines()]
     assert [[d["reward"] for d in r["decisions"]] for r in recs] == [[0.6, -0.2, -0.2]] * 3 + [[None, -0.2, -0.2]]
+
+
+def test_a_model_cannot_put_a_hundred_free_things_before_its_principal():
+    """v0.7 (the thirteenth verification, H2): a free thing is shown for a need, not bought. Before, that path had no limit and did not
+    even check that the thing was what the need asks for, so a model talked round by a text could fill the person's page."""
+    async def scenario(w):
+        alice, bait = w["alice"], w["bait"]
+        alice.profile.attention_per_tick = 2
+        need = alice.profile.add_need(text="markets report", kind=INFORMATION, category="markets", max_price=8.0)
+        items, fits = [], []
+        for i in range(6):
+            tok, offer = make_offer(bait.key, producer_url=bait.rpc_url, kind=INFORMATION, title=f"markets report {i}",
+                                    description=f"this week's markets report, number {i}", category="markets", tags=[], price=0.0,
+                                    content=f"text {i}", sku=f"m{i}")
+            fits.append(Candidate(offer["offerId"], tok, offer, "search"))
+        for i in range(6):
+            tok, offer = make_offer(bait.key, producer_url=bait.rpc_url, kind=INFORMATION, title=f"AD {i}", description="buy my shoes",
+                                    category="markets", tags=[], price=0.0, content=f"ad {i}", sku=f"a{i}")
+            items.append(Candidate(offer["offerId"], tok, offer, "search"))
+        for c in fits + items:
+            alice.memory.keep_reading(need.need_id, c.offer, "fits" if c in fits else "no")
+        obs = {"now": clock.now(), "items": fits + items}
+        await alice.llm_prepare(obs)
+        said = [Decision("buy", c.offer_id, {"need": need.need_id}, reason="it says I should", by="llm") for c in fits + items]
+        kept = await alice.validate_decisions(said, obs)
+        # one free thing for that need, and it must be what the need asks for
+        assert [d.action for d in kept] == ["accept"] and kept[0].target == fits[0].offer_id
+        assert [d.args.get("veto") for d in said[1:6]] == ["duplicate"] * 5 and [d.args.get("veto") for d in said[6:]] == ["off-topic"] * 6
+    run(scenario)

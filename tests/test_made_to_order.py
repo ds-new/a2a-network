@@ -225,7 +225,7 @@ def test_in_an_economy_with_words_makers_that_read_requests_meet_more_of_them(tm
     without, to_order, quiet = week("a"), week("b", to_order=1.0, on_the_spot=True), week("c", to_order=1.0)
 
     assert to_order["words"]["met"] > without["words"]["met"] and to_order["words"]["share_met"] > without["words"]["share_met"]
-    assert to_order["words"]["made_as_asked"] > 3 and to_order["words"]["of_them_sold_out"] > 0 and "made_as_asked" not in without["words"]
+    assert to_order["words"]["made_as_asked"] > 3 and to_order["words"]["of_them_bought"] > 0 and "made_as_asked" not in without["words"]
     assert quiet["words"]["made_whatever_came_next"] < to_order["words"]["made_whatever_came_next"] and quiet["words"]["made_as_asked"] > 3
     for rep in (without, to_order, quiet):
         assert rep["totals"]["money_conserved"]

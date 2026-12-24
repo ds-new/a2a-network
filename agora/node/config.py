@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 
 from ..agents.social import SocialPrefs
 from ..llm import CLAUDE, tidy_key
-from ..protocol.schema import INFORMATION, PHYSICAL
+from ..protocol.schema import INFORMATION, MAX_LEAD_DAYS, PHYSICAL
 from ..protocol.social import SEEKING
 
 ROLES = ("consumer", "producer", "prosumer", "bank", "escrow", "logistics", "labeler")
@@ -138,6 +138,7 @@ class BuyConfig:
     attention_per_day: int | None = None   # default with a human principal: 12
     exact_words: bool = True               # without a model, buy for a need only if it says no more than its category; else show what comes closest
     max_quantity: int = 2
+    max_lead_days: int = 14                # how many days you will wait for something that is made when it is ordered (v0.7)
     trade: bool = False
     explore: bool = False
     browse: bool | None = None             # look for things nobody asked for, with attention to spare. Default: a person yes, a business no
@@ -435,7 +436,7 @@ def _capability(t: _Table) -> Capability:
         category=t.str("category"), kind=t.str("kind", choices=KINDS), unit_cost=t.num("unit_cost", lo=0),
         base_price=t.num("base_price", lo=0), inputs=t.numtable("inputs"), input_price=t.numtable("input_price"),
         min_quantity=t.num("min_quantity", 1, lo=1, integer=True), trade=t.bool("trade", False),
-        lead_days=t.num("lead_days", 3, lo=0, integer=True), paid_only=t.bool("paid_only", False))
+        lead_days=t.num("lead_days", 3, lo=0, hi=MAX_LEAD_DAYS, integer=True), paid_only=t.bool("paid_only", False))
     for ic in cap.input_price:
         if ic not in cap.inputs:
             raise ConfigError(f"{t.path}.input_price.{ic}", "is not listed in inputs")
@@ -569,7 +570,8 @@ def _buy(t: _Table) -> BuyConfig:
         default_price_max=t.num("default_price_max", 60.0, lo=0), info_price_max=t.num("info_price_max", 5.0, lo=0),
         attention_per_tick=t.num("attention_per_tick", 6, lo=0, integer=True),
         attention_per_day=t.num("attention_per_day", None, lo=0, integer=True), exact_words=t.bool("exact_words", True),
-        max_quantity=t.num("max_quantity", 2, lo=1, integer=True), trade=t.bool("trade", False),
+        max_quantity=t.num("max_quantity", 2, lo=1, integer=True), max_lead_days=t.num("max_lead_days", 14, lo=0, hi=MAX_LEAD_DAYS, integer=True),
+        trade=t.bool("trade", False),
         explore=t.bool("explore", False), browse=t.bool("browse", None), use_evidence=t.bool("use_evidence", True),
         compare_quotes=t.bool("compare_quotes", True), use_x_skills=t.bool("use_x_skills", False),
         checkout_items=items, needs=[_need(x) for x in t.tables("need")],

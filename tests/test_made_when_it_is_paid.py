@@ -17,7 +17,8 @@ from agora import clock
 from agora.agents.merchant import Listing
 from agora.crypto import KeyPair, jws_decode_unverified
 from agora.mind.reading import Reader
-from agora.protocol.schema import PHYSICAL, make_intent, verify_capability_card, verify_checkout, verify_offer, wording
+from agora.protocol.schema import (PHYSICAL, make_intent, make_offer, verify_capability_card, verify_checkout, verify_offer,
+                                   wording)
 
 
 @pytest.fixture(autouse=True)
@@ -287,4 +288,89 @@ def test_the_escrow_waits_as_long_as_making_the_thing_takes():
         waits = escrow._reclaimable_at({"funded_at": now, "locked_at": None, "co": co})
         assert waits == now + escrow.reclaim_after_s + 3 * 86400          # the buyer's money waits for the days it takes to make it
         assert escrow._reclaimable_at({"funded_at": now, "locked_at": None, "co": {**co, "shipping": {}}}) == now + escrow.reclaim_after_s
+    run(scenario)
+
+
+# --------------------------------------------------------------------------- what the fourteenth verification found
+
+
+def test_a_seller_cannot_hold_a_buyers_money_for_longer_than_it_will_wait():
+    """``shipping.leadDays`` makes the escrow wait that much longer before the buyer can take its money back. So a seller that puts 30 days
+    on a thing it has on the shelf would hold the money for a month: the buyer turns that away, and never signs a quote that says it."""
+    async def scenario(w):
+        shop, alice = w["shop"], w["alice"]
+        alice.profile.max_lead_days = 3
+        slow, _ = make_offer(shop.key, producer_url=shop.rpc_url, kind=PHYSICAL, title="coffee, in a month", description="beans",
+                             category="coffee", tags=["coffee"], price=20.0, inventory=5, ship_regions=["SG"], lead_days=30, sku="slow")
+        quick, _ = make_offer(shop.key, producer_url=shop.rpc_url, kind=PHYSICAL, title="coffee, soon", description="beans",
+                              category="coffee", tags=["coffee"], price=20.0, inventory=5, ship_regions=["SG"], lead_days=3, sku="quick")
+        need = alice.profile.add_need(text="coffee", kind=PHYSICAL, category="coffee", max_price=30.0)
+        from agora.skills.market import could_be  # noqa: PLC0415
+        assert not could_be(alice, cand(slow), need) and could_be(alice, cand(quick), need)
+        from agora.mind.consumer_brain import ConsumerRuleBrain  # noqa: PLC0415
+        assert ConsumerRuleBrain._hard_reject(alice, cand(slow), "ALLOW", {}) == "not-shippable"
+        assert ConsumerRuleBrain._hard_reject(alice, cand(quick), "ALLOW", {}) is None
+        # ... and what this agent's own seller publishes says the days only for what is made when it is ordered
+        to_order(shop)
+        shop.capabilities["apparel"]["lead_days"] = 3
+        shop.text_reader = Reads()
+        await shop.ingest([ask(stranger("waits"))])
+        assert await shop.make_to_order() == 1
+        made = one_made(shop)
+        assert verify_offer(shop.offer_of_sku[made.sku][0])["shipping"]["leadDays"] == 3
+        made.to_order = False                      # the same thing on the shelf: no days in the offer
+        await shop.publish(made)
+        assert "leadDays" not in verify_offer(shop.offer_of_sku[made.sku][0])["shipping"]
+    run(scenario)
+
+
+def test_the_days_the_questions_ran_out_are_not_held_against_a_request():
+    """A request is given up after two rounds in which the model would not answer it. The day's questions running out is not such a round."""
+    async def scenario(w):
+        shop = w["shop"]
+        made = to_order(shop)
+
+        class Budget(Reads):
+            """It answers at most once a day (the reader's own counting is what matters here)."""
+            def __init__(self):
+                super().__init__()
+                self.there, self.put_it, self.allow = True, True, True
+
+            async def configure(self, agent, requests, lines):
+                if not self.allow:
+                    self.put_it = False
+                    return None
+                self.put_it = True
+                return await super().configure(agent, requests, lines)
+        shop.text_reader = reader = Budget()
+        reader.allow = False
+        await shop.ingest([ask(stranger("waits"))])
+        for _ in range(4):                                 # four rounds in which nobody is asked
+            assert await shop.make_to_order() == 0
+            clock.get_clock().advance(3600)
+        assert shop.metrics.counters.get("gave_up_asking", 0) == 0 and not shop._asked_how
+        reader.allow = True
+        assert await shop.make_to_order() == 1 and len(made) == 1
+    run(scenario)
+
+
+def test_a_version_that_does_not_know_what_is_made_to_order_finds_nothing_to_sell():
+    """What a node writes down about a thing made to order says that the shelf holds none of it, because it does not."""
+    async def scenario(w):
+        shop = w["shop"]
+        to_order(shop)
+        shop.text_reader = Reads()
+        await shop.ingest([ask(stranger("asker"), quantity=2)])
+        assert await shop.make_to_order() == 1
+        made = one_made(shop)
+        assert (made.inventory, made.written()["inventory"]) == (2, 0)
+        from agora.node import store as st  # noqa: PLC0415
+        snap = json.loads(json.dumps(st.snapshot_seller(shop)))
+        assert snap["listings"][made.sku]["inventory"] == 0 and snap["to_order"][made.sku] == [made.lead_days, 2]
+        # this version reads its own state back whole
+        again = w["shop"].__class__("again", port=39999, escrows=list(shop.escrows.values()), logistics=shop.logistics,
+                                    capabilities=dict(shop.capabilities), http=shop.client.http)
+        st.restore_seller(again, snap)
+        back = again.listings[made.sku]
+        assert (back.to_order, back.inventory, back.lead_days, back.made_yet()) == (True, 2, made.lead_days, 0)
     run(scenario)

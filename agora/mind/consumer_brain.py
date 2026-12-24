@@ -335,6 +335,8 @@ class ConsumerRuleBrain:
             return "min-quantity"
         if it.kind == PHYSICAL and prof.region not in it.offer["shipping"]["regions"]:
             return "not-shippable"
+        if it.kind == PHYSICAL and int(it.offer["shipping"].get("leadDays", 0)) > prof.max_lead_days:
+            return "not-shippable"      # it is not there yet, and would be made in longer than this principal will wait (v0.7)
         if trust.get(it.producer, 0.5) < prof.min_trust:
             return "low-trust"
         return None

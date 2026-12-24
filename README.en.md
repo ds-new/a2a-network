@@ -63,6 +63,35 @@ are (`[[sell.line]]`). When somebody asks for something that is not on your shel
 the one thing that is asked for, makes as many as were asked for, and goes to their door with it; if it cannot be put together
 from your choices, nothing is made. For Opus, write `name = "claude-opus-5-6"`.
 
+## v0.7: verified first, then changed accordingly
+
+What the owner asked for was "carry out the suggestions". The first thing done in this version was to have two independent agents,
+neither of whom took part in writing it, verify v0.6: one went through the code, the other through the experiments and the claims. All
+numbers are in [runs/v0.7/RESULTS.en.md](runs/v0.7/RESULTS.en.md); how it went is in [docs/DESIGN-v0.7.md](docs/DESIGN-v0.7.md)
+(Chinese); both reports are in [docs/reports/](docs/reports/).
+
+**1. The one who read the code found 22 things, and the worst of them is an order that was wrong.** In v0.6 a maker made the goods as
+soon as its model had read the request: made, and paid for, before anybody had ordered them. One stranger with an invented identity and
+free requests could have a maker produce 120 pieces a day; requests that had been met elsewhere or had expired were made all the same;
+asked for 8, it made 6, and the asker could not buy them. Now the maker **offers first and makes when the order is paid**, which closes
+all five: a request withdrawn, expired or never meant costs its maker nothing. The price is that the buyer's money waits for the days it
+takes to make the thing — days that stand in the offer, that the buyer signs for, and that the escrow waits before allowing a refund.
+
+**2. The one who checked the claims overturned four of them.** The most important: "the share of requests met goes from 81% to 90%" left
+out a condition — that is where every maker can make everything; where each maker has half of the choices, ten seeds give 4 points more,
+which cannot be told from none. The other three: "it had not wronged anybody" is not so (101 of 190 "low-trust" refusals hit honest
+sellers); "deciding comes back between the rules and reading" contradicts its own table (it is below both); and half of the 86% on seed 28
+came from reading, not from making to order. All four are corrected in the documents.
+
+**3. Refunds now say why.** A buyer who sends something back can say whether it was not as described (which counts against the seller) or
+simply not wanted after all (which **does not**). That word travels in the escrow's settlement and in the record it signs; refund rates,
+trust and the labelers' arithmetic all leave it out. Why it matters: see 2 above — the record itself wrongs honest sellers, and the model
+judges by the record.
+
+**4. One lesson.** The most expensive fault (things made that nobody bought) had been through dozens of ten-seed runs and nobody saw it,
+because those runs counted "requests met" and "value created" and never "who ended up buying the thing that was made for one request".
+**What you do not count will not surface, however many times you run it.**
+
 ## v0.6: Opus 5.6 as the agents
 
 What the owner asked for: Claude Opus 5.6 behind the agents of the market, and the lead outside it as the one who decides what to
@@ -480,6 +509,8 @@ The longer list is in section 17 of the [architecture](docs/ARCHITECTURE.md), wh
 | [Protocol](docs/PROTOCOL.md) | every message and signed object (Chinese) |
 | [Node](docs/NODE.md) | running your own agent: configuration, files, the public Internet, the page, connecting a model (Chinese) |
 | [Scale](docs/SCALE.md) | 56 to 1000 agents (Chinese) |
+| [Design and record of v0.7](docs/DESIGN-v0.7.md) | What the two independent verifications found, two things the lead got wrong, what changed (Chinese) |
+| [The numbers of v0.7](runs/v0.7/RESULTS.en.md) | Five comparisons over ten seeds, and two weeks with Opus 5.6 |
 | [Design and record of v0.6](docs/DESIGN-v0.6.md) | Opus 5.6 as the agents: baseline, diagnosis, what was changed and what was withdrawn (Chinese) |
 | [Results of v0.6](runs/v0.6/RESULTS.en.md) | all tables, made from the records |
 | [Design and record of v0.5](docs/DESIGN-v0.5.md) | why it is the way it is, what was tried and dropped (Chinese) |
