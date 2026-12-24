@@ -1848,7 +1848,7 @@ class MerchantAgent(AgoraAgent):
         Otherwise it is called off, unless the parcel is on its way already."""
         order = self._orders.get(eid)
         escrow = self.escrows.get(order["escrow"]) if order else None
-        if order is None or order["fulfil"] is not None or order.get("busy") or escrow is None or (self.being_made(order) and not order.get("off")):
+        if order is None or order["fulfil"] is not None or order.get("busy") or escrow is None or (self.being_made(order) and not order.get("off")) or not self.its_turn("finish", eid, most=600.0):
             return
         try:
             st = self.status_data(await self.ask(escrow, {"type": "agora.escrow.status", "escrowId": eid}), "agora.escrow.status")

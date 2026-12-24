@@ -223,6 +223,8 @@ async def find_sellers(agent, need, enough: int = 3) -> int:
         return 0
     if _sellers_known(agent, need) >= enough and (not any((t, "sellers") in agent.store.shares for t in topics) or _here_already(agent, need)):
         return 0
+    if not agent.its_turn("find", need.need_id):
+        return 0
     agent.asked_around[need.category] = clock.now()   # once per tick and category, whatever comes of it
     if len(agent.asked_around) > 200:
         del agent.asked_around[next(iter(agent.asked_around))]
@@ -278,7 +280,8 @@ def signed_query(agent, target: str, need, **extra) -> dict:
 
 async def ask_peers(agent, need, limit: int = 3) -> list[Candidate]:
     """Ask friends' agents whether they know something that satisfies this need."""
-    friends = sorted(agent.friends.items(), key=lambda kv: -agent.memory.friend_precision(kv[0]))[:limit]
+    friends = [f for f in sorted(agent.friends.items(), key=lambda kv: (agent.times_asked("friend", need.need_id, kv[0]), -agent.memory.friend_precision(kv[0])))[:limit]
+               if agent.its_turn("friend", need.need_id, f[0])]
     out: list[Candidate] = []
     for did, res in await _all_answers(agent, {did: (url, signed_query(agent, did, need)) for did, url in friends}):
         out += _items_from_reply(_entries(agent, res), "friend", did, True)
@@ -288,7 +291,8 @@ async def ask_peers(agent, need, limit: int = 3) -> list[Candidate]:
 
 async def query_producers(agent, need, limit: int = 4) -> list[Candidate]:
     """Ask agents that make this kind of thing: those whose offers we have seen, and those whose
-    capability card says they can supply it (their shelf may be empty today; they can make to order)."""
+    capability card says they can supply it (their shelf may be empty today; they can make to order). A few at a time, and the next time those that have not
+    been asked yet (before v0.8 it was the same four every time, and the fifth, who had it, was never asked)."""
     latest: dict[str, tuple[float, str]] = {}
     for _, p in agent.store.offers.values():
         if p["category"] == need.category and p["kind"] == need.kind and p["producer"] not in agent.blocked \
@@ -308,9 +312,9 @@ async def query_producers(agent, need, limit: int = 4) -> list[Candidate]:
         # producers somebody has verifiably bought from come first: a capability card alone is a claim, and
         # claims are free, so card-only newcomers must not crowd proven producers out of the few we ask
         proven = agent.store.merchant_stats(kv[0])["buyers"] > 0
-        return (not proven, -agent.memory.trust(kv[0]))
+        return (0 if agent.as_before else agent.times_asked("seller", need.need_id, kv[0]), not proven, -agent.memory.trust(kv[0]))
 
-    targets = sorted(latest.items(), key=rank)[:limit]
+    targets = [t for t in sorted(latest.items(), key=rank)[:limit] if agent.its_turn("seller", need.need_id, t[0])]
     out: list[Candidate] = []
     for did, res in await _all_answers(agent, {did: (url, signed_query(agent, did, need, region=agent.profile.region)) for did, (_, url) in targets}):
         got = _items_from_reply(_entries(agent, res), "producer-query", did, False)

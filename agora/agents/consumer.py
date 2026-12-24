@@ -1226,6 +1226,7 @@ class ConsumerAgent(AgoraAgent):
                 (o.get("ctx") or {}).get("need") == need_id and not o.get("returning")
                 for o in self.open_orders.values()):
             need.status = "open"
+            self.fresh_start(need_id)
             if need.deadline is not None and since is not None and not self.as_before:
                 # While it was waited for, nobody was looking, and that time does not count: "look for two days" means two days of looking. (Until v0.8 the request had run out
                 # by the time that a fake was found out and sent back: its buyer had neither the thing nor anybody who went on looking for it.) What was waited for a minute moves
@@ -2266,7 +2267,11 @@ class ConsumerAgent(AgoraAgent):
         does not have the parcel yet."""
         order = sign_instruction(self.key, {"type": "agora.return-order", "checkout": checkout_token})
         carrier = self.carriers.get((jws_decode_unverified(checkout_token)[1].get("shipping") or {}).get("carrier"), self.logistics)
-        got = self.status_data(await self.ask(carrier, {"type": "agora.return", "order": order}), "agora.delivery")
+        try:
+            got = self.status_data(await self.ask(carrier, {"type": "agora.return", "order": order}), "agora.delivery")
+        except Exception:  # noqa: BLE001  it is away. The escrow has to hear all the same that this is not wanted: else the seller has its money when it comes back
+            self.metrics.inc("service_away")
+            return None
         return got["delivery"] if got else None
 
     def _verdict(self, eid: str, offer: dict) -> tuple[bool, int] | None:
@@ -2307,10 +2312,11 @@ class ConsumerAgent(AgoraAgent):
         for eid, o in list(self.open_orders.items()):
             escrow = self.escrows.get(o["escrow"])
             asked = now - self._asked_at.get(eid, float("-inf"))
-            # (what should be here and is not: asked about often at first, and then less and less often, down to once in ten minutes. A node has a round every two seconds)
-            late = now - max(float(o["at"]), o.get("dueAt") or 0.0)
+            # (what should be here and is not: asked about often at first, and then less and less often, down to once in ten minutes, since a node has a round every two
+            # seconds; and at once when a day comes on which something is to happen)
+            days = [t for t in (float(o["at"]), o.get("dueAt"), o["reclaimableAt"], o.get("decideBy")) if t is not None and t <= now]
             if only not in (None, eid) or o.get("busy") or escrow is None or (o.get("returning") and asked < 600.0) or (self._nothing_new(o, now) and asked < 3600.0) \
-                    or (only is None and o["reclaimableAt"] is not None and now < o["reclaimableAt"] and asked < min(600.0, 0.1 * late)):
+                    or (only is None and asked < min(600.0, 0.1 * (now - max(days, default=now))) and not any(now - asked < t for t in days)):
                 continue
             self._asked_at[eid] = now
             try:

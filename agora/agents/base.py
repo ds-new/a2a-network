@@ -167,6 +167,7 @@ class AgoraAgent:
         self.store.known, self.store.owner, self.store.lot = self.knows, self.did, lot_of(self.did)
         self._reacting: set[asyncio.Task] = set()      # to what has come in: not while whoever brought it waits
         self.silent: dict[str, float] = {}             # a bank, an escrow or a carrier we work with that did not answer -> since when (see ``ask``)
+        self._turns: dict[tuple, tuple[int, float]] = {}     # what is asked again and again -> how often it was, and when last (see ``its_turn``)
         self.rng = random.Random(rng_seed)
         self.net_rng = random.Random(f"{rng_seed}/net")   # whom to gossip with: must not shift the draws decisions are made with
         self.metrics = Metrics()
@@ -357,6 +358,27 @@ class AgoraAgent:
             raise
         self.silent.pop(peer.did, None)
         return res
+
+    def its_turn(self, *key, most: float = 3600.0) -> bool:
+        """May this be asked (again) now? What was asked a moment ago has the same answer still. A node has a round every two seconds, and in every one of them it asked the same
+        four sellers for the same thing that none of them had, seven thousand times an hour. So: three times at once, and then after twice as long every time, up to ``most``.
+        (A simulated round is eight hours: nothing changes there. ``fresh_start``: something has happened, and it begins anew.)"""
+        n, at = self._turns.pop(key, (0, 0.0))
+        now = clock.now()
+        if ok := n < 3 or now - at >= min(most, 2.0 ** (n - 1)):
+            n, at = n + 1, now
+        self._turns[key] = (n, at)
+        while len(self._turns) > 5_000:
+            del self._turns[next(iter(self._turns))]
+        return ok
+
+    def times_asked(self, *key) -> int:
+        return self._turns.get(key, (0, 0.0))[0]
+
+    def fresh_start(self, what: str) -> None:
+        """Whatever has been asked about this (a request, an order) may be asked again at once."""
+        for key in [k for k in self._turns if what in k]:
+            del self._turns[key]
 
     def there(self, peers) -> list[Peer]:
         """Those of them that answered when they were asked last, in the order given. (All of them, if that is none: somebody has to be asked.)"""
