@@ -118,7 +118,13 @@
 | `agora.accept` | `checkoutMandate`, `openCheckoutMandate`, `signed` | `agora.awaiting_funding {escrow, escrowUrl, checkout, amount}`。必须是对最新那张报价单的授权。不占库存，重复发送没有效果 |
 | `agora.funded` | `escrowId`, `checkout`, `checkoutMandate`, `openCheckoutMandate`, `signed`；可以发在任务上，也可以单独发（卖方重启过、任务过期了） | 卖方向托管方核实后锁定合约、发货，返回 `COMPLETED` + `agora.fulfilment {kind, delivery 或 content}`；履约不了就让托管方取消并全额退款，返回 `REJECTED`。同一张报价单只履行一次，再问一次得到同一份交付物。**接单之后才做的东西还没做好时，任务停在 `WORKING`，状态消息是 `agora.being_made {escrowId, readyAt}`（v0.8）；单独发来的询问得到同样的回答。做好、发出，任务才 `COMPLETED`** |
 
-**用哪家托管方、哪家承运方，由双方一起定。** `escrows[]`、`carriers[]` 是买方信得过、而且此刻联系得上的几家，按自己的偏好排；卖方取其中第一家自己也用、也联系得上的，写进报价单。没有 `carriers[]` 的（v0.7 的买方），用卖方自己的第一家，和以前一样。
+**用哪家托管方、哪家承运方，由双方一起定。** `escrows[]`、`carriers[]` 是买方信得过、而且此刻联系得上的几家，按自己的偏好排；卖方取其中第一家自己也用、也联系得上的，写进报价单；写别的，买方不认这张报价单。买方点名的承运方，是它点名的每一家托管方都认的（`agora.escrow.terms` 的 `carriers[]`），不然谈成了托管方也不收。没有 `carriers[]` 的（v0.7 的买方），用卖方自己的第一家，和以前一样。
+
+**没有说清楚账户在哪家银行的托管方，不经过它付钱。** 买方只有一家银行时例外：v0.7 的托管方不认识 `agora.escrow.terms`，那时它和买方在同一家银行，和以前一样。
+
+**最后一件，两个人都拿着报价单。** 报价单不留货。先付款的拿走，后付款的：卖方会按单再做的，也不能拿一张没写 `leadDays` 的报价单去做，这一单算卖完了，取消、退款。
+
+**做的期限从付款算起**，不是从卖方听说付款算起：`agora.escrow.status` 里的 `fundedAt`（v0.8）加上报价单的 `leadDays`。卖方停机太久、剩下的时间不够做，取消、退款。
 
 **做不了，就取消。** 卖方发现接了单的东西做不出来，用 `agora.cancel` 让托管方把钱退回去（`reason` 写明），不必等到取回时间；买方每小时问一次托管方，据此知道这一单没有了，重新去找。
 
@@ -126,7 +132,7 @@
 
 **卖方拿出来的交付物只是一个说法，买方自己验。** 实物：报价单上写明的那家承运方签的、对得上这张报价单的签收回执。信息：正文的哈希等于 Offer 承诺的，谁递过来都行；另一篇正文、但有卖方为这一单签的名，那是卖方作假的证据，拿去争议。除此之外什么都不说明：这一单仍然是「已付款、未交付」，继续跟进，到时间就取回货款。
 
-**只有 `checkout`（卖方签名的报价单）有约束力**，`unitPrice` 等是提示。买方每一轮都验证报价单：按总价除以数量算单价，核对买方、托管方、商品、数量、类型、推广链、币种、发货地区、承运方（`shipping.carrier`，必须是自己也用的几家之一：以后「送到没有」「退回没有」听它的）、几天能到（`days + leadDays` 不能比 Offer 说的长，v0.8）；付费信息还要求报价单里的 `contentHash` 等于 Offer 承诺的那个。报价单一小时有效，必须在有效期内付款（银行回执上的时间说了算，容许 5 分钟误差）。
+**只有 `checkout`（卖方签名的报价单）有约束力**，`unitPrice` 等是提示。买方每一轮都验证报价单：按总价除以数量算单价，核对买方、托管方、商品、数量、类型、推广链、币种、发货地区、承运方（`shipping.carrier`，必须是自己也用的几家之一：以后「送到没有」「退回没有」听它的）、几天能到（`days + leadDays` 不能比 Offer 说的长，`leadDays` 单独也不能：托管方的钱按它多留，v0.8）；付费信息还要求报价单里的 `contentHash` 等于 Offer 承诺的那个。报价单一小时有效，必须在有效期内付款（银行回执上的时间说了算，容许 5 分钟误差）。
 
 ### 2.6 银行
 
@@ -150,10 +156,10 @@
 
 | type | 谁能发 | 规则与返回 |
 |---|---|---|
-| `agora.escrow.terms` | 任何人 | v0.8。→ `agora.escrow.terms {bank, feeBps, carriers[], reclaimAfterHours, claimAfterHours, returnWithinDays}`：账户开在哪家银行，收多少，认哪几家承运方的话，等谁等多久。在几家银行有账户的买方，靠 `bank` 知道这一单该从哪里付 |
+| `agora.escrow.terms` | 任何人 | v0.8。→ `agora.escrow.terms {bank, feeBps, carriers[], reclaimAfterHours, claimAfterHours, returnWithinDays}`：账户开在哪家银行，收多少，认哪几家承运方的话，等谁等多久。在几家银行有账户的买方，靠 `bank` 知道这一单该从哪里付；靠 `carriers[]` 知道和它一起能点名哪几家承运方 |
 | `agora.escrow.open` | 买方 | `checkout`, `checkoutMandate`, `openCheckoutMandate`。托管方自己验一遍委托人的结账授权链，记住委托人。一张报价单只有一份合约。将来分不出去的（各级分成加托管费超过总价、收款人是托管方自己、收款账户根本不是一个 DID）、判断不了的（实物，而承运方不是它认识的那几家）当场不接。返回 `agora.escrow.opened {escrowId, payTo, amount, currency}` |
 | `agora.escrow.fund` | 任何人 | `escrowId`, `receipt`。回执的金额、币种、付款人、时间都对得上，合约转为 `funded`，返回 `agora.escrow.funded {reclaimableAt}`；否则原路退回，返回 `agora.escrow.fund_refused {reason, returned}`。每张回执只处理一次：要退的先记下来，再让银行退，从记下的那一刻起它不能再给任何订单付款；退回过的再拿来，得到的还是那句「已经退了」 |
-| `agora.escrow.status` | 任何人 | `escrowId` → `agora.escrow.status {status, checkoutHash, amount, delivered, reclaimableAt?, claimableAt?, settlement?}`；`escrowIds[]`（最多 200）→ `agora.escrow.statuses {orders[]}` |
+| `agora.escrow.status` | 任何人 | `escrowId` → `agora.escrow.status {status, checkoutHash, amount, delivered, fundedAt?, reclaimableAt?, claimableAt?, settlement?}`；`escrowIds[]`（最多 200）→ `agora.escrow.statuses {orders[]}` |
 | `agora.escrow.lock` | 卖方 | 发货前调用：买方的取回时间从此刻重新算一次，只算一次。返回 `agora.escrow.locked {deliverBy}` |
 | `agora.escrow.delivered` | 任何人 | `escrowId`, `proof`：承运方签名的签收回执，或卖方签名的内容（哈希必须等于报价单承诺的）。返回 `agora.escrow.delivery_noted {claimableAt}`。实物由承运方直接登记，不等卖方 |
 | `agora.escrow.collect` | 买方 | 取交付证明（信息商品就是内容本身），或已结算合约的结算。签名请求只能用一次。返回 `agora.escrow.proof {status, proof?, reclaimableAt?, claimableAt?, settlement?}`。买方离线太久、货款已被卖方领走的信息商品，内容再保留 30 天，付过的钱不白付 |
