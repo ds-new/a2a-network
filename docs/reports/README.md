@@ -30,6 +30,7 @@
 | `v0.8-verification-17a.md` | 第十七次验收：查第十六次的修复和 v0.8 的后半，4 个严重、10 个中等、10 个轻微 | `docs/DESIGN-v0.8.md` 第 9 节 |
 | `v0.8-verification-18a.md` | 第十八次验收：查第十七次的修复，2 个严重、8 个中等、13 个轻微 | `docs/DESIGN-v0.8.md` 第 9 节 |
 | `v0.8-verification-19a.md` | 第十九次验收：查第十八次的修复，1 个严重、2 个中等、3 个轻微 | `docs/DESIGN-v0.8.md` 第 9 节 |
+| `v0.8-verification-20a.md` | 第二十次验收：查第十九次的修复，没有严重的，3 个中等、3 个轻微 | `docs/DESIGN-v0.8.md` 第 9 节 |
 | `v0.6-worker.md` | v0.6 里答题的 Opus 5.6 子智能体看到的全部文字 | — |
 | `v0.7-worker.md` | v0.7 的同一份（端口、名字和上限不同） | — |
 | `v0.8-worker.md` | v0.8 的同一份 | — |
