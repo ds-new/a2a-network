@@ -285,6 +285,7 @@ def test_a_buyer_cannot_take_its_money_back_for_a_parcel_the_carrier_delivered()
         c = w.escrow.contracts[eid]
         assert c["delivered_at"] is None and c["locked_at"] is not None
         clock.get_clock().advance(w.escrow.reclaim_after_s + 60)
+        w.escrow._heard = clock.now()                        # (somebody has said something to it all the time)
         reclaim = {"type": "agora.escrow.reclaim"}
 
         async def take_back():

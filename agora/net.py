@@ -65,7 +65,8 @@ class _InMemory(httpx.AsyncClient):
         self._net = net
 
     def stream(self, method, url, *, content=None, headers=None, **kw):
-        if method == "POST" and isinstance(url, str) and isinstance(content, bytes) and not kw and "text/event-stream" not in (headers or {}).get("Accept", ""):
+        if method == "POST" and isinstance(url, str) and isinstance(content, bytes) and not kw and "text/event-stream" not in (headers or {}).get("Accept", "") \
+                and getattr(self._net.handle_async_request, "__func__", None) is MemoryNetwork.handle_async_request:       # (a test may have put something in the way)
             return self._net.post(url, content, headers or {})
         return super().stream(method, url, content=content, headers=headers, **kw)
 
