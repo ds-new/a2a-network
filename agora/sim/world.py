@@ -1244,7 +1244,11 @@ class World:
                 for _, o in await face.settle_waiting():
                     self._log_deal(face, o)
                     if o["status"] == "completed" and self.buyer_role[face.did] == "person":
-                        self.by_person[face.did].update(purchases=1, surplus=o["worth"] - o["amount"], spent=o["amount"])
+                        gain, need = o["worth"] - o["amount"], o.get("why") == "need"
+                        self.by_person[face.did].update(purchases=1, surplus=gain, spent=o["amount"])
+                        if (g := self.rounds[-1]["groups"].get("x" if face.skills.has("x_rank") else "no_x")) is not None:
+                            for k, more in (("surplus", gain), ("surplus_need" if need else "surplus_browsing", gain), ("spend", o["amount"]), ("need_purchases" if need else "principal_purchases", 1)):
+                                g[k] = round(g[k] + more, 2)
                 for n in face.profile.needs:              # (what came after the last round came all the same)
                     if n.need_id in self.need_log and n.status == "satisfied" and "satisfied" not in self.need_log[n.need_id]:
                         self.need_log[n.need_id].update(satisfied=clock.now(), satisfied_round=len(self.rounds))

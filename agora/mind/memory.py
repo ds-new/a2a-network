@@ -104,18 +104,19 @@ class Memory:
             for old in list(self.sent_back)[:1_000]:
                 del self.sent_back[old]
 
-    def called_off(self, producer: str, at: float | None = None) -> None:
+    def called_off(self, producer: str, at: float | None = None, goods: bool = True) -> None:
         """It took an order that was paid, and gave the money back. That can happen: somebody else was quicker, or it cannot be made. Whoever does it twice running gets no
         order for a while, whatever it has on offer (longer every time, until it has delivered something): a maker that can make nothing would otherwise have the same request,
         and the money for it, for weeks, two days at a time."""
         c = self.producers[producer]
         c["called_off"] += 1
+        c["goods_off"] += goods
         if c["called_off"] >= 2:
             self._not_again(f"off:{producer}", at)
 
     def delivered(self, producer: str) -> None:
         """Something of theirs has come and was kept: what they called off before that is forgotten."""
-        self.producers[producer]["called_off"] = 0
+        self.producers[producer].update(called_off=0, goods_off=0)
         self.sent_back.pop(f"off:{producer}", None)
 
     def was_let_down(self, need_id: str) -> None:
@@ -194,7 +195,7 @@ class Memory:
             return
         for did in list(self.producers):
             c = self.producers[did]
-            if not (c["bought_ok"] or c["refunded"] or c["positive"] or c["negative"] or keep(did)):
+            if not (c["bought_ok"] or c["refunded"] or c["positive"] or c["negative"] or c["called_off"] >= 2 or keep(did)):
                 del self.producers[did]
                 if len(self.producers) <= 0.8 * most:
                     return

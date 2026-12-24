@@ -26,6 +26,8 @@
 | `v0.7-verification-14.md` | 第十四次验收：查 v0.7 的新代码，2 个严重、3 个中等 | `docs/DESIGN-v0.7.md` 第 9 节 |
 | `v0.7-verification-15a.md` | 第十五次验收（甲，冻结之后）：查最终代码和文档，4 个要紧的（钱和货两处） | `docs/DESIGN-v0.7.md` 第 10 节 |
 | `v0.7-verification-15b.md` | 第十五次验收（乙，冻结之后）：查 v0.7 的实验和结论，3 条说法站不住 | `docs/DESIGN-v0.7.md` 第 10 节 |
+| `v0.8-verification-16a.md` | 第十六次验收：查 v0.8 的前半，8 个严重、10 个中等、3 个轻微 | `docs/DESIGN-v0.8.md` 第 9 节 |
+| `v0.8-verification-17a.md` | 第十七次验收：查第十六次的修复和 v0.8 的后半，4 个严重、10 个中等、10 个轻微 | `docs/DESIGN-v0.8.md` 第 9 节 |
 | `v0.6-worker.md` | v0.6 里答题的 Opus 5.6 子智能体看到的全部文字 | — |
 | `v0.7-worker.md` | v0.7 的同一份（端口、名字和上限不同） | — |
 

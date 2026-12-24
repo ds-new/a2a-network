@@ -199,7 +199,9 @@ const el = (tag, props = {}, ...kids) => {
   return e;
 };
 const money = (n) => Number(n ?? 0).toFixed(2);
-const day = (s) => new Date(s * 1000).toLocaleString(lang === "zh" ? "zh-CN" : "en-GB", { weekday: "short", hour: "2-digit", minute: "2-digit" });
+// (more than six days from now, or ago, the name of the day says nothing: then the date)
+const day = (s) => new Date(s * 1000).toLocaleString(lang === "zh" ? "zh-CN" : "en-GB", Math.abs(s - Date.now() / 1000) > 6 * 86400
+  ? { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" } : { weekday: "short", hour: "2-digit", minute: "2-digit" });
 const said = document.getElementById("said");
 let quiet;
 function say(text, bad = false) {

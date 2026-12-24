@@ -21,7 +21,7 @@ from agora.agents.merchant import Listing, NotWritten
 from agora.mind.profile import UserProfile
 from agora.node import store as st
 from agora.protocol.records import NOT_AS_DESCRIBED
-from agora.protocol.schema import INFORMATION, PHYSICAL, verify_offer
+from agora.protocol.schema import INFORMATION, PHYSICAL, make_offer, verify_offer
 
 
 @pytest.fixture(autouse=True)
@@ -646,4 +646,63 @@ def test_what_v07_calls_undelivered_and_is_not_open_any_more_has_come_back():
         alice.open_orders["e4"] = {"at": clock.now(), "amount": 24.0, "offer": "", "checkout": ""}
         st.paid_by_the_list(alice, rows)
         assert [x for _, x, _ in alice.paid] == [24.0]
+    run(scenario)
+
+
+def test_who_has_said_no_has_not_got_what_they_asked_for_whatever_becomes_of_the_money():
+    """The escrow was away when she said so, and the seller was first to ask it when it was back. The money was gone, and the request counted as met: nobody looked any more."""
+    async def scenario(w):
+        shop, other, alice = shop_of(w), shop_of(w, "other"), person(w)
+        await w.up()
+        need = asks(alice, ttl_s=2 * DAY)
+        await alice.ingest([await shop.produce("coffee")])
+        (first,) = (await alice.step())["purchases"]
+        assert need.status == "satisfied" and alice.principal.had
+        clock.get_clock().advance(58 * HOUR)
+        away(w, w.escrow)
+        await alice.judge(first["escrowId"], False, 1, NOT_AS_DESCRIBED)
+        assert need.status == "pending" and not alice.principal.had
+        clock.get_clock().advance(17 * HOUR)
+        w.net.away = set()
+        await shop.step()                                    # (it claims what it can)
+        assert w.escrow.contracts[first["escrowId"]]["status"] == "released"
+        await other.produce("coffee")
+        for _ in range(4):
+            await alice.ingest([tok for tok, _ in other.active_offer_tokens()])
+            await alice.step()
+            clock.get_clock().advance(HOUR)
+        assert need.status == "satisfied" and need.satisfied_by in other.sku_of_offer and not alice.open_orders.get(first["escrowId"])
+    run(scenario)
+
+
+def test_a_text_for_a_cent_does_not_make_good_that_a_coat_never_came():
+    async def scenario(w):
+        shop, alice = shop_of(w), buyer(w)
+        await w.up()
+        mem, tok = alice.memory, await shop.produce("coffee")
+        mem.called_off(shop.did)
+        order = {"producer": shop.did, "amount": 0.01, "at": clock.now(), "bank": w.bank.did, "ctx": {}}
+        text = make_offer(shop.key, producer_url=shop.rpc_url, kind=INFORMATION, title="a text", description="short", category="coffee", tags=["coffee"], price=0.01, paid_content="x", teaser="x")[0]
+        alice.order_ended({**order, "offer": text}, "completed")
+        assert mem.producers[shop.did]["called_off"] == 1
+        alice.order_ended({**order, "offer": tok, "amount": 20.0}, "completed")
+        assert mem.producers[shop.did]["called_off"] == 0
+        mem.called_off(shop.did, goods=False)                # (whoever only sells texts makes it good with a text)
+        alice.order_ended({**order, "offer": text}, "completed")
+        assert mem.producers[shop.did]["called_off"] == 0
+    run(scenario)
+
+
+def test_what_was_begun_counts_as_begun_after_a_crash_as_well():
+    """The opening was forgotten: a maker that had just begun its first five things wanted another five."""
+    async def scenario(w):
+        shop = jackets(w, shelf=True)
+        await w.up()
+        before, log = on_disk(st.snapshot_seller(shop)), []
+        shop.note = lambda op, data: log.append(on_disk({"op": op, "t": clock.now(), **data}))
+        await shop.produce("apparel")
+        clock.get_clock().advance(HOUR)
+        again = another(w, shop, before, *log)
+        assert again.selling_since == shop.selling_since and dict(again.batches) == dict(shop.batches) and again.wanted_units("apparel") == shop.wanted_units("apparel") == 3
+        assert await again.produce("apparel") is None and again.coming_units("apparel") == 5
     run(scenario)

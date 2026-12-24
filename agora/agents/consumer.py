@@ -1235,7 +1235,7 @@ class ConsumerAgent(AgoraAgent):
         if status == "rejected" and not self.as_before:          # (its seller has none, or not any more: that is so for every request, and until it says something else)
             self.memory.turned_down(c.offer_id)
             if out.get("backedOut"):             # it had agreed to a price, and signed it. That can happen once; whoever makes the best offer every time and never means it keeps others from selling
-                self.memory.called_off(c.producer)
+                self.memory.called_off(c.producer, goods=c.kind == PHYSICAL)
                 if need is not None:
                     self.memory.came_to_nothing(need.need_id, c.offer_id)
         if need is None or self.as_before or status not in NOTHING_CAME_OF_IT or status in ("rejected", "cannot_pay"):
@@ -1492,8 +1492,19 @@ class ConsumerAgent(AgoraAgent):
         order = self.open_orders[eid]
         self._order_changed(eid, verdict=[True, max(1, min(5, int(rating)))] if ok else [False, 1, why if why in (NOT_AS_DESCRIBED, NOT_WANTED) else None])
         self.found_out(order)
+        self._give_back(eid, order)
         self._asked_at.pop(eid, None)      # now, not when its turn comes
         return await self.settle_waiting(eid)
+
+    def _give_back(self, eid: str, order: dict) -> None:
+        """It was theirs for a day or two, and is not what it seemed to be: they still need one. (Said at once, and not when the carrier or the escrow has been heard: if one of
+        them was away, the request counted as met for good.)"""
+        if order.get("kept") and order.get("verdict") and not order["verdict"][0]:
+            offer = jws_decode_unverified(order["offer"])[1]
+            self._order_changed(eid, kept=False)
+            if hasattr(self.principal, "gave_back"):
+                self.principal.gave_back(offer, order["amount"])
+            self.not_theirs(order)
 
     def found_out(self, order: dict) -> None:
         """It had looked right, and was not what the offer said: as with a complaint, they deal with that seller no more. (Also what the log means that is read after a crash.)"""
@@ -1975,7 +1986,8 @@ class ConsumerAgent(AgoraAgent):
             self.paid.append((float(o["at"]), float(o["amount"]), self._paid_at(o)))
         if status == "completed":
             seller["bought_ok"] += 1
-            self.memory.delivered(o["producer"])
+            if offer["kind"] == PHYSICAL or not seller["goods_off"]:           # (a text for a cent does not make good that a coat never came)
+                self.memory.delivered(o["producer"])
             if offer["kind"] == PHYSICAL:
                 seller["goods_kept"] = round(seller["goods_kept"] + float(o.get("amount") or 0.0), 2)
         elif status == "refunded" and self._why_back(o) == NOT_WANTED:
@@ -1984,7 +1996,7 @@ class ConsumerAgent(AgoraAgent):
             seller["refunded"] += 1
             seller["negative"] += status == "reclaimed"
         elif status == "cancelled":
-            self.memory.called_off(o["producer"], at)
+            self.memory.called_off(o["producer"], at, goods=offer["kind"] == PHYSICAL)
         if status in ("cancelled", "reclaimed", "fund_refused") and need_id is not None and not self.as_before:
             self.memory.came_to_nothing(need_id, offer["offerId"])
             if status != "fund_refused" and days_until_there(offer.get("shipping")):
@@ -2218,16 +2230,12 @@ class ConsumerAgent(AgoraAgent):
                 return {**base, "status": "delivered", "amount": amount, "unitPrice": order["unitPrice"],
                         "listPrice": order["listPrice"], "escrowId": eid, **({"looksGood": True} if order.get("looksGood") else {})}
             ok, rating = verdict
-            if not ok and order.get("kept"):          # it was theirs for a day or two, and is not what it seemed to be: they still need one
-                self._order_changed(eid, kept=False)
-                if hasattr(self.principal, "gave_back"):
-                    self.principal.gave_back(offer, amount)
-                self.not_theirs(order)
             if not ok:
                 if not order.get("verdict"):
                     says = getattr(self.principal, "why_back", None)
                     why = says(offer) if callable(says) else None
                     self._order_changed(eid, verdict=[False, rating, why if why in (NOT_AS_DESCRIBED, NOT_WANTED) else None])     # it goes back, however long it takes to settle that
+                self._give_back(eid, order)
                 evidence = await self._return_receipt(checkout_token)
                 if evidence is None and order.get("returning") and order.get("toldWhy") == self._why_back(order):       # the escrow knows, and the parcel is still on its way
                     return {**base, "status": "returning", "amount": amount, "escrowId": eid}

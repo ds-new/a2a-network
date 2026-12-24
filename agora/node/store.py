@@ -741,7 +741,8 @@ def seller_catches_up(m, e: dict) -> None:
         m.stock.clear()
         m.stock.update(e["stock"])
     elif e["op"] == "batch_begun":
-        m.workshop[e["id"]] = _batch(e["batch"])
+        m.workshop[e["id"]] = b = _batch(e["batch"])
+        m._count_batch(b["listing"], e["t"])
         m.stock.clear()
         m.stock.update(e["stock"])
     elif e["op"] == "batch_off":

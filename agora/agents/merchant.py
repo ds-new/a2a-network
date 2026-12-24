@@ -642,9 +642,10 @@ class MerchantAgent(AgoraAgent):
             if (shown := self.listings.get(sku)) is not None and shown.to_order:
                 shown.inventory = shown.made_already                  # (one that came back is there, and can be had)
 
-    def _count_batch(self, lst: Listing) -> None:
+    def _count_batch(self, lst: Listing, at: float | None = None) -> None:
+        """(Also what the log means that is read after a crash: ``at`` is when it was.)"""
         self.batches[lst.category] += 1
-        self.selling_since.setdefault(lst.category, clock.now())
+        self.selling_since.setdefault(lst.category, clock.now() if at is None else at)
         self.metrics.inc("units_made", lst.inventory)
         self.metrics.inc("made_at_cost", lst.inventory * lst.cost)
 
