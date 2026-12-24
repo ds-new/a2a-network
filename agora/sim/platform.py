@@ -67,7 +67,7 @@ class Platform:
         sku = m.sku_of_offer.get(offer["offerId"], "") if m is not None else ""
         lst = m.listings.get(sku) if sku else None
         return (lst is not None and m.offer_of_sku[sku][1]["offerId"] == offer["offerId"]
-                and (offer["kind"] == INFORMATION or lst.inventory >= quantity))
+                and (offer["kind"] == INFORMATION or m.can_be_had(lst) >= quantity))
 
     def through_us(self, c: Candidate) -> Candidate:
         """Everything bought here is bought through the platform, which is how it gets its commission: as the

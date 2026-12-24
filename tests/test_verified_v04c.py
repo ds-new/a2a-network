@@ -631,7 +631,7 @@ def test_what_a_model_goes_and_gets_is_at_todays_price():
         await alice.ingest([await shop.publish(thing("n1", 20.0))])
 
         async def finds(agent, name, **kw):
-            return [cand(old)]
+            return [cand(old)] if name == "search_local" else {}
         alice.skills.call = finds
         obs = {"items": []}
         (brief,) = await alice.llm_skill_call("search_local", {}, obs)

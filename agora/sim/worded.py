@@ -21,6 +21,7 @@ from .. import clock
 from ..agents.consumer import Reaction
 from ..agents.merchant import Listing
 from ..mind.reading import FITS, NO, OPEN, Reader
+from ..protocol.records import NOT_WANTED
 from ..protocol.schema import INFORMATION, PHYSICAL, wording
 from . import words
 from .world import HOUR, Principal
@@ -86,6 +87,10 @@ class WordedPrincipal(Principal):
         if ok and (ask := self._asked_for(offer)) is not None and ask["met"] is None:
             ask["met"] = clock.now()
         return ok, rating
+
+    def _fault(self, offer: dict) -> str:
+        """What is not what they asked for says so in its text: their agent has picked the wrong thing, and its seller has done nothing wrong."""
+        return super()._fault(offer) if self.suits(offer) else NOT_WANTED
 
     def kept(self, offer: dict, amount: float) -> None:
         if self.suits(offer):
@@ -170,7 +175,8 @@ class StandInSeller(Reader):
         """What can be made here for whom, by what is true: the line of that kind of thing, and of each group a choice that is what they ask for (where they ask for
         nothing, the first). It errs as a model was measured to: says that something cannot be made that can (``overlooks``), and makes what misses one point,
         instead of that, or of saying that it cannot be made (``takes_wrong``)."""
-        out = {}
+        out: dict = {}
+        self.said_nothing_about = set()
         for r in requests:           # (whoever asks in the same words asks for the same)
             ask = next((a for p in self.world.principals.values() for a in reversed(getattr(p, "asked", ())) if a["text"] == r["text"]), None)
             for k, line in enumerate(lines) if ask is not None else ():
@@ -217,11 +223,24 @@ def summary(world) -> dict:
     agents = [c.metrics.counters for c in world.consumers]
     sellers = [m.metrics.counters for m in world.sellers]
     to_order = {}
-    if world.cfg.to_order is not None:       # what makers made by what a request said: how many things, of them as asked, and how many of them were sold
+    if world.cfg.to_order is not None:
+        # What makers offered by what a request said, and what came of it. Since v0.7 the thing is made when an order for it is paid, so an offer that
+        # nobody took cost its maker nothing; "bought" counts the orders, and "by who asked" those by the agent whose request it was made for (an
+        # offer stands for everybody, and several makers may offer the same thing for one request).
+        # (whose request it was made for: by the words it was made for, which the maker keeps beside the thing. The request itself is gone from
+        # everybody's store by the end of the week: it ran out)
+        asked_by = {a["text"]: c.did for c in world.consumers for a in getattr(world.principals[c.did], "asked", ())}
         made = [(m, sku) for m in world.sellers for sku in m.made_for.values() if sku in m.listings]
-        to_order = {"made_as_asked": int(sum(m.get("made_as_asked", 0) for m in sellers)), "of_them_sold_out": sum(m.listings[sku].inventory == 0 for m, sku in made),
+        for_whom = {(m.did, sku): asked_by.get(m.asked_words.get(sku, "")) for m, sku in made}
+        orders = [(m, sku, o) for m, sku in made for o in m._orders.values() if o.get("sku") == sku]
+        to_order = {"made_as_asked": int(sum(m.get("made_as_asked", 0) for m in sellers)),
+                    "of_them_bought": len({(m.did, sku) for m, sku, _ in orders}),
+                    "of_them_bought_by_who_asked": len({(m.did, sku) for m, sku, o in orders
+                                                        if o["buyer"] == for_whom.get((m.did, sku))}),
                     "sellers_asked_what_to_make": int(sum(m.get("asked_what_to_make", 0) for m in sellers)),
-                    "made_whatever_came_next": int(sum(m.get("made_to_order", 0) for m in sellers))}
+                    "made_whatever_came_next": int(sum(m.get("made_to_order", 0) for m in sellers)),
+                    "made_whatever_came_next_honest": int(sum(m.metrics.counters.get("made_to_order", 0) for m in world.sellers
+                                                              if world.meta[m.did]["honest"]))}
     return {"requests": len(asked), "somebody_had_it": sum(had), "met": len(met), "share_met": round(len(met) / len(asked), 3) if asked else None, **to_order,
             "share_met_of_those_somebody_had": round(sum(a["met"] is not None for a, h in zip(asked, had) if h) / max(1, sum(had)), 3),
             "hours_until_met": round(statistics.median((a["met"] - a["at"]) / HOUR for a in met), 1) if met else None, **{k.replace(": ", "_").replace(" ", "_"): v for k, v in sorted(got.items())},

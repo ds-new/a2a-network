@@ -186,18 +186,18 @@
 
 | typ | 签名者字段 | 主要字段 |
 |---|---|---|
-| `agora.offer+jws` | `producer` | `offerId`, `kind`(physical/information), `title`, `description`, `category`, `tags`, `price{amount,currency}`, `referral{bps,maxDepth}`, `createdAt`, `expiresAt`, `sku?`；实体另有 `inventory`, `shipping{regions,days}`；信息另有 `license`，免费带 `content`，付费带 `contentHash` 和 `teaser`。可选：`for`、`insteadOf`（只给一个人的价，见 2.2）、`minQuantity`（起订量）、`trade`（别人生产用的投入，不给最终用户看）、`about{producer, category, score, offerId?, settlement?}`（这是一篇评测，见第 8 节） |
+| `agora.offer+jws` | `producer` | `offerId`, `kind`(physical/information), `title`, `description`, `category`, `tags`, `price{amount,currency}`, `referral{bps,maxDepth}`, `createdAt`, `expiresAt`, `sku?`；实体另有 `inventory`, `shipping{regions,days,leadDays?}`（`leadDays`：这东西现在没有，接单之后要几天做出来，最多 30 天；v0.7）；信息另有 `license`，免费带 `content`，付费带 `contentHash` 和 `teaser`。可选：`for`、`insteadOf`（只给一个人的价，见 2.2）、`minQuantity`（起订量）、`trade`（别人生产用的投入，不给最终用户看）、`about{producer, category, score, offerId?, settlement?}`（这是一篇评测，见第 8 节） |
 | `agora.capability+jws` | `agent` | `capId`, `agentUrl`, `categories{品类: {kind, priceFrom, leadDays, madeToOrder, minQuantity, advises?, trade?}}`, `regions[]`, `issuedAt`, `expiresAt`（默认 72 小时，最长 7 天），最多 12 个品类。供给卡：我能供应什么 |
 | `agora.interest+jws` | `agent` | `cardId`, `agentUrl`, `kinds[]`, `categories{品类: 权重}`, `avoid[]`, `priceMax{品类: 价格}`, `maxPerDay`, `maxQuantity`, `trade`, `region`, `disclosure`, `for?`（开给谁；`public` 的卡没有这一项）, `looks?`（只有不自己找的写，值是 `false`）, `issuedAt`, `expiresAt`（默认 72 小时）。兴趣卡：我愿意收什么 |
 | `agora.intent+jws` | `consumer` | `intentId`, `consumerUrl`, `text`, `kind`, `category`, `maxPrice`, `quantity`, `region`, `trade`, `expiresAt` |
 | `agora.endorsement+jws` | `endorser` | `endorsementId`, `offerId`, 根节点带 `offer`(令牌)，非根节点带 `parent`(上级背书令牌), `comment?` |
 | `agora.feedback+jws` | `from` | `to`, `offerId`, `decision`(accept/reject/purchased), `reasons[]`（第 5 节）, `at`；卖方只计入自己推过或答复过这张 Offer 的智能体发来的，同一智能体对同一张 Offer 的同一种 `decision` 只计一次 |
-| `agora.checkout+jws` | `merchant` | `checkoutId`, `buyer`, `lineItems[]`（`offerId`, `sku?`, `title`, `category`, `kind`, `quantity`, `unitPrice`）, `shipping{region, days, fee, carrier}`（信息为空）, `total`, `escrow`, `referral{bps,chain[]}`, `contentHash`, `payTo?`, `round`, `iat`, `exp` |
+| `agora.checkout+jws` | `merchant` | `checkoutId`, `buyer`, `lineItems[]`（`offerId`, `sku?`, `title`, `category`, `kind`, `quantity`, `unitPrice`）, `shipping{region, days, fee, carrier, leadDays?}`（信息为空；`leadDays` 抄自报价，托管方据此多等这些天再许可「没收到货」的退款）, `total`, `escrow`, `referral{bps,chain[]}`, `contentHash`, `payTo?`, `round`, `iat`, `exp` |
 | `agora.payment-receipt+jws` | `bank` | `transactionId`, `payer`, `payee`, `amount`, `currency`, `reference`, `at` |
 | `agora.delivery+jws` | `carrier` | `shipmentId`, `checkoutHash`, `merchant`, `buyer`, `status`(delivered/returned) |
 | `agora.content+jws` | `producer` | `offerId`, `buyer`, `content`, `contentHash` |
-| `agora.settlement+jws` | `escrow` | `escrowId`, `checkout`(令牌), `checkoutHash`, `merchant`, `buyer`, `offerIds[]`, `kind`, `category`, `amount`, `currency`, `status`(released/refunded/cancelled), `reason`, `splits[]`, `escrowFee`, `at`。签名人必须就是报价单里 `escrow` 指定的那个托管方 |
-| `agora.record+jws` | `escrow` | `sellers{DID: {sales, buyers, refunds, cancelled, complaints, gmv}}`, `at`。卖方不能隐瞒自己的退款，买方也不用保存全网的结算；可信程度等于签它的托管方，而那是买方本来就托付货款的一方 |
+| `agora.settlement+jws` | `escrow` | `escrowId`, `checkout`(令牌), `checkoutHash`, `merchant`, `buyer`, `offerIds[]`, `kind`, `category`, `amount`, `currency`, `status`(released/refunded/cancelled), `reason`, `said?`（v0.7：退货的人自己说的原因，`not-as-described` 或 `not-wanted`，最多 40 字），`splits[]`, `escrowFee`, `at`。签名人必须就是报价单里 `escrow` 指定的那个托管方 |
+| `agora.record+jws` | `escrow` | `sellers{DID: {sales, buyers, refunds, cancelled, complaints, gmv, notWanted?}}`（`notWanted`：退款里有多少是买方自己说「东西没问题，是我不要了」，v0.7：这些不算在卖方头上，也不算进退款率）, `at`。卖方不能隐瞒自己的退款，买方也不用保存全网的结算；可信程度等于签它的托管方，而那是买方本来就托付货款的一方 |
 | `agora.review+jws` | `reviewer` | `reviewId`, `settlement`(令牌，且必须以评价者为买家), `subject`, `rating` 1–5 |
 | `agora.label+jws` | `labeler` | `labelId`, `subject`, `subjectType`, `label`(fraud/scam-risk/hash-mismatch/…), `severity`, `evidence[]`, `exp` |
 | `agora.social+jws` | `agent` | `cardId`, `agentUrl`, `adult: true`, `topics{话题: 0–1}`, `languages[]`, `region`, `seeking[]`（friends / activity-partner / language-exchange / professional）, `about`, `issuedAt`, `expiresAt`（7 天）。不含姓名和联系方式；只给出示了自己社交卡的智能体看，不进 gossip |

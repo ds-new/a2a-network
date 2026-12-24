@@ -34,6 +34,7 @@ from .brain import AGAIN, Decision, ShortNames
 from .skills import Skill
 
 FITS, OPEN, NO = "fits", "open", "no"
+_LINE = re.compile(r"L([0-9]{1,4})")        # how a line of products is named in a question (int("²") raises, and "²".isdigit() is true)
 LONGEST = 700             # characters of a description that are read; what stands behind that counts as not said
 
 SYSTEM = """You read for the agent of a person who is looking for something. You get what they ask for, in their own words, and offers of sellers. For each request, say which of the offers are what it asks for.
@@ -70,8 +71,12 @@ _LIST = {"type": "array", "items": {"type": "string"}}
 def _by_title(why: str, names: ShortNames, offers: list[dict]) -> str:
     """What decided it, for those who were not there: "i2" is the second offer of one question, and of the next it is another. (It stood in the agent's memory and
     on the principal's page like that; a model that decides read it there, next to other things called i2.)"""
+    def quoted(title: str) -> str:
+        """A seller's words, as they go into the agent's memory and on its principal's page: in quotation marks, on one line, and nothing of them read as
+        markup or as a line of its own."""
+        return "'" + re.sub(r"\s+", " ", title[:48]).replace("'", "") + "'"
     titles = {o["offerId"]: o["title"] for o in offers}
-    return re.sub(r"\bi\d+\b", lambda m: f"'{titles[names.long[m.group()]][:48]}'" if names.long.get(m.group()) in titles else m.group(), why)
+    return re.sub(r"\bi\d+\b", lambda m: quoted(titles[names.long[m.group()]]) if names.long.get(m.group()) in titles else m.group(), why)
 
 
 SCHEMA = _record(requests={"type": "array", "items": _record(id={"type": "string"}, why={"type": "string"}, fits=_LIST, open=_LIST)}, steers=_LIST)
@@ -106,9 +111,12 @@ class Reader:
         self.client, self.max_items, self.calls_per_day, self.timeout = client, max_items, calls_per_day, timeout
         self.log, self.looks_on = log, looks_on
         self.answering = True            # (the last time it was asked)
+        self.there = True                # ... and whether the service answered at all (False: it could not be reached)
         self._looked_at: set[tuple[str, str]] = set()      # while it only looks on: what it has been asked about
         self._calls = (0, 0)             # (day, calls made)
         self._for_others = 0             # ... of these, to read what others ask for
+        self._for_making = 0             # ... and of those, to ask what is to be made for them
+        self.said_nothing_about: set[str] = set()      # requests the last answer said nothing at all about
 
     def skill(self) -> Skill:
         return Skill("read_offers", "Which of these offers are what the open needs ask for, by their words.", {"items": "candidate item ids"},
@@ -116,20 +124,29 @@ class Reader:
 
     @property
     def counts(self) -> bool:
-        """Is what it says about a text what counts?"""
+        """Is what it says about a text what counts? (Not when the last question got no answer: then the rules about words count, and the next question is put all the same.)"""
         return self.answering and not self.looks_on
 
-    def _may_call(self, for_others: bool = False) -> bool:
+    @property
+    def reads(self) -> bool:
+        """Is there a model to ask at all? (It may not have answered the last question: that is no reason never to ask again. Before v0.7 one unanswered
+        question stopped a maker with nothing but lines from making anything until it was restarted.)"""
+        return not self.looks_on
+
+    def _may_call(self, for_others: bool = False, making: bool = False) -> bool:
         """The day's questions are for the whole day: a quarter of them at once, the rest as the hours go by. So nobody who sends one new text after
         the other can have them used up by noon; what has come in until the next one is read together. ``for_others``: to read what strangers
-        ask for. That can take half of them at most, or somebody who invents requests could have them all, and nothing is read for our own principal."""
+        ask for. That can take half of them at most, or somebody who invents requests could have them all, and nothing is read for our own principal.
+        ``making``: to ask what is to be made for them, which has a quarter of its own inside that half (before v0.7 the two shared it, and reading what
+        strangers asked for came first: with a stream of odd requests, nothing was made for hours)."""
         if self.calls_per_day is None:
             return True
         day, hours = divmod(clock.now(), 86400.0)
         if self._calls[0] != day:
-            self._calls, self._for_others = (day, 0), 0
+            self._calls, self._for_others, self._for_making = (day, 0), 0, 0
         now = self.calls_per_day * (0.25 + 0.75 * hours / 86400.0)
-        return self._calls[1] < now and (not for_others or self._for_others < int(now / 2))
+        mine = self._for_making if making else self._for_others - self._for_making
+        return self._calls[1] < now and (not for_others or (self._for_others < int(now / 2) and mine < int(now / 4)))
 
     def unread(self, agent, needs: list, items: list) -> tuple[list, list]:
         """The requests and the offers there is something to find out about: of several that say the same, one, and if there are more than are read at a time, the
@@ -237,25 +254,28 @@ class Reader:
         tags = [t for t in offer.get("tags", ()) if t.lower() not in f"{title} {text}".lower() and t != offer["category"]]
         return {"title": title, **({"text": text[:LONGEST]} if text else {}), **({"tags": tags[:10]} if tags else {})}
 
-    async def _ask(self, agent, messages: list[dict], for_others: bool = False, schema: dict = SCHEMA, form=_reading) -> dict | None:
+    async def _ask(self, agent, messages: list[dict], for_others: bool = False, schema: dict = SCHEMA, form=_reading, making: bool = False) -> dict | None:
         for last in (False, True):
             self._calls, self._for_others = (self._calls[0], self._calls[1] + 1), self._for_others + for_others
+            self._for_making += making
             agent.metrics.inc("llm_calls")
             try:
                 content = await self.client.chat(messages, schema=schema, timeout=self.timeout)
             except LLMUnavailable as exc:
+                self.there = not exc.free     # (it answered, and had no answer to this; or nobody was there)
                 if exc.free:                 # (an hour without the service would use up the day, and nothing would be read when it is back)
                     self._calls, self._for_others = (self._calls[0], self._calls[1] - 1), self._for_others - for_others
                 if (memory := getattr(agent, "memory", None)) is not None:
                     memory.record("llm_fallback", error=str(exc)[:120])
                 return None
+            self.there = True
             messages.append({"role": "assistant", "content": content})
             try:
                 if (said := form(extract_json(content))) is not None:
                     return said
             except (ValueError, AttributeError):
                 pass
-            if last or not self._may_call(for_others):
+            if last or not self._may_call(for_others, making):
                 return None
             messages.append({"role": "user", "content": AGAIN})
         return None
@@ -277,7 +297,7 @@ class Reader:
         (which line, which choice of each of its groups). None: no answer could be had, and the question is still to be put."""
         if not requests or not lines:
             return {}
-        if not self._may_call(for_others=True):
+        if not self._may_call(for_others=True, making=True):
             agent.metrics.inc("reader_waits")
             return None
         names, ids, shown = ShortNames(), {}, []
@@ -291,13 +311,14 @@ class Reader:
             shown.append({"id": f"L{k + 1}", "category": line["category"], "makes": str(line["makes"])[:120], "choices": groups})
         ask = {"requests": [{"id": r["id"], "asks": r["text"], "category": r["category"], **({"pieces": r["quantity"]} if r["quantity"] > 1 else {})} for r in requests], "lines": shown}
         messages = [{"role": "system", "content": MAKE}, {"role": "user", "content": json.dumps(names.shorten(ask), ensure_ascii=False)}]
-        said = await self._ask(agent, messages, True, MAKE_SCHEMA, _making)
+        said = await self._ask(agent, messages, True, MAKE_SCHEMA, _making, making=True)
         self.answering = said is not None
         agent.metrics.inc("reader_failed", said is None)
         out: dict[str, tuple[int, list[int]]] = {}
-        by_id = {r["id"]: r for r in requests}
+        by_id, said_about = {r["id"]: r for r in requests}, set()
         for r in names.restore(said)["requests"] if said is not None else ():
-            ask_, line = by_id.get(r["id"]), (int(r["line"][1:]) - 1 if r["line"][:1] == "L" and r["line"][1:].isdigit() else -1)
+            said_about.add(r["id"])
+            ask_, line = by_id.get(r["id"]), (int(r["line"][1:]) - 1 if _LINE.fullmatch(r["line"]) else -1)
             if ask_ is None or not 0 <= line < len(lines) or (lines[line]["kind"], lines[line]["category"]) != (ask_["kind"], ask_["category"]):
                 continue
             chosen = [ids[c] for c in r["choose"] if c in ids]
@@ -311,6 +332,9 @@ class Reader:
             self.log.add(agent=agent.did, drive="make", phase=None, messages=messages, decisions=made, kept={id(d) for d in made}, calls=sum(m["role"] == "assistant" for m in messages),
                          fallback=said is None, instead=None)
         agent.metrics.inc("asked_what_to_make", len(requests) if said is not None else 0)
+        # what the answer says nothing at all about has not been read, and is asked about again (which is not the same as "it cannot be made here",
+        # which the model says by naming no line)
+        self.said_nothing_about = {r["id"] for r in requests if r["id"] not in said_about} if said is not None else set()
         return out if said is not None and not self.looks_on else {} if said is not None else None
 
     @staticmethod

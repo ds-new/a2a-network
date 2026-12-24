@@ -60,6 +60,7 @@ from ..protocol.store import GOSSIP_KINDS
 from ..skills.market import says_more
 from ..skills.wording import asks_more
 from . import store as st
+from . import writing
 from .config import Capability, ConfigError, NodeConfig, SellConfig
 from .page import Page, buyers_view, sellers_view
 from .principal import AutoPrincipal, HumanPrincipal
@@ -125,9 +126,9 @@ def buy_face(agent: AgoraAgent) -> ConsumerAgent | None:
     return agent if isinstance(agent, ConsumerAgent) else None
 
 
-def listing_factory(sell: SellConfig, seller: MerchantAgent) -> Callable[[str, bool, float], Listing | None]:
+def listing_factory(sell: SellConfig, seller: MerchantAgent, base_dir: Path) -> Callable[[str, bool, float], Listing | None]:
     """MerchantAgent.make_listing from the [[sell.product]] templates: the one that was asked for by its words, or
-    else the one that has been off the shelf longest."""
+    else the one that has been off the shelf longest. ``base_dir``: where the configuration is, and what it names."""
     caps: dict[str, Capability] = {c.category: c for c in sell.capabilities}
     turn: Counter = Counter()
     seller.makes_to_wish = True
@@ -136,16 +137,26 @@ def listing_factory(sell: SellConfig, seller: MerchantAgent) -> Callable[[str, b
     seller.lines = {c: [{"makes": ln.makes, "choices": ln.choices, "template": ln} for ln in sell.lines if ln.category == c] for c in caps if any(ln.category == c for ln in sell.lines)}
     seller.on_the_spot = False       # (and nothing is made at a guess for a request that it can read)
 
-    def to_order(category: str, price: float, wish: dict) -> Listing:
+    def to_order(category: str, paid: bool, price: float, wish: dict) -> Listing:
         ln = wish["line"]["template"]
         said = [ln.choices[g][c] for g, c in enumerate(wish["choice"])]
-        return Listing(kind=PHYSICAL, sku=f"{category}-{os.urandom(4).hex()}", title=f"{ln.title or ln.makes}, {said[0]}"[:120], description="; ".join(said), category=category,
-                       tags=list(ln.tags) or [category], ttl_hours=ln.ttl_hours, list_price=price, cost=seller.unit_cost(category), inventory=ln.inventory,
-                       ship_regions=list(sell.regions), min_quantity=caps[category].min_quantity)
+        # what it is comes first, then every choice that was made: whoever reads the offer has to see what the thing is, and two things of one line
+        # have to say different things about themselves (before v0.7 the title held the first choice alone, and the description the choices alone)
+        common = dict(sku=f"{category}-{os.urandom(4).hex()}", title=f"{ln.title or ln.makes}, {said[0]}"[:120],
+                      description=f"{ln.makes}: " + "; ".join(said), category=category,
+                      tags=list(ln.tags) or [category], ttl_hours=ln.ttl_hours)
+        if caps[category].kind == PHYSICAL:
+            return Listing(kind=PHYSICAL, list_price=price, cost=seller.unit_cost(category), inventory=ln.inventory, ship_regions=list(sell.regions),
+                           min_quantity=caps[category].min_quantity, **common)
+        return Listing(kind=INFORMATION, list_price=price if paid or caps[category].paid_only else 0.0, content=wish["content"], **common)
+
+    async def write_to_order(wish: dict) -> str | None:
+        return await writing.write(wish["line"]["template"], wish["choice"], base_dir)
+    seller.write_to_order = write_to_order
 
     def make(category: str, paid: bool, price: float) -> Listing | None:
         if seller.wish is not None and "line" in seller.wish:
-            return to_order(category, price, seller.wish)
+            return to_order(category, paid, price, seller.wish)
         temps = [p for p in sell.products if p.category == category]
         if not temps:
             return None   # (sold by hand only: see ``MerchantAgent.only_by_hand``)
@@ -287,7 +298,7 @@ def build_agent(cfg: NodeConfig, *, identity: dict, services: Services, http=Non
                               **kw)
     seller, buyer = sell_face(agent), buy_face(agent)
     if seller is not None:
-        seller.make_listing = listing_factory(cfg.sell, seller)
+        seller.make_listing = listing_factory(cfg.sell, seller, cfg.source.parent if cfg.source is not None else Path.cwd())
     if buyer is not None:
         buyer.confirm_within_s = cfg.principal.confirm_within_hours * 3600.0
     if model is not None:
@@ -853,8 +864,9 @@ def _offer_brief(s: MerchantAgent, p: dict) -> dict:
     sku = s.sku_of_offer.get(p["offerId"])
     lst = s.listings.get(sku) if sku else None
     return {"offerId": p["offerId"], "title": p["title"], "category": p["category"], "kind": p["kind"],
-            "price": p["price"]["amount"], "inventory": lst.inventory if lst and p["kind"] == PHYSICAL else None,
-            "minQuantity": p.get("minQuantity", 1)}
+            "price": p["price"]["amount"], "inventory": lst.made_yet() if lst and p["kind"] == PHYSICAL else None,
+            "minQuantity": p.get("minQuantity", 1), **({"toOrder": s.can_be_had(lst), "leadDays": lst.lead_days} if lst is not None and lst.to_order else {}),
+            **({"madeFor": s.asked_words[sku], "description": p.get("description", "")[:200]} if sku in s.asked_words else {})}
 
 
 def _decision_brief(d: dict) -> dict:

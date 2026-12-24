@@ -11,7 +11,7 @@ from test_reading import Model, errs
 from agora import clock
 from agora.agents.merchant import Listing
 from agora.mind.reading import Reader
-from agora.protocol.schema import PHYSICAL, verify_offer
+from agora.protocol.schema import PHYSICAL, verify_offer, wording
 from agora.sim import words
 from agora.sim.mock_llm import MockLLM
 from agora.sim.run import run_world
@@ -93,7 +93,7 @@ class Reads:
     async def read_requests(self, agent, requests, offers):
         for r in requests:
             for o in offers:
-                agent.answers[r["intentId"], f"{o['title']}\n{o.get('description', '')}"] = "no"
+                agent.answers[r["intentId"], wording(o)] = "no"
 
     async def configure(self, agent, requests, lines):
         self.asked.append([r["text"] for r in requests])

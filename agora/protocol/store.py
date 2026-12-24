@@ -36,7 +36,7 @@ from typing import Callable, Iterable
 from .. import clock
 from ..crypto import SeenGood, SignatureError, jws_decode_unverified
 from .packing import Known
-from .records import verify_label, verify_record, verify_review, verify_settlement
+from .records import not_wanted, verify_label, verify_record, verify_review, verify_settlement
 from .schema import (TYP, ProtocolError, article, card_is_for, endorsement_chain, verify_capability_card, verify_intent,
                      verify_interest_card, verify_offer)
 
@@ -759,24 +759,25 @@ class ObjectStore:
         for p in self.settlements_for_merchant(did):
             if not self._trusted(p):
                 continue
-            row = by_escrow.setdefault(p["escrow"], {"sales": 0, "refunds": 0, "gmv": 0.0, "who": set()})
+            row = by_escrow.setdefault(p["escrow"], {"sales": 0, "refunds": 0, "unwanted": 0, "gmv": 0.0, "who": set()})
             if p["status"] == "released":
                 row["sales"] += 1
                 row["gmv"] += p["amount"]
                 row["who"].add(p["buyer"])
             elif p["status"] == "refunded":
                 row["refunds"] += 1
-        sales = refunds = buyers = complaints = 0
+                row["unwanted"] += not_wanted(p)
+        sales = refunds = unwanted = buyers = complaints = 0
         gmv = 0.0
         told = self.records.get(did) or {}
         for esc in set(by_escrow) | set(told):
             here, says = by_escrow.get(esc), told.get(esc)
             if says is not None and (here is None or says["sales"] + says["refunds"] >= here["sales"] + here["refunds"]):
-                sales, refunds = sales + says["sales"], refunds + says["refunds"]
+                sales, refunds, unwanted = sales + says["sales"], refunds + says["refunds"], unwanted + says.get("notWanted", 0)
                 buyers, gmv = buyers + says["buyers"], gmv + says["gmv"]
                 complaints += says["complaints"]
             elif here is not None:
-                sales, refunds = sales + here["sales"], refunds + here["refunds"]
+                sales, refunds, unwanted = sales + here["sales"], refunds + here["refunds"], unwanted + here["unwanted"]
                 buyers, gmv = buyers + len(here["who"]), gmv + here["gmv"]
         newest: dict[str, dict] = {}   # one review per order counts: the latest (a buyer may find out later)
         for k in self.reviews_by_subject.get(did, ()):
@@ -787,8 +788,11 @@ class ObjectStore:
         # "buyers": distinct paying buyers. Trust is built on this, not on "sales": one partner buying
         # again and again (or a second identity of the seller) must not look like a crowd.
         # "complaints": buyers who confirmed an order and found out later; only the escrow's record has them.
-        return {"sales": sales, "buyers": buyers, "refunds": refunds, "complaints": complaints, "gmv": round(gmv, 2),
-                "refund_rate": min(1.0, (refunds + complaints) / max(1, sales + refunds)),
+        # "refunds": all orders that were paid back, "unwanted": those of them that were as described, by the word of who sent them back.
+        # These say nothing about the seller, for or against, so "settled" and "refund_rate" leave them out.
+        settled = sales + refunds - unwanted
+        return {"sales": sales, "buyers": buyers, "refunds": refunds, "unwanted": unwanted, "complaints": complaints, "gmv": round(gmv, 2),
+                "settled": settled, "refund_rate": min(1.0, (refunds - unwanted + complaints) / max(1, settled)),
                 "rating": sum(ratings) / len(ratings) if ratings else None, "n_ratings": len(ratings)}
 
     def offer_popularity(self, offer_id: str) -> dict:

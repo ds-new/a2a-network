@@ -350,7 +350,7 @@ class Market:
         for name, m, cat in (("farm", farm, "raw:coffee"), ("maker", maker.seller, "coffee")):
             sold = sum(c["co"]["lineItems"][0]["quantity"] for c in goods if c["co"]["merchant"] == m.did)
             made = self.made(name, cat)
-            left = sum(lst.inventory for lst in m.listings.values() if lst.category == cat)
+            left = sum(lst.made_yet() for lst in m.listings.values() if lst.category == cat)
             expect(made == sold + left, f"{name}: made {made} {cat}, sold {sold}, {left} on the shelf")
         bought = sum(c["co"]["lineItems"][0]["quantity"] for c in goods if c["payer"] == maker.buyer.principal_did)
         used = self.made("maker", "coffee")

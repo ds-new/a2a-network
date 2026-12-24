@@ -124,6 +124,10 @@ async def week(args, out: Path) -> None:
         kw.update(since_v06)
     elif args.to_order is not None or args.at_a_guess_too or args.needs_keep_their_worth:      # this script, taken along to the code of the baseline
         raise SystemExit("the code this script stands in knows nothing of making to order")
+    if "say_why" in SimConfig.__dataclass_fields__:            # v0.7: who sends something back says why
+        kw["say_why"] = args.say_why
+    elif args.say_why != 1.0:
+        raise SystemExit("the code this script stands in knows nothing of what is said when something is sent back")
     if args.no_model:
         kw.update(exact_words=args.exact_words, stand_in=None if args.stand_in is None else dict(zip(("takes_wrong", "overlooks", "asks"), [*args.stand_in, 0.0, 0.0, 0.0][:3])))
         rep = await run_world(SimConfig(**kw), out / "report", verbose=True)
@@ -174,6 +178,7 @@ def main(argv: list[str] | None = None) -> int:
     k.add_argument("--no-model", action="store_true")
     k.add_argument("--exact-words", action="store_true")
     k.add_argument("--stand-in", type=float, nargs="*", metavar="P")
+    k.add_argument("--say-why", type=float, default=1.0, metavar="SHARE", help="of those who send something back: how many say why (v0.7; 0 is how it was before)")
     args = ap.parse_args(argv)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)

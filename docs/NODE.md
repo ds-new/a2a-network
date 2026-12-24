@@ -97,10 +97,30 @@ makes = "a winter jacket"                       # 这是什么
 choices = [["size M", "size L", "size XL"],     # 一组选项：每组里挑一个
            ["with a hood", "stand-up collar, no hood"],
            ["black", "signal orange"]]
-inventory = 6                                   # 一条求购最多做几件
+inventory = 6                                   # 一条求购最多报几件（实物；v0.7 起不再是「先做几件」）
 ```
 
-别人广播的求购，你货架上没有一样是它要的，模型就去读这条求购，从这些选项里说出该做哪一条线、每组选哪一个；有一组说不出来，或者它说「这里做不了」，就不做。做出来的件数就是对方要的件数，描述里写明每一个选项，然后上门答复那条求购。写了 `[[sell.line]]` 的节点不再为这类求购「随便做一批碰运气」（测下来六批里只有一批对路）。要有 `[model]`（不能是 `looks_on`）；只对实物；每个品类每天最多做 6 批，谁来问都算在内（陌生人的求购不能让你无限地开工）。只写 `[[sell.line]]`、不写 `[[sell.product]]` 也可以：货架上什么都不摆，全部接单再做。
+别人广播的求购，你货架上没有一样是它要的，模型就去读这条求购，从这些选项里说出该做哪一条线、每组选哪一个；有一组说不出来，或者它说「这里做不了」，就不做。然后上门答复那条求购，报价里写明每一个选项和要几天做好。要有 `[model]`（不能是 `looks_on`）；每个品类每天最多 6 条这样的报价，谁来问都算在内。只写 `[[sell.line]]`、不写 `[[sell.product]]` 也可以：货架上什么都不摆，全部接单再做。
+
+**v0.7：先报价，付款之后再做。** v0.6 是模型一读懂就把货做出来——没人下单也做了，原料也花了。独立验收（`docs/reports/v0.6-verification-13a.md`）算出这样一天能被一个陌生人骗出 120 件货。现在：读懂了只是挂出一份报价（件数就是对方要的件数，能力里的 `lead_days` 写进报价，第三方托管就多等这几天再许可退款），**货是在钱进托管之后才做的**（`order_taken`）——所以请求撤了、过期了、或者被别人先买走，你一分钱都没花。被别人先买走时，原来问的那个人会重新得到一份报价。要做的东西在网页的「卖出」里：每一个选项、给谁做的、付没付钱（`mode = "human"` 的话，这就是你要动手做、要寄出去的清单；仿真里由物流智能体代送）。
+
+信息类的线（`parts` / `program`，v0.7）：见下。
+`[[sell.line]]` 的文字怎么来（v0.7，只对 `kind = "information"`）：两选一。
+
+```toml
+[[sell.line]]
+category = "travel"
+makes = "a travel guide"
+choices = [["Kyoto", "Sapporo"], ["for December to February", "for June to August"], ["with children under ten", "bars and night life"]]
+parts = [["kyoto.md", "sapporo.md"],            # 每个选项对应你自己的一段文字，按组拼起来
+         ["winter.md", "summer.md"],
+         ["kids.md", "nightlife.md"]]           # 某个选项不加文字就写 ""
+# program = ["python3", "write.py"]             # 或者：你自己的程序来写（二选一，不能都写）
+# seconds = 60                                  # 它最多跑多久（默认 60）
+# env = ["MY_TABLE"]                            # 它能看见哪几个环境变量（默认一个都没有，API key 也没有）
+```
+
+`parts` 的文件每次现读（你改了下一份就是新的；某个文件没了就这一份不做）。`program`：选项以一行 JSON 从标准输入给它（`{"category","makes","choices","picked"}`，**不含**对方写的求购原文），它把成品写到标准输出；超时连同它启动的子进程一起杀掉，退出码不是 0、输出为空、不是 UTF-8、超过 60000 字符都算没做出来，日志里写明原因。文字做好之后和实物一样：挂报价、对方买了才给内容。两个人要的是同一份（同一条线、同一组选项），只写一次，两边都用这一份。
 
 **[buy]**：`region`、`disclosure`（public / subscribers / private）、`budget`（每 30 天的上限）、`max_item_price`、`max_order_amount`、`likes`、`dislikes`、`price_max`、`default_price_max`、`info_price_max`、`attention_per_tick`、`attention_per_day`（真人默认 12）、`exact_words`、`max_quantity`（同一样东西一次最多买几件，默认 2；写在授权里，要得更多的需求当场拒绝）、`trade`、`browse`（注意力有空时，自己去找你可能喜欢的；个人默认开，做生意的默认关。个人关掉它，兴趣卡上会写明，卖家就把公开的东西也送上门来，由它挡一道再给你看）、`explore`（偶尔看点你没提过的）、`use_evidence`、`compare_quotes`、`use_x_skills`。`[[buy.need]]`：`text`、`kind`、`category`、`max_price`、`quantity`、`ttl_hours`、`purpose`，只在第一次启动时加入。`[[buy.checkout_item]]`：授权允许买什么，不写就按上面的设置推出来。
 

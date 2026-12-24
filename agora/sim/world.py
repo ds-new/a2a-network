@@ -56,6 +56,7 @@ from ..mind.reading import Reader
 from ..mind.trajectory import Trajectories
 from ..net import HttpServerGroup, MemoryNetwork, free_port
 from ..protocol import store as object_store
+from ..protocol.records import NOT_AS_DESCRIBED, not_wanted
 from ..protocol.schema import INFORMATION, PHYSICAL
 from ..ranking.for_you import reputation_scores
 from ..ranking.pipeline import Candidate
@@ -198,6 +199,8 @@ class SimConfig:
     detect: float = 0.7           # chance that a counterfeit is recognized on arrival
     find_out: float = 0.85        # ... and if not, that its owner finds out within a few days
     defects: float = 0.08         # chance that honest goods arrive broken, for the worst maker (none for a perfect one)
+    say_why: float = 1.0          # share of persons who say, when they send something back, whether it was not as described or not what they wanted after all
+    #                               (the others say nothing, and it counts against the seller, as all of them did before v0.7)
     reentry: bool = True          # a counterfeit seller that has been found out comes back under a new name
     wash: int = 0                 # customers a counterfeit seller invents for itself when it opens
     resale: bool = True           # reviewers sell the samples they tested
@@ -422,6 +425,13 @@ class Principal:
             return False, 1
         return True, max(1, min(5, round(1 + 4 * lst.quality + self.rng.gauss(0, 0.5))))
 
+    def why_back(self, offer: dict) -> str | None:
+        """A fake, or broken: not what the offer said. (Their own draw, once for everybody: whoever says why always does.)"""
+        return self._fault(offer) if random.Random(f"{self.world.cfg.seed}/{self.name}/says why").random() < self.world.cfg.say_why else None
+
+    def _fault(self, offer: dict) -> str:
+        return NOT_AS_DESCRIBED
+
     def on_refund(self, offer: dict) -> None:
         if not self.world.cfg.defects:
             self.cheated_by.add(offer["producer"])
@@ -474,6 +484,9 @@ class Business:
         if offer["category"] in self.inputs:   # a supplier's quote worth keeping on file
             return Reaction(actions={"click", "favorite"}, dwell_time=20.0)
         return Reaction(actions={"not_dwelled"})
+
+    def why_back(self, offer: dict) -> str | None:
+        return NOT_AS_DESCRIBED if self.world.cfg.say_why else None
 
     def inspect(self, offer: dict) -> tuple[bool, int]:
         lst = self.world.truth[offer["offerId"]]
@@ -1295,7 +1308,7 @@ class World:
                 "acceptance": round(acc / (acc + rej), 3) if acc + rej else None,
                 "blocked_by": len(m.blocked_by), "subscribers": len(m.subscribers),
                 "sales": sum(1 for s in mine if s["status"] == "released"),
-                "refunds": sum(1 for s in mine if s["status"] == "refunded"),
+                "refunds": sum(1 for s in mine if s["status"] == "refunded"), "as_described_and_not_wanted": sum(not_wanted(s) for s in mine),
                 "revenue": round(sum(sp["amount"] for s in mine if s["status"] == "released"
                                      for sp in s["splits"] if sp["role"] == "merchant"), 2),
                 "reputation": round(statistics.fmean(reps), 3) if reps else 0.0,
@@ -1603,8 +1616,9 @@ class World:
         """What a maker ends the run holding: goods made and not sold, inputs bought and not used."""
         shelf = [lst for lst in seller.listings.values() if lst.kind == PHYSICAL]
         return {"units_sold": int(seller.metrics.counters.get("units_sold", 0) - seller.metrics.counters.get("units_taken_back", 0)),
-                "units_unsold": int(sum(lst.inventory for lst in shelf)),
-                "unsold_at_cost": round(sum(lst.inventory * lst.cost for lst in shelf), 2),
+                # what is made to order is made when it is paid for: an offer of it that nobody took is nothing on a shelf and nothing spent (v0.7)
+                "units_unsold": int(sum(lst.made_yet() for lst in shelf)),
+                "unsold_at_cost": round(sum(lst.made_yet() * lst.cost for lst in shelf), 2),
                 "inputs_left": int(sum(seller.stock.values())),
                 "markdowns": int(seller.metrics.counters.get("markdowns", 0))}
 

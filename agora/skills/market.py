@@ -99,8 +99,10 @@ def track_record(st: dict) -> float:
     strangers are cheap to stage: a seller can be its own customer for the price of the escrow's fee. So they
     raise this from 0.5 to 0.75 at most, which four of them do. Refunds and complaints take a real purchase
     each, paid to the seller, and the seller cannot hide them. So their share of all orders (with a weak prior
-    of one in twenty) pulls this down without a floor: at two in five nothing is left."""
-    n, bad = st["sales"] + st["refunds"], st["refunds"] + st["complaints"]
+    of one in twenty) pulls this down without a floor: at two in five nothing is left. (What a buyer sent back and
+    calls as described is no news about the seller, and counts on neither side.)"""
+    back = st["refunds"] - st.get("unwanted", 0)
+    n, bad = st["sales"] + back, back + st["complaints"]
     share = (bad + 0.1) / (n + 2)
     return (0.5 + 0.0625 * min(4, st["buyers"])) * max(0.0, 1.0 - 2.5 * share)
 

@@ -397,8 +397,9 @@ def test_a_question_that_is_put_twice_across_midnight_does_not_give_strangers_th
     run(scenario)
 
 
-@pytest.mark.parametrize("n, most", [(1, 0), (2, 0), (3, 1), (5, 2), (10, 4), (200, 99)])
+@pytest.mark.parametrize("n, most", [(1, 0), (2, 0), (4, 0), (8, 1), (20, 4), (200, 49)])
 def test_strangers_never_get_more_than_half_of_few_questions_either(n, most):
+    """Half of them is for what others ask, and since v0.7 a quarter of that half is kept for what is to be made for them (``Reader._may_call``)."""
     async def scenario(w):
         shop, _, _ = await asked(w, "jasmine pearls")
         clock.get_clock().advance(DAY - clock.now() % DAY)
@@ -407,7 +408,7 @@ def test_strangers_never_get_more_than_half_of_few_questions_either(n, most):
             strangers(shop, 12, 12 * i)
             await shop.read_requests()
             clock.get_clock().advance(DAY / 241)
-        assert len(m.asked) <= n / 2 and len(m.asked) in (most, most + 1) or n < 3 and not m.asked
+        assert len(m.asked) <= n / 4 and len(m.asked) in (most, most + 1) or n < 8 and not m.asked
     run(scenario)
 
 

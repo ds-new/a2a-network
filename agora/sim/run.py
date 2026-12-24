@@ -273,6 +273,8 @@ def main() -> int:
                                                                  "it has not got (as all makers did before v0.6: one such batch in six is what was asked for)")
     ap.add_argument("--needs-keep-their-worth", action="store_true", help="with --words: what somebody asked for is worth to them, when it comes, what it was worth when they asked, "
                                                                          "whatever they have bought of that category since (another way of counting, for comparison)")
+    ap.add_argument("--say-why", type=float, default=1.0, metavar="SHARE", help="share of persons who say, when they send something back, whether it was not as described or not "
+                                                                                "what they wanted after all (default 1; 0: nobody says so, and every return counts against its seller, as before v0.7)")
     ap.add_argument("--no-producer-learning", action="store_true", help="comparison: producers ignore feedback")
     ap.add_argument("--old-doors", action="store_true", help="comparison: sellers come with what everybody can have, and with nothing else (as before v0.5)")
     ap.add_argument("--no-private-prices", action="store_true", help="comparison: no price for one agent alone; everybody is told the same")
@@ -311,7 +313,7 @@ def main() -> int:
                   platform_bargain=args.platform_bargain, platform_commission_bps=round(100 * args.platform_commission),
                   scammers=not args.no_scammers, llm=args.llm, llm_looks_on=args.llm_looks_on, llm_decides=args.llm_decides, words=args.words, exact_words=args.exact_words,
                   stand_in=None if args.stand_in is None else dict(zip(("takes_wrong", "overlooks", "asks"), args.stand_in)), trajectories=args.trajectories,
-                  to_order=args.to_order, on_the_spot=args.at_a_guess_too, needs_are_needs=args.needs_keep_their_worth,
+                  to_order=args.to_order, on_the_spot=args.at_a_guess_too, needs_are_needs=args.needs_keep_their_worth, say_why=args.say_why,
                   producer_learning=not args.no_producer_learning, seller_push=not args.no_seller_push, news_only=not args.old_doors, private_prices=not args.no_private_prices, publish=not args.no_publishing,
                   buyer_pull=not args.no_buyer_pull, evidence=not args.no_evidence,
                   compare_quotes=not args.no_compare, browse=not args.no_browse, x_fraction=args.x_share,

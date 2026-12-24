@@ -6,7 +6,8 @@ request but the one for the (empty) page itself needs the bearer token from the 
     POST /local/need            {text, kind, category, max_price, ...}: go and get this
     POST /local/need/cancel     {id}
     POST /local/react           {offerId, what}: like | seen | no | hide | follow | share | buy (with maxPrice)
-    POST /local/judge           {escrowId, ok, rating}: goods that arrived: keep them, or send them back
+    POST /local/judge           {escrowId, ok, rating, why}: goods that arrived: keep them, or send them back; and why: not-as-described
+                                (it counts against the seller) or not-wanted (they are as described)
     POST /local/complain        {escrowId, reason}: found out later that it was not what was promised
     POST /local/person          {did, yes, note} someone the agent found; {request, yes} someone who asks; {did, block: true}
     POST /local/invite, /local/join {invite}: friends who know each other already
@@ -37,6 +38,7 @@ from .. import clock
 from ..agents.consumer import ConsumerAgent, Reaction
 from ..agents.merchant import Listing, MerchantAgent
 from ..crypto import SignatureError, jws_decode_unverified, loads
+from ..protocol.records import NOT_AS_DESCRIBED, NOT_WANTED
 from ..protocol.schema import INFORMATION, PHYSICAL, ProtocolError
 from .config import ConfigError, _need, _Table
 
@@ -159,8 +161,10 @@ class Page:
         order = b.open_orders.get(eid)
         if order is None or order.get("deliveredAt") is None:
             raise NoSuchThing("nothing that arrived is waiting under that id")
-        rating = _Table(body, "body").num("rating", 5 if body["ok"] else 1, lo=1, hi=5, integer=True)
-        closed = await b.judge(eid, body["ok"], rating)
+        rating, why = _Table(body, "body").num("rating", 5 if body["ok"] else 1, lo=1, hi=5, integer=True), body.get("why")
+        if why not in (None, NOT_AS_DESCRIBED, NOT_WANTED):
+            raise ConfigError("body.why", f"expected {NOT_AS_DESCRIBED} or {NOT_WANTED}")
+        closed = await b.judge(eid, body["ok"], rating, why)
         self.node.record_deals({"purchases": [o for _, o in closed]})
         done = next((o for _, o in closed if o.get("escrowId") == eid), None)
         return {"status": done["status"] if done else "returning" if (b.open_orders.get(eid) or {}).get("returning") else "waiting",
@@ -273,7 +277,15 @@ def sellers_view(s: MerchantAgent) -> dict:
     return {"wanted": [{"request": r["intentId"], "text": r["text"], "category": r["category"], "kind": r["kind"], "maxPrice": r["maxPrice"], "currency": r.get("currency", "USD"),
                         "quantity": int(r.get("quantity") or 1), "region": r.get("region"), "until": r["expiresAt"]} for r in s.unanswered()[:20]],
             "sells": {c: cap["kind"] for c, cap in s.capabilities.items()}, "makes": [c for c in s.capabilities if not s.only_by_hand(c)],
-            "privatePrices": s.count("private_prices")}
+            "privatePrices": s.count("private_prices"), "sold": [_sale(s, eid, o) for eid, o in sorted(s._orders.items(), key=lambda x: -x[1]["at"])[:20]]}
+
+
+def _sale(s: MerchantAgent, eid: str, o: dict) -> dict:
+    """One order, for whoever has to make the thing or send it. (What was made for somebody's request says so: they are waiting for just that.)"""
+    co = jws_decode_unverified(o["checkout"])[1]           # (our own quote)
+    return {"title": co["lineItems"][0]["title"], "description": getattr(s.listings.get(o["sku"]), "description", ""), "quantity": o["qty"], "amount": co["total"]["amount"], "at": o["at"],
+            "status": "notSent" if o["fulfil"] is None else "cameBack" if o.get("back") else "inEscrow" if eid in s.unsettled else "paidOut",
+            **({"madeFor": s.asked_words[o["sku"]]} if o["sku"] in s.asked_words else {})}
 
 
 def buyers_view(b: ConsumerAgent, node) -> dict:

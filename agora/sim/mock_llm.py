@@ -85,7 +85,13 @@ class MockLLM:
             self.at_once -= 1
 
     def answer(self, messages: list[dict]) -> str:
-        obs = json.loads(messages[1]["content"])
+        try:
+            obs = json.loads(messages[1]["content"])
+        except (ValueError, IndexError, KeyError):
+            self.seen["not a question of an agent"] += 1
+            return '{"here": true}'          # something else is asking (``agora.llm.why_silent``: is anybody there?)
+        if not isinstance(obs, dict):
+            return '{"here": true}'
         reads = "requests" in obs
         if self.rng.random() < self.garbled:
             self.seen["garbled"] += 1

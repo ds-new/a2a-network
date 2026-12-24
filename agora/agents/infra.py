@@ -32,12 +32,15 @@ from ..protocol.mandates import (
 )
 from ..protocol.records import (
     NO_WORD,
+    NOT_AS_DESCRIBED,
+    NOT_WANTED,
     UNCONFIRMED,
     make_delivery,
     make_label,
     make_payment_receipt,
     make_record,
     make_settlement,
+    not_wanted,
     sign_instruction,
     verify_checkout_signature,
     verify_content,
@@ -489,7 +492,7 @@ class EscrowAgent(AgoraAgent):
         self._receipts[tid] = clock.now()
         self._unpaid.pop(r["reference"], None)
         return reply({"type": "agora.escrow.funded", "escrowId": r["reference"],
-                      "reclaimableAt": c["funded_at"] + self.reclaim_after_s})
+                      "reclaimableAt": self._reclaimable_at(c)})
 
     async def _send_back(self, tid: str) -> None:
         """Send a payment back that it was decided to send back. (Named after its receipt: once, however often this is tried.)"""
@@ -594,7 +597,7 @@ class EscrowAgent(AgoraAgent):
             self._being_paid.discard(eid)
         if c["status"] == "settling":   # (else: someone else finished the same plan while we waited)
             settlement = make_settlement(self.key, escrow_id=eid, checkout_token=c["checkout"], status=plan["final"],
-                                         reason=plan["reason"], splits=plan["splits"], fee=plan["fee"])
+                                         reason=plan["reason"], splits=plan["splits"], fee=plan["fee"], said=c.get("said") if plan["reason"] == "returned" else None)
             # nothing is kept for a closed order but its record, and information whose buyer has not been heard of:
             # it paid for it, and the copy here may be the only way it ever gets it
             unread = plan["reason"] == UNCONFIRMED and c["co"]["lineItems"][0]["kind"] == INFORMATION
@@ -747,6 +750,7 @@ class EscrowAgent(AgoraAgent):
             row["buyers"][co["buyer"]] = None
         elif c["status"] == "refunded":
             row["refunds"] += 1
+            row["notWanted"] = row.get("notWanted", 0) + not_wanted(jws_decode_unverified(c["settlement"])[1])      # (our own signature)
         else:
             row["cancelled"] += 1
 
@@ -763,7 +767,7 @@ class EscrowAgent(AgoraAgent):
 
     @staticmethod
     def _blank_row() -> dict:
-        return {"sales": 0, "refunds": 0, "cancelled": 0, "gmv": 0.0, "buyers": {}, "complaints": {}}
+        return {"sales": 0, "refunds": 0, "notWanted": 0, "cancelled": 0, "gmv": 0.0, "buyers": {}, "complaints": {}}
 
     async def on_complain(self, ctx, data, handle):
         """A buyer that confirmed an order finds out later that it was not what was promised. The money is
@@ -850,7 +854,10 @@ class EscrowAgent(AgoraAgent):
         return max(since + for_s, min(now + missing, since + for_s + 14 * 86400.0) if missing > 0 else 0.0)
 
     def _reclaimable_at(self, c: dict) -> float:
-        return self._silent_until(max(c["funded_at"], c.get("locked_at") or 0.0), self.reclaim_after_s)
+        """From then on a buyer to whom nothing has come can have its money back. (What is made when it is ordered may take as long as its seller has said before, and the
+        buyer has agreed to.)"""
+        lead = float((c["co"].get("shipping") or {}).get("leadDays", 0)) * 86400.0
+        return self._silent_until(max(c["funded_at"], c.get("locked_at") or 0.0), self.reclaim_after_s + lead)
 
     def _claimable_at(self, c: dict) -> float:
         back = c.get("disputed_at")
@@ -1063,13 +1070,18 @@ class EscrowAgent(AgoraAgent):
         not the promised one, under the seller's own signature; the carrier's receipt for goods that came
         back. Goods take time to come back, so for these the buyer can say so first, once: the seller then has to
         wait ``return_within_s`` before it can take the money. A buyer that says it and keeps the goods gains
-        nothing but that delay."""
+        nothing but that delay.
+
+        It can say why, too: that the goods are not what the offer said, or that they are and it does not want them. That is its word and
+        nothing else, and changes nothing about the money. It stands in the settlement, and only the first of the two counts against the seller."""
         instr = verify_instruction(data["instruction"], "agora.dispute")
         eid = instr["escrowId"]
         c = self.contracts[eid]
         co = c["co"]
         if instr["by"] != co["buyer"] or c["status"] != "funded":
             raise ProtocolError("only the buyer can dispute a funded escrow")
+        if co["lineItems"][0]["kind"] == PHYSICAL and (why := instr.get("reason")) in (NOT_AS_DESCRIBED, NOT_WANTED) and why != c.get("said"):
+            self._change(eid, said=why)      # (until it is settled, the last word counts: a person can press the wrong button)
         try:
             reason = self._proves(c, data.get("evidence"))
         except Exception:  # noqa: BLE001  what cannot be read proves nothing
@@ -1368,8 +1380,11 @@ class LabelerAgent(AgoraAgent):
             if fraud and due(merchant, "fraud"):
                 new.append(make_label(self.key, subject=merchant, subject_type="agent", label="fraud",
                                       severity=0.9, evidence=fraud))
-            refunds = [t for t, s in items if s["status"] == "refunded"]
-            rate = len(refunds) / len(items)
+            # what was as described and not wanted after all says nothing about the seller, for or against (else whoever wants to look better has friends order
+            # and send back, which costs them nothing)
+            counted = [(t, s) for t, s in items if not not_wanted(s)]
+            refunds = [t for t, s in counted if s["status"] == "refunded"]
+            rate = len(refunds) / max(1, len(counted))
             if len(refunds) >= self.min_refunds and rate >= self.refund_rate and due(merchant, "scam-risk"):
                 new.append(make_label(self.key, subject=merchant, subject_type="agent", label="scam-risk",
                                       severity=min(1.0, rate + 0.3), evidence=refunds))
@@ -1396,7 +1411,8 @@ class LabelerAgent(AgoraAgent):
                     r = row.get(p.did)
                     if r is None or r["complaints"] < self.min_refunds:
                         continue
-                    rate = (r["complaints"] + r["refunds"]) / max(1, r["buyers"] + r["refunds"])
+                    back = r["refunds"] - r.get("notWanted", 0)
+                    rate = (r["complaints"] + back) / max(1, r["buyers"] + back)
                     if rate >= self.refund_rate and due(did, "scam-risk"):
                         out.append(make_label(self.key, subject=did, subject_type="agent", label="scam-risk",
                                               severity=min(1.0, rate + 0.3), evidence=[d["record"]]))

@@ -148,7 +148,8 @@ def test_without_an_answer_of_the_model_words_decide_and_a_request_for_the_categ
 
 
 def test_strangers_who_invent_requests_use_up_half_of_the_days_questions_at_most():
-    """... and do not keep a customer waiting for longer than until the next one."""
+    """... a quarter of them to read what they ask for and a quarter to be asked what to make for them (v0.7), and they do not keep a customer
+    waiting for longer than until the next one."""
     async def scenario(w):
         shop, alice, need = await asked(w, "jasmine pearls", things=("oolong", "jasmine pearls"))
         m = Model(verdicts(**{"jasmine pearls": "fits"}))
@@ -168,7 +169,8 @@ def test_strangers_who_invent_requests_use_up_half_of_the_days_questions_at_most
             others.append(len(m.asked))
             assert reader.counts and reader._calls[1] == len(m.asked)
             clock.get_clock().advance(1800)
-        assert [others[i] for i in (0, 1, 23, 47)] == [1, 2, 4, 7], others                                     # half of what there is by then, at any time of the day
+        assert [others[i] for i in (0, 1, 23, 47)] == [1, 1, 2, 3], others                     # a quarter of what there is by then, at any time of the day
+        assert reader._for_others == others[-1] and reader._for_making == 0                    # (the other quarter is for what is to be made for them)
         assert any(r["asks"] == "jasmine pearls" for r in m.asked[at]["requests"]) and len(m.asked[at]["requests"]) == 12
         assert (it["intentId"], wording(shop.active_offer_tokens()[-1][1])) in shop.answers
     run(scenario)

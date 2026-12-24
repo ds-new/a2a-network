@@ -71,7 +71,10 @@ class Relay:
         self._prompts: set[str] = set()            # the system prompts that are in the file already
         if path is not None and path.exists():
             for line in path.read_text(encoding="utf-8").splitlines():
-                rec = json.loads(line)
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue      # (the last line of a file that was killed while it was written: what it was to say is asked again)
                 if "key" in rec:
                     self.known[rec["key"]] = rec["text"]
                 else:
@@ -252,22 +255,35 @@ def main(argv: list[str] | None = None) -> int:
     until, alive = time.monotonic() + args.wait, True
     got: list[tuple[str, dict]] = []
     if args.last:
+        reached, taken = [], 0
         for port in args.ports:
             try:
                 r = httpx.post(f"http://127.0.0.1:{port}/work", timeout=60, trust_env=False, json={"as": args.who, "model": args.model, "answers": said.pop(str(port), {}), "most": 0}).json()
             except httpx.HTTPError:
                 continue
+            reached.append(port)
+            taken += len(said.get(str(port), {}))
             for n, why in r["wrong"].items():
                 print(f"!!!!! {port}-{n} was not taken: {why}. It stays open for somebody else.")
+        if not reached:
+            print(f"NOBODY ANSWERS on {', '.join(map(str, args.ports))}: nothing was handed in. Check the ports; your answers are still in the file.")
+            return 1
+        if said:      # answers for a port that was not asked, or that nobody listens on: they would be lost without a word
+            print(f"!!!!! NOT HANDED IN: answers for port(s) {', '.join(sorted(said))}, which are not among --ports {', '.join(map(str, args.ports))}.")
+            return 1
         print("HANDED IN. No more questions for you.")
         return 0
     while alive and not got:
         alive = False
         for port in args.ports:
             size = sum(sum(len(m["content"]) for m in q["messages"]) for _, q in got)
+            # "most 0" means "this is the last that is heard of him": with a full batch the others are not asked at all, instead of being
+            # told that he leaves (before v0.7 the first port that filled him up had his questions given to others while he worked on them)
+            if len(got) >= args.most and not said.get(str(port)):
+                continue
             try:
                 r = httpx.post(f"http://127.0.0.1:{port}/work", timeout=60, trust_env=False,
-                               json={"as": args.who, "model": args.model, "answers": said.pop(str(port), {}), "most": args.most - len(got),
+                               json={"as": args.who, "model": args.model, "answers": said.pop(str(port), {}), "most": max(1, args.most - len(got)),
                                      "chars": max(1, args.chars - size)}).json()
             except httpx.HTTPError:
                 continue

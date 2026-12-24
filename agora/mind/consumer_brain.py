@@ -25,7 +25,7 @@ from ..skills.market import NEED_FIT_MIN, UNTESTED_Q, need_fit
 from .brain import Decision
 
 EXPLAIN = {
-    "blocked": "producer is blocked", "unsafe": "flagged by a subscribed labeler / safety rules",
+    "blocked": "producer is blocked", "unsafe": "a subscribed labeler warns of the seller, or too many of its orders were paid back",
     "disliked-category": "the principal said they don't want this category", "not-shippable": "does not ship to the principal",
     "low-trust": "producer has a bad verified record", "off-topic": "does not match what the principal likes",
     "too-expensive": "above the principal's price ceiling", "attention-budget": "relevant, but attention for this tick is used up",

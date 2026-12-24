@@ -81,6 +81,7 @@ MAX_QUANTITY = 1_000_000       # units in one order line; beyond this the arithm
 MAX_TTL_S = {"offer": 90 * 86400, "intent": 7 * 86400, "interest": 7 * 86400, "capability": 7 * 86400,
              "label": 366 * 86400}   # nothing announced to the network stays valid for ever
 MAX_CARD_CATEGORIES = 24
+MAX_LEAD_DAYS = 30             # what is made when it is ordered: so long at most, for the buyer's money waits with the escrow until it comes
 
 
 class ProtocolError(ValueError):
@@ -141,6 +142,11 @@ def _refuse_unless(kind: str, ok) -> None:
         raise ProtocolError(f"{kind}: a field is missing, of the wrong type or out of range")
 
 
+def _lead_ok(shipping: dict) -> bool:
+    """How long it takes to make what is made when it is ordered: whole days, and nobody's money waits longer than ``MAX_LEAD_DAYS`` for that."""
+    return "leadDays" not in shipping or is_count(shipping["leadDays"], 0) and shipping["leadDays"] <= MAX_LEAD_DAYS
+
+
 def _referral_ok(ref: Any, with_depth: bool) -> bool:
     return (isinstance(ref, dict) and is_count(ref.get("bps"), 0) and ref["bps"] <= MAX_REFERRAL_BPS
             and (not with_depth or (is_count(ref.get("maxDepth"), 0) and ref["maxDepth"] <= MAX_ENDORSEMENT_DEPTH)))
@@ -160,7 +166,7 @@ def check_offer(p: dict) -> dict:
                or not is_text(p.get("title"), 300) or not is_text(p.get("description"), 20_000, empty=True)
                or ("for" in p and not is_text(p["for"], 200)) or ("insteadOf" in p and not is_text(p["insteadOf"], 100))
                or not is_texts(p.get("tags"), 30, 80) or ("sku" in p and not is_text(p["sku"], 200))
-               or (p["kind"] == PHYSICAL and not is_texts(p["shipping"]["regions"], 300, 80))
+               or (p["kind"] == PHYSICAL and (not is_texts(p["shipping"]["regions"], 300, 80) or not _lead_ok(p["shipping"])))
                or (p["kind"] == INFORMATION and price["amount"] > 0 and not is_text(p.get("contentHash"), 100))
                or ("about" in p and not (is_text(p["about"].get("producer")) and is_text(p["about"].get("category"), 80)
                                          and is_amount(p["about"].get("score")) and p["about"]["score"] <= 1)))
@@ -180,7 +186,7 @@ def check_checkout(p: dict) -> dict:
     fee = ship.get("fee", 0.0) if isinstance(ship, dict) else 0.0
     try:
         bad = (not isinstance(items, list) or not items or not isinstance(total, dict) or not isinstance(ref, dict)
-               or not (ship is None or (isinstance(ship, dict) and isinstance(ship.get("carrier", ""), (str, type(None)))))
+               or not (ship is None or (isinstance(ship, dict) and isinstance(ship.get("carrier", ""), (str, type(None))) and _lead_ok(ship)))
                or any(not isinstance(i, dict) or not is_count(i.get("quantity")) or i["quantity"] > MAX_QUANTITY
                       or not is_amount(i.get("unitPrice")) or i.get("kind") not in (PHYSICAL, INFORMATION) for i in items)
                or not is_money(total.get("amount")) or not isinstance(total.get("currency"), str)
@@ -263,7 +269,9 @@ def make_offer(
     trade: bool = False,
     for_agent: str | None = None,
     instead_of: str | None = None,
+    lead_days: int = 0,
 ) -> tuple[str, dict]:
+    """``lead_days``: goods that are not there yet and are made when somebody orders them: that takes so many days more. (Then ``inventory`` says how many can be ordered.)"""
     if kind not in (PHYSICAL, INFORMATION):
         raise ProtocolError(f"unknown kind {kind!r}")
     if kind == PHYSICAL and (inventory is None or not ship_regions):
@@ -293,7 +301,7 @@ def make_offer(
         payload["about"] = {**about, "score": round(float(about["score"]), 3)}
     if kind == PHYSICAL:
         payload["inventory"] = int(inventory)  # type: ignore[arg-type]
-        payload["shipping"] = {"regions": list(ship_regions or []), "days": int(ship_days or 3)}
+        payload["shipping"] = {"regions": list(ship_regions or []), "days": int(ship_days or 3), **({"leadDays": int(lead_days)} if lead_days else {})}
     else:
         payload["license"] = license or "personal-use"
         if price > 0:
@@ -473,7 +481,8 @@ def make_checkout(key: KeyPair, *, buyer: str, offer: dict, quantity: int, unit_
         "lineItems": [{"offerId": offer["offerId"], "title": offer["title"], "category": offer["category"],
                        "kind": offer["kind"], "quantity": quantity, "unitPrice": unit_price,
                        **({"sku": offer["sku"]} if offer.get("sku") else {})}],
-        "shipping": ({"region": region, "days": offer["shipping"]["days"], "fee": ship_fee, "carrier": carrier}
+        "shipping": ({"region": region, "days": offer["shipping"]["days"], "fee": ship_fee, "carrier": carrier,
+                      **({"leadDays": offer["shipping"]["leadDays"]} if offer["shipping"].get("leadDays") else {})}
                      if offer["kind"] == PHYSICAL else None),
         "total": {"amount": round(subtotal + ship_fee, 2), "currency": offer["price"]["currency"]},
         "escrow": escrow, "referral": {"bps": offer["referral"]["bps"], "chain": list(referral_chain)},

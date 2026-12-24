@@ -579,6 +579,7 @@ def snapshot_seller(m) -> dict:
         "stock": _counter_dict(m.stock), "input_cost": dict(m.input_cost), "price_factor": dict(m.price_factor),
         "batches": _counter_dict(m.batches), "sold_units": _counter_dict(m.sold_units), "selling_since": dict(m.selling_since),
         "listings": {sku: lst.written() for sku, lst in m.listings.items()}, "least": {sku: lst.least for sku, lst in m.listings.items() if lst.least is not None},
+        "to_order": {sku: lst.lead_days for sku, lst in m.listings.items() if lst.to_order},
         "consumer_stats": [[*k, _counter_dict(v)] for k, v in m.consumer_stats.items()],
         "crowded": {d: list(x) for d, x in m.crowded.items()}, "tick_no": m.tick_no,
         "feedback_from": sorted([list(x) for x in m._feedback_from]), "last_markdown": dict(m.last_markdown),
@@ -589,6 +590,9 @@ def snapshot_seller(m) -> dict:
         "sku_of_offer": {o: sku for o, sku in m.sku_of_offer.items() if sku in m.listings},   # (an order can be for an earlier offer)
         "proposed": sorted([list(x) for x in m.proposed]), "blocked_by": sorted(m.blocked_by),
         "subscribers": dict(m.subscribers), "answered_intents": sorted(m.answered_intents), "by_hand": {r: list(x) for r, x in m.by_hand.items()},
+        # made to order: for whom, by what words, what the model has been asked about, and how many batches a day
+        "made_for": dict(m.made_for), "asked_words": {s: w for s, w in m.asked_words.items() if s in m.listings}, "asked_how": sorted(m._asked_how),
+        "made_batches": sorted([c, d, n] for (c, d), n in m._made_batches.items() if n and d >= int(clock.now() // 86400) - 1),
         "feedback_stats": {k: _counter_dict(v) for k, v in m.feedback_stats.items()},
         # delivered, not yet paid out: kept so the money can be claimed if the buyer never confirms; and the
         # orders already filled, so that one paid order is never filled twice after a restart
@@ -611,7 +615,9 @@ def restore_seller(m, s: dict) -> None:
     offers = s.get("offers", {})
     m.sku_of_offer.update(s.get("sku_of_offer", {}))
     for sku, d in s.get("listings", {}).items():
-        m.listings[sku] = _made(Listing, {**d, "least": s.get("least", {}).get(sku)})
+        made = s.get("to_order", {})
+        m.listings[sku] = _made(Listing, {**d, "least": s.get("least", {}).get(sku),
+                                         **({"to_order": True, "lead_days": int(made[sku])} if sku in made else {})})
         tok = offers.get(sku)
         if tok:   # our own signature: its payload is what we signed (ObjectStore re-verified it at replay)
             payload = jws_decode_unverified(tok)[1]
@@ -622,6 +628,10 @@ def restore_seller(m, s: dict) -> None:
     m.subscribers.update(s.get("subscribers", {}))
     m.answered_intents |= set(s.get("answered_intents", []))
     m.by_hand.update({r: (sku, price) for r, (sku, price) in s.get("by_hand", {}).items()})
+    m.made_for.update(s.get("made_for", {}))
+    m.asked_words.update(s.get("asked_words", {}))
+    m._asked_how |= set(s.get("asked_how", []))
+    m._made_batches.update({(c, int(d)): int(n) for c, d, n in s.get("made_batches", [])})
     for k, v in s.get("feedback_stats", {}).items():
         m.feedback_stats[k].update(v)
     m.unsettled.update(s.get("unsettled", {}))
@@ -646,12 +656,16 @@ def seller_catches_up(m, e: dict) -> None:
 
     if e["op"] == "published":
         sku, payload = e["listing"]["sku"], jws_decode_unverified(e["offer"])[1]
-        m.listings[sku] = _made(Listing, {**e["listing"], "least": e.get("least")})
+        made = e.get("toOrder")
+        m.listings[sku] = _made(Listing, {**e["listing"], "least": e.get("least"),
+                                         **({"to_order": bool(made[0]), "lead_days": int(made[1])} if made else {})})
         m.offer_of_sku[sku] = (e["offer"], payload)
         m.sku_of_offer[payload["offerId"]] = sku
         for old in e.get("swept", ()):
             if old in m.listings:
                 m.listings[old].inventory = 0
+        if (whom := e.get("madeFor")) is not None:
+            m.was_made_for(*whom, payload, e["t"])
         m.stock.clear()
         m.stock.update(e["stock"])
     elif e["op"] == "order_taken":

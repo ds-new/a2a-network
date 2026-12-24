@@ -212,7 +212,8 @@ def test_a_node_says_what_it_makes_to_order_and_makes_it_as_asked():
     assert shop.lines == {"coffee": [{"makes": "roasted coffee", "choices": line["choices"], "template": cfg.sell.lines[0]}]} and not shop.on_the_spot
     shop.wish = {"line": shop.lines["coffee"][0], "choice": [1, 0], "for": {}}
     lst = shop.make_listing("coffee", False, 31.0)
-    assert (lst.title, lst.description, lst.inventory, lst.list_price, lst.ship_regions) == ("roasted coffee, ground for filter", "ground for filter; 250 g", 6, 31.0, ["SG"])
+    assert (lst.title, lst.description, lst.inventory, lst.list_price, lst.ship_regions) == ("roasted coffee, ground for filter",
+                                                                                              "roasted coffee: ground for filter; 250 g", 6, 31.0, ["SG"])
     shop.wish = None
     assert shop.make_listing("coffee", False, 31.0).title == "beans"          # (for the shelf: the templates, as before)
 

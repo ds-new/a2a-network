@@ -100,8 +100,8 @@ async def build():
         await a.bootstrap([x.base_url for x in agents if x is not a])
     for c in (alice, bob, carol):
         bank.open_account(c.principal_did, 300.0)
-    return dict(bank=bank, escrow=escrow, labeler=labeler, shop=shop, spam=spam, bait=bait, alice=alice, bob=bob,
-                carol=carol)
+    return dict(bank=bank, escrow=escrow, labeler=labeler, carrier=carrier, shop=shop, spam=spam, bait=bait,
+                alice=alice, bob=bob, carol=carol)
 
 
 def run(coro_fn):

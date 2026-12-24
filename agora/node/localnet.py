@@ -117,6 +117,36 @@ def cast(*, small: bool = False) -> list[dict]:
     return [supplier, roaster, teahouse, media, alice, bob, carol]
 
 
+def made_to_order(base: Path) -> list[dict]:
+    """Two more agents and two more people, for ``--to-order``: a tailor who makes a jacket to order out of what is chosen in three groups,
+    and a writer who puts a travel guide together out of their own pieces. Both need a model that reads (``[model]``); what is written is put
+    together from the files under ``base``, which are written here."""
+    for name, text in {"kyoto": "Kyoto: temples in the morning, the river in the evening.", "sapporo": "Sapporo: snow, ramen, and the beer museum.",
+                       "winter": "In winter take boots, and book the ryokan early.", "summer": "In summer go north; the festivals are in August.",
+                       "kids": "With children: short days, early dinners, and a park every afternoon.",
+                       "nightlife": "At night: the standing bars by the station, and the last train at midnight."}.items():
+        (base / f"{name}.md").write_text(text + "\n", encoding="utf-8")
+    tailor = {"name": "tailor", "role": "producer", "funds": 300.0, "sell": {
+        "referral_bps": 300, "regions": ["SG"], "open_with_stock": False,
+        "capability": [{"category": "apparel", "kind": "physical", "unit_cost": 24.0, "base_price": 52.0, "lead_days": 3}],
+        "line": [{"category": "apparel", "makes": "a winter jacket", "title": "a winter jacket",
+                  "choices": [["size M", "size L"], ["with a hood", "stand-up collar, no hood"], ["black", "signal orange"]]}]}}
+    writer = {"name": "guidewright", "role": "producer", "funds": 50.0, "sell": {
+        "referral_bps": 500, "regions": ["SG"],
+        "capability": [{"category": "travel", "kind": "information", "unit_cost": 0.0, "base_price": 4.0, "paid_only": True}],
+        "line": [{"category": "travel", "makes": "a travel guide", "title": "a travel guide",
+                  "choices": [["Kyoto", "Sapporo"], ["for December to February", "for June to August"], ["with children under ten", "bars and night life"]],
+                  "parts": [["kyoto.md", "sapporo.md"], ["winter.md", "summer.md"], ["kids.md", "nightlife.md"]]}]}}
+    dave = {"name": "dave", "role": "consumer", "funds": 400.0, "buy": {
+        "region": "SG", "disclosure": "public", "budget": 300.0, "max_item_price": 150.0, "likes": {"apparel": 0.8}, "use_evidence": False,
+        "need": [{"text": "a winter jacket, size L, with a hood, in black", "kind": "physical", "category": "apparel", "max_price": 60.0}]}}
+    erin = {"name": "erin", "role": "consumer", "funds": 400.0, "buy": {
+        "region": "SG", "disclosure": "public", "budget": 300.0, "max_item_price": 150.0, "likes": {"travel": 0.8}, "info_price_max": 6.0,
+        "use_evidence": False,
+        "need": [{"text": "a travel guide: we go to Hokkaido in January, our son is six", "kind": "information", "category": "travel", "max_price": 5.0}]}}
+    return [tailor, writer, dave, erin]
+
+
 def me() -> dict:
     """The agent of whoever sits at this machine: it asks them, instead of answering by fixed rules. It buys for them and sells for them;
     there is nothing on its shelf yet, and two of the others ask for something that nobody here has (``WANTED``)."""
@@ -363,11 +393,14 @@ def free_ports(n: int) -> list[int]:
 
 
 def write_configs(base: Path, *, small: bool = False, tick_seconds: float = 1.0, agents: int = 0,
-                  with_me: bool = False, claude: dict | None = None) -> list[dict]:
+                  with_me: bool = False, claude: dict | None = None, to_order: bool = False) -> list[dict]:
     """Create state dirs, identities and config files; returns [{name, role, config, state_dir, funds, did...}].
-    ``agents`` > 0 asks for a generated network of that many processes instead of the small cast. ``claude``: who reads for ``me`` (see llm_config)."""
+    ``agents`` > 0 asks for a generated network of that many processes instead of the small cast. ``claude``: who reads for ``me`` (see llm_config).
+    ``to_order``: two makers that make what a request asks for, two people who ask in their own words, and a model for every agent that reads."""
     base.mkdir(parents=True, exist_ok=True)
     specs = cast_scaled(agents) if agents else cast(small=small)
+    if to_order:
+        specs = [*specs, *made_to_order(base)]
     if with_me:
         for s in specs:
             if s["name"] in WANTED:
@@ -397,9 +430,9 @@ def write_configs(base: Path, *, small: bool = False, tick_seconds: float = 1.0,
         if "input" in spec:
             doc["input"] = spec["input"]
         doc["principal"] = spec.get("principal", {"mode": "auto"})
-        if claude and spec["name"] == "me":
+        if claude and (spec["name"] == "me" or to_order and ("line" in spec.get("sell", {}) or "need" in spec.get("buy", {}))):
             doc["model"] = {"provider": "anthropic", **{ours: claude[k] for ours, k in (("base_url", "base_url"), ("name", "model")) if claude[k] != CLAUDE[k]}}
-        nodes.append({"name": spec["name"], "role": spec["role"], "doc": doc, "funds": spec["funds"],
+        nodes.append({"name": spec["name"], "role": spec["role"], "doc": doc, "funds": spec["funds"], "model": "model" in doc,
                       "principal": principal, "state_dir": sd})
     infra = [
         {"name": "bank", "role": "bank", "doc": {"agent": {"name": "bank", "role": "bank", "port": int(url["bank"].rsplit(":", 1)[1]),
@@ -439,11 +472,12 @@ class LocalNet:
         self.killed: list[str] = []
         self.away: dict[str, float] = {}      # killed just now -> when it is started again
         self._next_kill = 0.0
+        self.with_model = {n["name"] for n in nodes if n.get("model")}     # ... which is the only reason to pass the key on
 
     def _env(self, name: str) -> dict:
         env = dict(os.environ)
-        if name != "me":
-            env.pop(CLAUDE["key"], None)         # (nobody else in this network has any business with it)
+        if name not in self.with_model:
+            env.pop(CLAUDE["key"], None)         # (an agent without a model of its own has no business with the key)
         env["PYTHONPATH"] = str(ROOT) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
         env.setdefault("PYTHONUNBUFFERED", "1")
         return env
@@ -628,8 +662,22 @@ def summarize(nodes: list[dict], states: dict[str, dict]) -> dict:
         if role[n["name"]] == "consumer":
             for need in states[n["name"]].get("needs", []):
                 needs[need.get("status", "?")] = needs.get(need.get("status", "?"), 0) + 1
+    made, sold_already = [], set()        # what was made to order: who makes it, what was chosen, whose words it was made for, and what came of it
+    for n in nodes:
+        s = states[n["name"]]
+        for sale in s.get("sold", []) or []:
+            if sale.get("madeFor"):
+                sold_already.add((n["name"], sale["title"], sale["madeFor"]))
+                made.append({"maker": n["name"], "title": sale["title"], "says": sale.get("description", ""), "for": sale["madeFor"],
+                             "amount": sale.get("amount"), "state": {"notSent": "paid for, to be made and sent", "inEscrow": "sold, money in escrow",
+                                                                     "paidOut": "sold and paid out", "cameBack": "came back"}.get(sale.get("status"), sale.get("status"))})
+    for n in nodes:
+        for o in states[n["name"]].get("offers", []) or []:      # (what is to read stays on offer when it is sold: a copy more costs nothing)
+            if o.get("madeFor") and (n["name"], o["title"], o["madeFor"]) not in sold_already:
+                made.append({"maker": n["name"], "title": o["title"], "says": o.get("description", ""), "for": o["madeFor"],
+                             "leadDays": o.get("leadDays"), "state": "on offer, not ordered"})
     return {"rows": rows, "trades": trades, "supply": supply, "retail": retail, "info": info, "both_drives": both,
-            "needs": needs, "errors": sum(r["errors"] or 0 for r in rows),
+            "needs": needs, "errors": sum(r["errors"] or 0 for r in rows), "made_to_order": made,
             "bank": states.get("bank", {}).get("bank"), "escrow": states.get("escrow", {}).get("escrow")}
 
 
@@ -698,6 +746,12 @@ def format_summary(summary: dict) -> str:
     out.append(f"retail sales (maker -> person):            {len(summary['retail'])}")
     out.append(f"information sales (media -> person):       {len(summary['info'])}")
     out.append("both drives active (sold AND bought):      " + (", ".join(summary["both_drives"]) or "none"))
+    if summary.get("made_to_order"):
+        out.append("")
+        out.append("made to order (by what somebody asked for, in their own words):")
+        for m in summary["made_to_order"]:
+            out.append(f"  {m['maker']:<12} {m['title']} [{m['says']}]")
+            out.append(f"  {'':<12} for: \"{m['for']}\" -> {m['state']}" + (f", {money(m.get('amount'))}" if m.get("amount") is not None else ""))
     if summary.get("bank"):
         b = summary["bank"]
         out.append(f"bank: {b['accounts']} accounts, total {b['total']:.2f}, {b['payments']} payments")
@@ -734,15 +788,20 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--claude", action="store_true",
                     help=f"the same, and your agent has Claude read what it is offered; your API key is expected in {CLAUDE['key']} (another model than "
                          f"{CLAUDE['model']}: AGORA_LLM_MODEL; a gateway of your own: AGORA_LLM_BASE_URL)")
+    ap.add_argument("--to-order", action="store_true",
+                    help="two more makers that make what a request asks for by its words, and two more people who ask in their own words. Every agent that reads "
+                         f"gets a model: your key in {CLAUDE['key']}, or a service of your own in AGORA_LLM_BASE_URL (which may be a queue: agora/sim/relay.py)")
     ap.add_argument("--timeout", type=float, default=None, help="give up (and kill everything) after this many seconds")
     ap.add_argument("--json", action="store_true", help="also print the summary as JSON")
     args = ap.parse_args(argv)
     if args.agents and args.small:
         ap.error("--agents and --small are two different casts")
+    if args.to_order and (args.agents or args.small):
+        ap.error("--to-order is an addition to the small cast of the demo, not to a generated network")
     claude = None
-    if args.claude:
-        if not os.environ.get(CLAUDE["key"]):
-            ap.error(f"--claude needs your API key in the environment variable {CLAUDE['key']}")
+    if args.claude or args.to_order:
+        if not os.environ.get(CLAUDE["key"]) and not os.environ.get("AGORA_LLM_BASE_URL"):
+            ap.error(f"{'--claude' if args.claude else '--to-order'} needs a model: your API key in {CLAUDE['key']}, or a service of your own in AGORA_LLM_BASE_URL")
         try:
             claude = llm_config({**os.environ, "AGORA_LLM_PROVIDER": "anthropic", "AGORA_LLM_API_KEY": ""})
         except ValueError as exc:       # (what stands there cannot be a key)
@@ -765,7 +824,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{claude['model']} answers.", flush=True)
     t0 = time.monotonic()
     try:
-        nodes = write_configs(base, small=args.small, tick_seconds=args.tick_seconds, agents=args.agents, with_me=args.with_me, claude=claude)
+        nodes = write_configs(base, small=args.small, tick_seconds=args.tick_seconds, agents=args.agents, with_me=args.with_me,
+                              claude=claude, to_order=args.to_order)
     except ValueError as exc:
         print(f"localnet: {exc}", file=sys.stderr)
         return 2

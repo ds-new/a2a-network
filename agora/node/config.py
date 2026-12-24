@@ -23,6 +23,8 @@ from ..protocol.social import SEEKING
 
 ROLES = ("consumer", "producer", "prosumer", "bank", "escrow", "logistics", "labeler")
 KINDS = (PHYSICAL, INFORMATION)
+MOST_HOURS = 90 * 24         # how long an offer may be valid (``MAX_TTL_S`` of the protocol: an offer that lives longer is refused by everybody)
+MOST_AT_ONCE = 40            # ... and the largest batch an agent makes (``MerchantAgent.max_batch``), which bounds a lot
 DISCLOSURES = ("public", "subscribers", "private")
 NEED_PURPOSES = ("use", "input", "sample")
 
@@ -81,7 +83,8 @@ class ProductTemplate:
 @dataclass
 class LineTemplate:
     """Something that is made to order, by what a request says (v0.6): a kind of thing, and groups of choices of which one each makes a thing. A model that reads
-    says which, for one request; what is made is as many as were asked for, and its text says every choice."""
+    says which, for one request; what is made is as many as were asked for, and its text says every choice. What there is to read (v0.7) is put together from
+    ``parts``, a file for each choice, or written by a ``program`` that is told the choices (agora/node/writing.py)."""
     category: str
     makes: str
     choices: list[list[str]]
@@ -89,6 +92,10 @@ class LineTemplate:
     tags: list[str] = field(default_factory=list)
     inventory: int = 20              # at most so many for one request
     ttl_hours: float | None = None
+    parts: list[list[Path | None]] = field(default_factory=list)
+    program: list[str] = field(default_factory=list)
+    seconds: float = 60.0            # it has so long
+    env: list[str] = field(default_factory=list)       # names of environment variables that it gets besides the usual ones
 
 
 @dataclass
@@ -393,6 +400,9 @@ def _model(t: _Table) -> ModelConfig:
         calls_per_day=t.num("calls_per_day", 200, lo=0, integer=True), concurrency=t.num("concurrency", 4, lo=1, integer=True),
         max_items=t.num("max_items", 24, lo=1, integer=True), timeout_s=t.num("timeout_s", known.get("timeout_s", 60.0), lo=1.0),
         record=t.bool("record", False))
+    if 0 < m.calls_per_day < 4:
+        raise ConfigError(f"{t.path}.calls_per_day", "with fewer than four questions a day nothing would be read at all (a quarter of them may be put at once, "
+                                                     "and half of those are for what others ask). Leave it out for the usual 200, or set 0 for a model that is never asked")
     if m.looks_on and not m.record:
         raise ConfigError(f"{t.path}.looks_on", "what a model would do is found in the record: set record = true as well")
     if m.base_url.startswith("http://") and not _on_this_machine(urlsplit(m.base_url).hostname) and not t.bool("allow_plain_http", False):
@@ -437,24 +447,43 @@ def _product(t: _Table) -> ProductTemplate:
     p = ProductTemplate(
         category=t.str("category"), title=t.str("title"), description=t.str("description", ""),
         tags=t.strlist("tags"), inventory=t.num("inventory", 20, lo=1, integer=True), content=t.str("content", None),
-        teaser=t.str("teaser", None), ttl_hours=t.num("ttl_hours", None, lo=0.1))
+        teaser=t.str("teaser", None), ttl_hours=t.num("ttl_hours", None, lo=0.1, hi=MOST_HOURS))
     t.done()
     return p
 
 
-def _line(t: _Table) -> LineTemplate:
+def _line(t: _Table, base_dir: Path, files: bool) -> LineTemplate:
     choices = t.raw("choices")
     if (not isinstance(choices, list) or not 1 <= len(choices) <= 8
             or not all(isinstance(g, list) and 1 <= len(g) <= 12 and all(isinstance(c, str) and c.strip() and len(c) <= 200 for c in g) and len(set(g)) == len(g) for g in choices)):
         raise ConfigError(f"{t.path}.choices", "expected 1 to 8 groups of 1 to 12 different choices each, every choice a text of at most 200 characters: "
                                                '[["size M", "size L"], ["with a hood", "no hood"]]')
+    parts = t.raw("parts", [])
+    if parts and (not isinstance(parts, list) or [len(g) if isinstance(g, list) else 0 for g in parts] != [len(g) for g in choices]
+                  or not all(isinstance(p, str) for g in parts for p in g)):
+        raise ConfigError(f"{t.path}.parts", "expected a file for every choice, in the same groups (\"\" for a choice that adds no text)")
+
+    def file(name: str) -> Path | None:
+        if not name:
+            return None
+        p = Path(name) if Path(name).is_absolute() else base_dir / name
+        if files and not p.is_file():
+            raise ConfigError(f"{t.path}.parts", f"no such file: {p}")
+        return p
+    if any(len({c.strip() for c in g}) != len(g) for g in choices):
+        raise ConfigError(f"{t.path}.choices", "two choices of one group that read the same (one with a space at the end, say): a model cannot tell them apart")
     ln = LineTemplate(category=t.str("category"), makes=t.str("makes"), choices=[list(g) for g in choices], title=t.str("title", ""), tags=t.strlist("tags"),
-                      inventory=t.num("inventory", 20, lo=1, integer=True), ttl_hours=t.num("ttl_hours", None, lo=0.1))
+                      inventory=t.num("inventory", 20, lo=1, integer=True), ttl_hours=t.num("ttl_hours", None, lo=0.1, hi=MOST_HOURS),
+                      parts=[[file(p) for p in g] for g in parts], program=t.strlist("program"), seconds=t.num("seconds", 60.0, lo=1.0, hi=600.0), env=t.strlist("env"))
+    if (t.has("seconds") or ln.env) and not ln.program:
+        raise ConfigError(f"{t.path}.{'env' if ln.env else 'seconds'}", "is about a program, and there is none")
+    if missing := [k for k in ln.env if k not in os.environ and files]:
+        raise ConfigError(f"{t.path}.env", f"there is no environment variable {missing[0]}")
     t.done()
     return ln
 
 
-def _sell(t: _Table) -> SellConfig:
+def _sell(t: _Table, base_dir: Path, files: bool) -> SellConfig:
     caps = [_capability(x) for x in t.tables("capability")]
     if not caps:
         raise ConfigError(f"{t.path}.capability", "at least one [[sell.capability]] is required")
@@ -467,18 +496,29 @@ def _sell(t: _Table) -> SellConfig:
     for i, p in enumerate(products):
         if p.category not in seen:
             raise ConfigError(f"{t.path}.product[{i}].category", f"{p.category!r} is not a capability category")
-    lines = [_line(x) for x in t.tables("line")]
+    lines = [_line(x, base_dir, files) for x in t.tables("line")]
     for i, ln in enumerate(lines):
         if ln.category not in seen:
             raise ConfigError(f"{t.path}.line[{i}].category", f"{ln.category!r} is not a capability category")
-        if next(c for c in caps if c.category == ln.category).kind != PHYSICAL:
-            raise ConfigError(f"{t.path}.line[{i}].category", "only goods are made to order from a list of choices (a text is not put together from one)")
+        goods = next(c for c in caps if c.category == ln.category).kind == PHYSICAL
+        if goods and (ln.parts or ln.program):
+            raise ConfigError(f"{t.path}.line[{i}].{'parts' if ln.parts else 'program'}", f"is for what there is to read, and {ln.category!r} is goods")
+        if not goods and bool(ln.parts) == bool(ln.program):
+            raise ConfigError(f"{t.path}.line[{i}].parts", "a text has to be written: name a file for every choice (parts), or a program that writes it (program)"
+                                                           + (", and not both" if ln.parts else ""))
     s = SellConfig(
         capabilities=caps, products=products, lines=lines, referral_bps=t.num("referral_bps", 300, lo=0, hi=10_000, integer=True),
         regions=t.strlist("regions"), min_margin=t.num("min_margin", 0.15, lo=0), ttl_hours=t.num("ttl_hours", 48.0, lo=0.1),
         min_batch=t.num("min_batch", 5, lo=1, integer=True), open_with_stock=t.bool("open_with_stock", True))
     if any(c.kind == PHYSICAL for c in caps) and not s.regions:
         raise ConfigError(f"{t.path}.regions", "physical goods need at least one region to ship to")
+    for i, c in enumerate(caps):
+        if c.kind == PHYSICAL and c.min_quantity > MOST_AT_ONCE:
+            raise ConfigError(f"{t.path}.capability[{i}].min_quantity", f"nothing can be sold in lots of more than {MOST_AT_ONCE} (that is the largest batch this agent makes)")
+    for i, p in enumerate(products):
+        least = next(c for c in caps if c.category == p.category).min_quantity
+        if p.inventory < least:
+            raise ConfigError(f"{t.path}.product[{i}].inventory", f"{p.inventory} is less than the smallest order in {p.category!r} ({least}): nobody could buy it")
     t.done()
     return s
 
@@ -620,7 +660,7 @@ def parse_config(data: dict, *, base_dir: Path | None = None, source: Path | Non
         s.done()
 
     if (t := root.sub("sell")) is not None:
-        cfg.sell = _sell(t)
+        cfg.sell = _sell(t, base_dir or Path.cwd(), files)
     if (t := root.sub("buy")) is not None:
         cfg.buy = _buy(t)
     cfg.inputs = [_input(x) for x in root.tables("input")]

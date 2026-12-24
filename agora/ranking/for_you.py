@@ -283,7 +283,7 @@ class ProducerHydrator(Hydrator):
             st = stats_cache.get(c.producer) or stats_cache.setdefault(c.producer, a.store.merchant_stats(c.producer))
             c.features["reputation"] = rep.get(c.producer, 0.0)
             c.features["refund_rate"] = st["refund_rate"]
-            c.features["settled"] = st["sales"] + st["refunds"]
+            c.features["settled"] = st["settled"]
             c.features["labels"] = (a.store.labels_for(c.producer, a.labelers, q["now"])
                                     + a.store.labels_for(c.offer_id, a.labelers, q["now"]))
 

@@ -85,11 +85,15 @@ def verify_content(token: str) -> dict:
 # --------------------------------------------------------------- settlements
 
 UNCONFIRMED = "delivered-unconfirmed"   # why an order was paid out whose buyer was silent after the delivery
+# What a buyer says about something that was delivered and that it sends back (``said`` in the settlement, next to ``reason``, which is what the escrow has seen
+# itself). A thing that is just what its offer said, and that its buyer does not want after all (its agent had read the request wrongly, say), is no
+# fault of the seller's: before v0.7 it was counted as one, and in a market where most agents cannot read, half the honest sellers looked like cheats.
+NOT_AS_DESCRIBED, NOT_WANTED = "not-as-described", "not-wanted"
 NO_WORD = "the carrier cannot be asked just now"      # (how an escrow says that it will not decide before it has heard the carrier)
 
 
 def make_settlement(escrow: KeyPair, *, escrow_id: str, checkout_token: str, status: str, reason: str,
-                    splits: list[dict], fee: float) -> str:
+                    splits: list[dict], fee: float, said: str | None = None) -> str:
     co = verify_checkout(checkout_token) if status == "pending" else verify_checkout_signature(checkout_token)
     return make_signed("settlement", {
         "type": "agora.settlement", "escrow": escrow.did, "escrowId": escrow_id,
@@ -97,7 +101,12 @@ def make_settlement(escrow: KeyPair, *, escrow_id: str, checkout_token: str, sta
         "merchant": co["merchant"], "buyer": co["buyer"], "offerIds": [li["offerId"] for li in co["lineItems"]],
         "kind": co["lineItems"][0]["kind"], "category": co["lineItems"][0]["category"],
         "amount": co["total"]["amount"], "currency": co["total"]["currency"], "status": status,
-        "reason": reason, "splits": splits, "escrowFee": round(fee, 2), "at": clock.now()}, escrow)
+        "reason": reason, **({"said": said} if said else {}), "splits": splits, "escrowFee": round(fee, 2), "at": clock.now()}, escrow)
+
+
+def not_wanted(settlement: dict) -> bool:
+    """Did this buyer send back something that was as described? (By its own word; an escrow or a buyer from before v0.7 says nothing about that.)"""
+    return settlement["status"] == "refunded" and settlement["reason"] == "returned" and settlement.get("said") == NOT_WANTED
 
 
 def verify_checkout_signature(token: str) -> dict:
@@ -118,7 +127,7 @@ def verify_settlement(token: str) -> dict:
         raise ProtocolError("settlement is not signed by the escrow the checkout names")
     items = co["lineItems"]
     _refuse_unless("settlement", lambda: (
-        is_text(p["escrowId"], 100) and p["status"] in ("released", "refunded", "cancelled") and is_text(p["reason"], 200)
+        is_text(p["escrowId"], 100) and p["status"] in ("released", "refunded", "cancelled") and is_text(p["reason"], 200) and is_text(p.get("said", "-"), 40)
         and is_amount(p["at"]) and p["at"] <= clock.now() + 300 and is_amount(p["escrowFee"])
         and p["amount"] == co["total"]["amount"] and p["currency"] == co["total"]["currency"]
         and p["offerIds"] == [i["offerId"] for i in items] and (p["kind"], p["category"]) == (items[0]["kind"], items[0]["category"])
@@ -174,7 +183,8 @@ def verify_label(token: str) -> dict:
 
 
 def make_record(escrow: KeyPair, sellers: dict[str, dict]) -> str:
-    """What this escrow has settled for each of these sellers, in numbers.
+    """What this escrow has settled for each of these sellers, in numbers. ``refunds`` are all orders that were paid back, and ``notWanted`` (since v0.7) those of them
+    whose buyers said that the thing was as described.
 
     A buyer asks for it before it deals with a seller. The seller cannot leave out its refunds, and the
     buyer does not have to store everybody's purchases to notice them. Only as good as the escrow that
@@ -188,5 +198,6 @@ def verify_record(token: str) -> dict:
     _refuse_unless("record", lambda: (
         is_amount(p["at"]) and p["at"] <= clock.now() + 300 and isinstance(p["sellers"], dict) and len(p["sellers"]) <= 200
         and all(is_text(d) and is_count(r["sales"], 0) and is_count(r["buyers"], 0) and is_count(r["refunds"], 0)
-                and is_count(r["complaints"], 0) and r["complaints"] <= r["buyers"] and r["buyers"] <= r["sales"] and is_amount(r["gmv"]) for d, r in p["sellers"].items())))
+                and is_count(r["complaints"], 0) and r["complaints"] <= r["buyers"] and r["buyers"] <= r["sales"] and is_amount(r["gmv"])
+                and is_count(r.get("notWanted", 0), 0) and r.get("notWanted", 0) <= r["refunds"] for d, r in p["sellers"].items())))
     return p
