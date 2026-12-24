@@ -16,11 +16,12 @@ from agora import clock
 from agora.agents.consumer import BANK_SAID_NO_S, ConsumerAgent
 from agora.agents.infra import BankAgent, EscrowAgent, LogisticsAgent
 from agora.crypto import KeyPair
+from agora.mind.brain import Decision
 from agora.mind.profile import UserProfile
 from agora.node import store as st
 from agora.protocol.mandates import (MandateError, open_payment_mandate, payment_mandate, payment_mandates, standing_mandates,
                                      verify_payment_chain)
-from agora.protocol.schema import INFORMATION, PHYSICAL, verify_intent
+from agora.protocol.schema import INFORMATION, PHYSICAL, verify_intent, verify_offer
 
 DAY = 86400.0
 
@@ -123,6 +124,63 @@ def test_what_cannot_be_paid_is_not_asked_for():
         # and a request says no more than there is to spend
         some = alice.profile.add_need(text="a spoon", kind=PHYSICAL, category="coffee", max_price=25.0)
         assert alice.within_means(some) == (left >= 10.0) and verify_intent(await alice.publish_intent(some))["maxPrice"] == round(min(25.0, left), 2)
+    run(scenario)
+
+
+def test_what_there_is_no_money_for_waits_for_it_and_is_looked_for_then():
+    """(Until v0.8 it was looked for in every round, and broadcast, and makers went to work on it.)"""
+    async def scenario(w):
+        shop, alice = shop_of(w), buyer(w, budget=35.0)
+        await w.up()
+        await alice.buy(cand(await shop.produce("coffee")), reservation=40)
+        assert alice.can_pay() < 16
+        need = alice.profile.add_need(text="beans", kind=PHYSICAL, category="coffee", max_price=40.0)
+        before = alice.count("a2a_sent")
+        for _ in range(3):              # there is none in the store that would do: else this is the round in which it is broadcast
+            await alice.step()
+            clock.get_clock().advance(3600)
+        assert need.attempts == 0 and need.intent_token is None and "intents" not in alice.metrics.counters
+        quiet = alice.count("a2a_sent") - before
+        clock.get_clock().advance(30 * DAY)
+        alice.renew_mandates(alice.principal.key)
+        need = alice.profile.add_need(text="beans", kind=PHYSICAL, category="coffee", max_price=40.0)
+        before = alice.count("a2a_sent")
+        for _ in range(3):
+            await alice.step()
+            clock.get_clock().advance(3600)
+        assert need.attempts == 3 and need.intent_token is not None and alice.count("a2a_sent") - before > quiet
+    run(scenario)
+
+
+def test_an_answer_that_comes_when_there_is_no_money_is_kept_until_there_is():
+    async def scenario(w):
+        shop, alice = shop_of(w), buyer(w, budget=35.0)
+        await w.up()
+        need = alice.profile.add_need(text="beans", kind=PHYSICAL, category="coffee", max_price=40.0)
+        intent = await alice.publish_intent(need)
+        await shop.ingest([intent])
+        await alice.buy(cand(await shop.produce("coffee")), reservation=40)                       # meanwhile the money goes elsewhere (the principal's own doing)
+        assert not alice.within_means(need)
+        shop.listings[next(iter(shop.listings))].inventory = 0
+        token = await shop.produce("coffee")
+        offer = verify_offer(token)
+        assert await shop.propose(alice.did, alice.rpc_url, token, offer, intent_id=verify_intent(intent)["intentId"])
+        heard = dict(shop.metrics.counters)
+        for _ in range(6):              # (longer than anything else is held)
+            report = await alice.step()
+            assert report["decisions"]["hold"] == 1 and report["decisions"].keys() <= {"hold", "share_card"} and [c.offer_id for c in alice.queue] == [offer["offerId"]]
+        assert offer["offerId"] not in alice.memory.decided and shop.metrics.counters.get("rfqs") == heard.get("rfqs")
+        # a model is not shown it either: there is nothing to decide about it. What there is no money for is not among the needs that it reads
+        obs = {"now": clock.now(), "items": list(alice.queue), "exclude": set()}
+        await alice.llm_prepare(obs)
+        assert obs["ruled_out"] == {offer["offerId"]: "no-money"} and not alice.llm_worth_asking(obs)
+        assert alice.llm_observation(obs)["needs"] == alice.llm_observation(obs)["items"] == []
+        buy = Decision("buy", offer["offerId"], {"need": need.need_id})
+        assert await alice.validate_decisions([buy], obs) == [] and buy.args["veto"] == "no-money"
+        # its principal allows for more: it is the first thing that is bought
+        alice.grant(alice.open_checkout, payment_mandates(alice.principal.key, alice.did, max_amount=400.0, budget=400.0, payees={w.bank.did: [w.escrow.did]}))
+        report = await alice.step()
+        assert need.status == "satisfied" and [p["offerId"] for p in report["purchases"]] == [offer["offerId"]]
     run(scenario)
 
 

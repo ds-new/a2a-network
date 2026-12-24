@@ -105,6 +105,8 @@ LOT_MIN, LOT, REORDER_POINT, OPENING_STOCK = 30, 40, 15, 60
 OPENING_INPUTS = 12      # what a maker starts with when it has to earn its first shelf (v0.4)
 HOUR = 3600.0
 DATA_PRICE = 1.2
+# what a week's table says of purchases that came to nothing: no money for it (known before a price was asked for), the bank's no, a service away, another taken
+MONEY_TROUBLE = {"no_money": "cannot_pay", "bank_said_no": "bank_said_no", "service_away": "service_away", "went_another_way": "paid_another_way"}
 
 # The default economy takes the first 10 / 5 / 4 / 2 / 2 of these lists. The rest are there for larger
 # populations (SimConfig.scaled): appending to a list changes nothing for a run that does not ask for more.
@@ -1236,7 +1238,8 @@ class World:
         return {"units_made": int(sum(m.metrics.counters.get("units_made", 0) for m in makers)),
                 "made_at_cost": round(sum(m.metrics.counters.get("made_at_cost", 0.0) for m in makers), 2),
                 "units_sold": sum(s["units_sold"] for s in shelf), "units_unsold": sum(s["units_unsold"] for s in shelf),
-                "unsold_at_cost": round(sum(s["unsold_at_cost"] for s in shelf), 2)}
+                "unsold_at_cost": round(sum(s["unsold_at_cost"] for s in shelf), 2),
+                **{k: int(sum(b.metrics.counters.get(name, 0) for b in self.buy_faces)) for k, name in MONEY_TROUBLE.items()}}
 
     def _weeks(self) -> list[dict]:
         """The same questions week by week: does the market last, or was it only good for one? (Until v0.8 no run was longer than a week, and nobody knew that
@@ -1253,7 +1256,7 @@ class World:
                         "met_goods": [sum(x["kind"] == PHYSICAL for x in met), sum(x["kind"] == PHYSICAL for x in needs)],
                         "hours_until_met": round(statistics.median((x["satisfied"] - x["created"]) / HOUR for x in met), 1) if met else None,
                         "value_created": round(worth - cost, 2), "to_persons": round(worth - paid, 2), "deals": len(mine),
-                        **{k: round(end[k] - before[k], 2) for k in ("units_made", "made_at_cost", "units_sold")},
+                        **{k: round(end[k] - before[k], 2) for k in ("units_made", "made_at_cost", "units_sold", *MONEY_TROUBLE)},
                         "units_unsold": end["units_unsold"], "unsold_at_cost": end["unsold_at_cost"]})
         return out
 

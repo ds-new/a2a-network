@@ -331,6 +331,14 @@ class ConsumerAgent(AgoraAgent):
         cost nothing.) As with a price that is too high: what costs two and a half times as much is not worth bargaining about."""
         return need.kind == INFORMATION or 2.5 * self.can_pay() >= need.max_price * need.quantity
 
+    def affordable(self, offer: dict, quantity: int = 1) -> bool:
+        """Is it worth asking for a price, by what may still be paid? (A seller comes down by a third at the most, as a rule.)"""
+        return offer["price"]["amount"] * quantity <= 1.5 * self.can_pay()
+
+    def waits_for_money(self, it: Candidate, needs: list) -> bool:
+        """It would meet a request, and there is no money for it now. It is kept until there is, and nobody is told no."""
+        return it.offer["price"]["amount"] > 0 and any(need_fit(self, it, n) >= NEED_FIT_MIN and not self.affordable(it.offer, n.quantity) for n in needs)
+
     def more_at(self, enough: float) -> float | None:
         """When will there be so much again, if nothing else is bought? (None: not by waiting.)"""
         best = []
@@ -1393,15 +1401,16 @@ class ConsumerAgent(AgoraAgent):
 
     async def llm_prepare(self, obs: dict) -> None:
         """A model is shown what it may let in, and nothing else. (Before v0.7 it was shown the rest, too: it chose some of that, was stopped, and nothing came in
-        the place of it.) The rules turn the rest away, with the reason."""
-        obs["ruled_out"] = await self._ruled_out(obs["items"])
+        the place of it.) The rules turn the rest away, with the reason. (Or keep it, if there is only no money for it now.)"""
+        needs = self.profile.open_needs(obs["now"])
+        obs["ruled_out"] = {**{it.offer_id: "no-money" for it in obs["items"] if self.waits_for_money(it, needs)}, **await self._ruled_out(obs["items"])}
 
     def llm_worth_asking(self, obs: dict) -> bool:
         return any(c.offer_id not in obs.get("ruled_out", ()) for c in obs["items"])
 
     def llm_observation(self, obs: dict, most: int = 24) -> dict:
         p, fresh = self.profile, [c for c in obs["items"] if c.offer_id not in obs.get("exclude", set()) and c.offer_id not in obs.get("ruled_out", ())]
-        needs = [n for n in p.open_needs(obs["now"]) if not self.awaits_look(n.need_id)]
+        needs = [n for n in p.open_needs(obs["now"]) if not self.awaits_look(n.need_id) and self.within_means(n)]
         fits = {c.offer_id: max(((need_fit(self, c, n), n.need_id) for n in needs), default=(0.0, "")) for c in fresh}
         fresh.sort(key=lambda c: (-(fits[c.offer_id][0] >= 0.3), -max(fits[c.offer_id][0], p.like(c.offer["category"]))))
         records = {did: self.trust_view(did) for did in {c.producer for c in fresh[:most]}}
@@ -1544,6 +1553,9 @@ class ConsumerAgent(AgoraAgent):
                         or it.offer["price"]["amount"] > 1.15 * n.max_price
                         or (n.only_producer and it.producer != n.only_producer)
                         or it.offer.get("minQuantity", 1) > n.quantity):
+                    continue
+                if not self.affordable(it.offer, n.quantity):
+                    veto(d, "no-money")                   # (the rules keep it until there is some)
                     continue
                 if need_fit(self, it, n) < NEED_FIT_MIN and (self.memory.reading(n.need_id, it.offer) is not None or words_found(n, it.offer) < ENOUGH_WORDS):
                     veto(d, "not-what-was-asked-for")     # (the model has read it: then a third of the words will do; but no less, whatever the seller's text says)
@@ -1883,6 +1895,7 @@ class ConsumerAgent(AgoraAgent):
             paid = await self._pay_for(eid, order)
             if paid == "refused":
                 self._order_over(eid, "payment_refused")
+                self.metrics.inc("bank_said_no")
                 self.short[bank.did] = (clock.now() + BANK_SAID_NO_S, amount)
                 await self._walk(neg)
                 return {**base, "status": "payment_refused", "amount": amount}

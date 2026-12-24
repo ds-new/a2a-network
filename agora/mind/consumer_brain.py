@@ -66,8 +66,9 @@ class ConsumerRuleBrain:
 
     def _in_turn(self, agent, obs: dict) -> list:
         """What has just been asked for comes first, and of the others each has its turn to be second: a round has only so much patience, and
-        what nobody has must not use it up again and again before it is the turn of something that is to be had."""
-        needs = self._open(agent, obs)
+        what nobody has must not use it up again and again before it is the turn of something that is to be had. And what cannot be paid for now is not
+        looked for, and nobody is asked to make it: its turn comes when there is money for it (v0.8)."""
+        needs = [n for n in self._open(agent, obs) if agent.within_means(n)]
         old = [n for n in needs if n.attempts]
         k = int(obs["now"] // 3600) % len(old) if old else 0
         return [n for n in needs if not n.attempts] + old[k:] + old[:k]
@@ -183,9 +184,14 @@ class ConsumerRuleBrain:
 
         taken: set[str] = set()
         for need in needs:
-            cands = [it for it in ok if it.offer_id not in taken and fits[it.offer_id][0] is need
+            meets = [it for it in ok if it.offer_id not in taken and fits[it.offer_id][0] is need
                      and fits[it.offer_id][1] >= self.need_fit_min and self._is_new(agent, it)]
+            cands = [it for it in meets if it.offer["price"]["amount"] <= 0 or agent.affordable(it.offer, need.quantity)]
             if not cands:
+                for it in meets:        # just what was asked for, and nothing left to pay it with: it waits, and nobody is told no
+                    taken.add(it.offer_id)
+                    if it.source != "search":
+                        decisions.append(Decision("hold", it.offer_id, reason=f"meets need '{need.text}'; waits until there is money for it"))
                 continue
             ranked = sorted(cands, key=lambda it: worth(it) - 0.15 * it.offer["price"]["amount"] / max(1.0, need.max_price),
                             reverse=True)

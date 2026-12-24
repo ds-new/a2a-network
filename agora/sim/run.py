@@ -382,7 +382,8 @@ def main() -> int:
         print("\n== week by week ==")
         for x in rep["weeks"]:
             print(f"{'week ' + str(x['week']):>28}: needs met {x['met']} of {x['needs']} ({x['share_met']}), after {x['hours_until_met']} h; value created {x['value_created']}; "
-                  f"goods made {x['units_made']}, sold {x['units_sold']}, on the shelf {x['units_unsold']} ({x['unsold_at_cost']} at cost)")
+                  f"goods made {x['units_made']}, sold {x['units_sold']}, on the shelf {x['units_unsold']} ({x['unsold_at_cost']} at cost); "
+                  f"no money for it {x['no_money']}, the bank said no {x['bank_said_no']}, a service away {x['service_away']} (another way {x['went_another_way']})")
     print(f"\n{'supply chain':>28}: {rep['supply_chain']}")
     print(f"{'evidence':>28}: " + str({k: v for k, v in rep['reviewers'].items() if k != 'reviewers'}))
     for r in rep["reviewers"]["reviewers"]:

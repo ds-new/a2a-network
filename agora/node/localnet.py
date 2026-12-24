@@ -51,6 +51,7 @@ ROOT = Path(__file__).resolve().parents[2]   # directory that contains the agora
 # --------------------------------------------------------------------------- the cast
 
 INFRA = ("bank", "carrier", "escrow")
+SPARE = tuple(f"{name}-2" for name in INFRA)          # ... and one more of each (--spare): the second escrow has its account at the second bank
 MANY = 20   # above this many processes: start them in groups, follow progress on disk, print totals not rows
 
 
@@ -393,10 +394,11 @@ def free_ports(n: int) -> list[int]:
 
 
 def write_configs(base: Path, *, small: bool = False, tick_seconds: float = 1.0, agents: int = 0,
-                  with_me: bool = False, claude: dict | None = None, to_order: bool = False) -> list[dict]:
+                  with_me: bool = False, claude: dict | None = None, to_order: bool = False, spare: bool = False) -> list[dict]:
     """Create state dirs, identities and config files; returns [{name, role, config, state_dir, funds, did...}].
     ``agents`` > 0 asks for a generated network of that many processes instead of the small cast. ``claude``: who reads for ``me`` (see llm_config).
-    ``to_order``: two makers that make what a request asks for, two people who ask in their own words, and a model for every agent that reads."""
+    ``to_order``: two makers that make what a request asks for, two people who ask in their own words, and a model for every agent that reads.
+    ``spare``: two banks (with half of everybody's money each), two escrows, two carriers."""
     base.mkdir(parents=True, exist_ok=True)
     specs = cast_scaled(agents) if agents else cast(small=small)
     if to_order:
@@ -407,11 +409,13 @@ def write_configs(base: Path, *, small: bool = False, tick_seconds: float = 1.0,
                 s["buy"]["need"] = [*s["buy"]["need"], WANTED[s["name"]]]
         specs.append(me())
         sociable(specs)
-    names = [*INFRA, *(s["name"] for s in specs)]
+    names = [*INFRA, *(SPARE if spare else ()), *(s["name"] for s in specs)]
     ports = free_ports(2 * len(names))   # an A2A port and a local control port each: nothing is left to "any free port"
     url = {name: f"http://127.0.0.1:{p}" for name, p in zip(names, ports)}
     local = dict(zip(names, ports[len(names):]))
-    services = {"bank": url["bank"], "escrows": [url["escrow"]], "logistics": url["carrier"]}
+    def of(kind: str) -> list[str]:
+        return [url[name] for name in (kind, f"{kind}-2") if name in url]
+    services = {"bank": of("bank") if spare else url["bank"], "escrows": of("escrow"), "logistics": of("carrier") if spare else url["carrier"]}
     boot = [url["bank"], url["carrier"], url["escrow"]]
     nodes: list[dict] = []
     accounts: list[dict] = []
@@ -419,7 +423,7 @@ def write_configs(base: Path, *, small: bool = False, tick_seconds: float = 1.0,
         sd = base / "state" / spec["name"]
         ident = st.load_or_create_identity(sd, with_principal=True)
         principal = KeyPair.from_seed(ident["principal_seed"]).did
-        accounts.append({"did": principal, "balance": spec["funds"]})
+        accounts.append({"did": principal, "balance": round(spec["funds"] / (2 if spare else 1), 2)})
         doc: dict = {"agent": {"name": spec["name"], "role": spec["role"], "host": "127.0.0.1",
                                "port": int(url[spec["name"]].rsplit(":", 1)[1]), "state_dir": f"state/{spec['name']}",
                                "bootstrap": boot, "tick_seconds": tick_seconds, "rng_seed": 10 + i},
@@ -434,19 +438,18 @@ def write_configs(base: Path, *, small: bool = False, tick_seconds: float = 1.0,
             doc["model"] = {"provider": "anthropic", **{ours: claude[k] for ours, k in (("base_url", "base_url"), ("name", "model")) if claude[k] != CLAUDE[k]}}
         nodes.append({"name": spec["name"], "role": spec["role"], "doc": doc, "funds": spec["funds"], "model": "model" in doc,
                       "principal": principal, "state_dir": sd})
-    infra = [
-        {"name": "bank", "role": "bank", "doc": {"agent": {"name": "bank", "role": "bank", "port": int(url["bank"].rsplit(":", 1)[1]),
-                                                           "state_dir": "state/bank", "tick_seconds": tick_seconds},
-                                                 "bank": {"account": accounts}}},
-        {"name": "carrier", "role": "logistics", "doc": {"agent": {
-            "name": "carrier", "role": "logistics", "port": int(url["carrier"].rsplit(":", 1)[1]),
-            "state_dir": "state/carrier", "bootstrap": [url["bank"]], "tick_seconds": tick_seconds},
-            "services": {"escrows": [url["escrow"]]}}},
-        {"name": "escrow", "role": "escrow", "doc": {"agent": {
-            "name": "escrow", "role": "escrow", "port": int(url["escrow"].rsplit(":", 1)[1]),
-            "state_dir": "state/escrow", "bootstrap": [url["bank"], url["carrier"]], "tick_seconds": tick_seconds},
-            "services": {"bank": url["bank"], "logistics": url["carrier"]}, "escrow": {"fee_bps": 50}}},
-    ]
+    infra = []
+    for tail in ("", "-2") if spare else ("",):
+        bank, carrier, escrow = (kind + tail for kind in INFRA)
+
+        def agent(name: str, role: str, *boot_from: str) -> dict:
+            return {"name": name, "role": role, "port": int(url[name].rsplit(":", 1)[1]), "state_dir": f"state/{name}", "tick_seconds": tick_seconds,
+                    **({"bootstrap": [url[x] for x in boot_from]} if boot_from else {})}
+        infra += [
+            {"name": bank, "role": "bank", "doc": {"agent": agent(bank, "bank"), "bank": {"account": accounts}}},
+            {"name": carrier, "role": "logistics", "doc": {"agent": agent(carrier, "logistics", bank), "services": {"escrows": of("escrow")}}},
+            {"name": escrow, "role": "escrow", "doc": {"agent": agent(escrow, "escrow", bank, carrier), "escrow": {"fee_bps": 50},
+                                                       "services": {"bank": url[bank], "logistics": of("carrier") if spare else url[carrier]}}}]
     for n in infra:
         n.update(funds=0.0, principal=None, state_dir=base / "state" / n["name"])
     out = infra + nodes
@@ -463,8 +466,9 @@ def write_configs(base: Path, *, small: bool = False, tick_seconds: float = 1.0,
 
 class LocalNet:
     def __init__(self, base: Path, nodes: list[dict], *, ticks: int, timeout: float = 240.0, kills: int = 0,
-                 kill_every: tuple[float, float] = (0.2, 1.2), seed: int = 0):
-        """``kills``: how many times a random process is killed with SIGKILL while the network runs."""
+                 kill_every: tuple[float, float] = (0.2, 1.2), seed: int = 0, down: tuple[str, float, float] | None = None):
+        """``kills``: how many times a random process is killed with SIGKILL while the network runs. ``down``: one of them is killed so many seconds after
+        everybody is there, and comes back so many seconds later."""
         self.base, self.nodes, self.ticks, self.timeout = base, nodes, ticks, timeout
         self.procs: dict[str, subprocess.Popen] = {}
         self.logs: dict[str, Any] = {}
@@ -472,6 +476,7 @@ class LocalNet:
         self.killed: list[str] = []
         self.away: dict[str, float] = {}      # killed just now -> when it is started again
         self._next_kill = 0.0
+        self.down, self._up_since = down, 0.0
         self.with_model = {n["name"] for n in nodes if n.get("model")}     # ... which is the only reason to pass the key on
 
     def _env(self, name: str) -> dict:
@@ -501,6 +506,12 @@ class LocalNet:
             if self.away.get(n["name"], now + 1) <= now:
                 del self.away[n["name"]]
                 self.spawn(n)
+        if self.down is not None and self._up_since and now >= self._up_since + self.down[1]:
+            name, _, for_s = self.down
+            self.down, self.away[name] = None, now + for_s
+            self.procs[name].kill()
+            self.procs[name].wait()
+            self.killed.append(name)
         there = sorted(set(self.procs) - set(self.away))
         if self.kills_left and there and now >= self._next_kill:
             name = self.rng.choice(there)
@@ -539,17 +550,18 @@ class LocalNet:
     def start(self) -> float:
         """Start everything and wait until it serves. Returns when to give up on the rest (time.monotonic)."""
         deadline = time.monotonic() + self.timeout
-        infra = [n for n in self.nodes if n["name"] in INFRA]
+        infra = [n for n in self.nodes if n["name"] in INFRA + SPARE]
         for n in infra:
             self.spawn(n)
         self.wait_ready([n["name"] for n in infra], deadline)
-        rest = [n for n in self.nodes if n["name"] not in INFRA]
+        rest = [n for n in self.nodes if n["name"] not in INFRA + SPARE]
         many = len(self.nodes) > MANY
         for i, n in enumerate(rest):
             self.spawn(n)
             if many and i % 10 == 9:   # a hundred interpreters starting at once would starve the first ones
                 self.wait_ready([x["name"] for x in rest[: i + 1]], deadline)
         self.wait_ready([n["name"] for n in self.nodes], deadline)
+        self._up_since = time.monotonic()
         return deadline
 
     def page(self, name: str) -> str:
@@ -595,7 +607,7 @@ class LocalNet:
                 time.sleep(0.1)
                 continue
             if (all(s["ticksDone"] for s in states.values()) or (until is not None and until(states))) \
-                    and not self.away and not self.kills_left:
+                    and not self.away and not self.kills_left and self.down is None:
                 break
             if time.monotonic() > deadline:
                 raise TimeoutError("nodes did not finish their ticks in time: "
@@ -604,9 +616,12 @@ class LocalNet:
         return states
 
     def audit(self) -> dict:
-        """Compare the books of the bank and the escrow (after ``stop``: everything is on disk)."""
-        dirs = {n["name"]: n["state_dir"] for n in self.nodes}
-        return audit(dirs["bank"], [dirs["escrow"]], opening=sum(n["funds"] for n in self.nodes))
+        """Compare the books of the bank and the escrow (after ``stop``: everything is on disk). With two of each, each bank with the escrow that has its account there."""
+        dirs, funds = {n["name"]: n["state_dir"] for n in self.nodes}, [n["funds"] for n in self.nodes]
+        if "bank-2" not in dirs:
+            return audit(dirs["bank"], [dirs["escrow"]], opening=sum(funds))
+        a, b = (audit(dirs["bank" + x], [dirs["escrow" + x]], opening=sum(round(f / 2, 2) for f in funds)) for x in ("", "-2"))
+        return {k: a[k] + b[k] if not isinstance(a[k], dict) else {s: a[k].get(s, 0) + b[k].get(s, 0) for s in {*a[k], *b[k]}} for k in a}
 
     @staticmethod
     def _ticks_on_disk(n: dict) -> int:
@@ -678,7 +693,13 @@ def summarize(nodes: list[dict], states: dict[str, dict]) -> dict:
                              "leadDays": o.get("leadDays"), "state": "on offer, not ordered"})
     return {"rows": rows, "trades": trades, "supply": supply, "retail": retail, "info": info, "both_drives": both,
             "needs": needs, "errors": sum(r["errors"] or 0 for r in rows), "made_to_order": made,
-            "bank": states.get("bank", {}).get("bank"), "escrow": states.get("escrow", {}).get("escrow")}
+            "banks": {n["name"]: states[n["name"]]["bank"] for n in nodes if states[n["name"]].get("bank")},
+            "escrows": {n["name"]: states[n["name"]]["escrow"] for n in nodes if "escrow" in states[n["name"]]}}
+
+
+def _of_the_services(summary: dict) -> list[str]:
+    return [f"{name}: {b['accounts']} accounts, total {b['total']:.2f}, {b['payments']} payments" for name, b in summary["banks"].items()] + [
+        f"{name}: " + (", ".join(f"{n} {status}" for status, n in contracts.items()) or "no contracts") for name, contracts in summary["escrows"].items()]
 
 
 def format_totals(summary: dict) -> str:
@@ -717,11 +738,7 @@ def format_totals(summary: dict) -> str:
             f"{k} {v}" for k, v in sorted(summary["needs"].items())) + f" (of {total})")
     out.append(f"tick errors:                               {summary['errors']}"
                + (f"; nodes behind on ticks: {len(slow)}" if slow else ""))
-    if summary.get("bank"):
-        b = summary["bank"]
-        out.append(f"bank: {b['accounts']} accounts, total {b['total']:.2f}, {b['payments']} payments")
-    if summary.get("escrow"):
-        out.append(f"escrow contracts: {summary['escrow']}")
+    out += _of_the_services(summary)
     return "\n".join(out)
 
 
@@ -752,11 +769,7 @@ def format_summary(summary: dict) -> str:
         for m in summary["made_to_order"]:
             out.append(f"  {m['maker']:<12} {m['title']} [{m['says']}]")
             out.append(f"  {'':<12} for: \"{m['for']}\" -> {m['state']}" + (f", {money(m.get('amount'))}" if m.get("amount") is not None else ""))
-    if summary.get("bank"):
-        b = summary["bank"]
-        out.append(f"bank: {b['accounts']} accounts, total {b['total']:.2f}, {b['payments']} payments")
-    if summary.get("escrow"):
-        out.append(f"escrow contracts: {summary['escrow']}")
+    out += _of_the_services(summary)
     return "\n".join(out)
 
 
@@ -783,6 +796,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--kill", type=int, default=0, metavar="N",
                     help="N times during the run, kill -9 a random process (bank and escrow included) and start it again")
     ap.add_argument("--seed", type=int, default=0, help="which processes --kill picks, and when")
+    ap.add_argument("--spare", action="store_true", help="two banks, with half of everybody's money each, two escrows, one with an account at each bank, and two carriers")
+    ap.add_argument("--down", default=None, metavar="NAME", help="kill -9 this one (bank, escrow, carrier) after a third of the run, and start it again after another third")
     ap.add_argument("--with-me", action="store_true",
                     help="one more agent whose principal is you: prints the address of your page and runs until Ctrl-C")
     ap.add_argument("--claude", action="store_true",
@@ -796,6 +811,8 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     if args.agents and args.small:
         ap.error("--agents and --small are two different casts")
+    if args.down is not None and args.down not in (*INFRA, *(SPARE if args.spare else ())):
+        ap.error(f"--down: one of {', '.join((*INFRA, *(SPARE if args.spare else ())))}")
     if args.to_order and (args.agents or args.small):
         ap.error("--to-order is an addition to the small cast of the demo, not to a generated network")
     claude = None
@@ -825,11 +842,12 @@ def main(argv: list[str] | None = None) -> int:
     t0 = time.monotonic()
     try:
         nodes = write_configs(base, small=args.small, tick_seconds=args.tick_seconds, agents=args.agents, with_me=args.with_me,
-                              claude=claude, to_order=args.to_order)
+                              claude=claude, to_order=args.to_order, spare=args.spare)
     except ValueError as exc:
         print(f"localnet: {exc}", file=sys.stderr)
         return 2
-    net = LocalNet(base, nodes, ticks=args.ticks, timeout=args.timeout, kills=args.kill, seed=args.seed)
+    third = args.ticks * args.tick_seconds / 3
+    net = LocalNet(base, nodes, ticks=args.ticks, timeout=args.timeout, kills=args.kill, seed=args.seed, down=(args.down, third, third) if args.down else None)
     _stop_when_told()
     try:
         if args.with_me:
