@@ -2,6 +2,7 @@
 
     python scripts/results_v08.py runs/v0.8 zh         # writes RESULTS.md
     python scripts/results_v08.py runs/v0.8 en         # writes RESULTS.en.md (one language a run)
+    python scripts/results_v08.py runs/v0.8 zh --into README.md      # ... and puts three short tables between the lines <!-- table: v08-... --> and <!-- /table --> of that file
     python scripts/results_v08.py slim FROM TO         # copies the reports of runs, without what no table uses (a month's report is 180 KB)
 
 Nothing in them is typed by hand: a number that is not in the runs is not in the tables. Every "difference" is paired by seed; the interval
@@ -13,6 +14,7 @@ from __future__ import annotations
 import itertools
 import json
 import math
+import re
 import statistics as st
 import sys
 from pathlib import Path
@@ -101,7 +103,7 @@ ROWS = [
 PLATFORM = [*ROWS[:5], *ROWS[6:10], (L("　归平台（全程）", "  to the platform (all weeks)"), lambda r: r["welfare"]["to_platform"], 1), *ROWS[10:12], *ROWS[16:]]
 
 
-def table(root: Path, arm_a: str, arm_b: str, name_a: str, name_b: str, title: str, rows=None) -> list[str]:
+def table(root: Path, arm_a: str, arm_b: str, name_a: str, name_b: str, title: str = "", rows=None) -> list[str]:
     a, b = Arm(root, arm_a).reports, Arm(root, arm_b).reports
     seeds = sorted(set(a) & set(b))
     if len(seeds) < 2:
@@ -202,6 +204,12 @@ def slim(src: Path, dst: Path) -> int:
 FEW = [ROWS[0], ROWS[5], ROWS[7], ROWS[8], ROWS[11], ROWS[12]]
 
 
+def into(path: Path, tables: dict[str, list[str]]) -> None:
+    def put(m: re.Match) -> str:
+        return f"<!-- table: {m[1]} -->\n" + "\n".join(tables[m[1]]).strip() + "\n<!-- /table -->" if tables.get(m[1]) else m[0]
+    path.write_text(re.sub(r"<!-- table: ([\w-]+) -->\n.*?<!-- /table -->", put, path.read_text(encoding="utf-8"), flags=re.S), encoding="utf-8")
+
+
 def main() -> int:
     if sys.argv[1] == "slim":
         return slim(Path(sys.argv[2]), Path(sys.argv[3]))
@@ -224,8 +232,8 @@ def main() -> int:
     out += table(root, "net", "platform", L("网络", "the network"), L("平台", "a platform"),
                  L("### 1.4 和一个中心化平台比（同样的人、货和骗子，平台抽 15%；需求只说品类，不用读，也没有按单做）",
                    "### 1.4 Against a platform (the same people, goods and cheats; it takes 15%; requests name a category, nobody has to read and nothing is made to order)"), PLATFORM)
-    out += outage(root, [("up", L("都在", "all there")), ("down", L("停过三家，会换路", "three were away; others are used")), ("downnf", L("停过三家，只等它们回来（v0.7 的做法）", "three were away; they are waited for (as in v0.7)"))],
-                  L("## 2. 一家停了（两周，每一种两家）", "## 2. One is away (two weeks, two of each kind)"))
+    away = [("up", L("都在", "all there")), ("down", L("停过三家，会换路", "three were away; others are used")), ("downnf", L("停过三家，只等它们回来（v0.7 的做法）", "three were away; they are waited for (as in v0.7)"))]
+    out += outage(root, away, L("## 2. 一家停了（两周，每一种两家）", "## 2. One is away (two weeks, two of each kind)"))
     guesses = [("atonce", L("什么都不用等", "nobody waits for anything")), ("lead7", L("做一件、一批都要 7 天", "making takes 7 days")), ("mixed", L("一批里各不相同的，每件按单独做算钱", "each piece of a mixed batch costs as much as one made alone"))]
     out += ["", L("## 3. 换掉拍脑袋定的假设", "## 3. Other assumptions than those that were guessed")]
     for i, (key, name) in enumerate(guesses, 1):
@@ -236,6 +244,12 @@ def main() -> int:
                         L("## 4. 货架怎么备（种子 27、28，开发时用过的）", "## 4. What to keep on a shelf (seeds 27 and 28, used while developing)"), FEW) if (root / "arms" / "now-27").exists() else []
     out += [""]
     (root / ("RESULTS.md" if ZH else "RESULTS.en.md")).write_text("\n".join(out).rstrip() + "\n", encoding="utf-8")
+    if "--into" in sys.argv:
+        short = {"v08-main": table(root, "now", "all", now, before, rows=[ROWS[j] for j in (0, 1, 4, 5, 7, 9, 10, 11, 16, 17)]),
+                 "v08-platform": table(root, "net", "platform", L("网络", "the network"), L("平台，抽 15%", "a platform that takes 15%"), rows=[PLATFORM[j] for j in (0, 6, 8, 10, 9, 13, 14)]),
+                 "v08-away": outage(root, away, "")}
+        for name in sys.argv[sys.argv.index("--into") + 1:]:
+            into(Path(name), short)
     print("written")
     return 0
 

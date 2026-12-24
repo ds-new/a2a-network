@@ -390,6 +390,8 @@ def fill(path: Path, tables: dict[str, str]) -> int:
 
     def put(m: re.Match) -> str:
         nonlocal n
+        if m[1].startswith("v08-"):            # (scripts/results_v08.py writes those)
+            return m[0]
         n += 1
         if m[1] not in tables:
             raise SystemExit(f"{path}: there is no table {m[1]!r} (there are: {', '.join(tables)})")
