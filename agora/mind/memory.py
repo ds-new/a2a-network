@@ -95,14 +95,25 @@ class Memory:
         """Not this thing again for a while, whatever it costs tomorrow. (An offer changes with every change of its price. What
         was wrong with the thing does not. But the number on it stands for a whole batch, and it may have been this one
         piece: so not never.)"""
-        mark = shelf_mark(offer)
+        self._not_again(shelf_mark(offer), at)
+
+    def _not_again(self, mark: str, at: float | None) -> None:
         self.sent_back[mark] = [*self.sent_back.pop(mark, []), clock.now() if at is None else at][-6:]
         if len(self.sent_back) > 5_000:
             for old in list(self.sent_back)[:1_000]:
                 del self.sent_back[old]
 
+    def called_off(self, producer: str, at: float | None = None) -> None:
+        """It took an order that was paid, and gave the money back. That can happen: somebody else was quicker, or it cannot be made. Whoever does it twice running gets no
+        order for a while, whatever it has on offer (longer every time, until it has delivered something): a maker that can make nothing would otherwise have the same request,
+        and the money for it, for weeks, two days at a time."""
+        c = self.producers[producer]
+        c["called_off"] += 1
+        if c["called_off"] >= 2:
+            self._not_again(producer, at)
+
     def done_with(self, offer: dict, need=None) -> bool:
-        """Not to be bought (for now), for this request or at all: unsafe, sent back lately, or bought already. That holds for the request it was bought for, and
+        """Not to be bought (for now), for this request or at all: unsafe, sent back lately, from somebody who does not deliver, or bought already. That holds for the request it was bought for, and
         for others that were open then; not for those that came later. An offer stands for everything that its seller has of something: who asks for coffee
         again on Friday wants another bag of it, and a maker uses up what it has bought and needs the next lot. (What there is to read is bought once.)"""
         oid = offer["offerId"]
@@ -112,8 +123,8 @@ class Memory:
             return True
         if oid in self.bought and (need is None or offer["kind"] == INFORMATION or need.purpose != "input" and need.created_at <= self.bought.since(oid)):
             return True
-        times = self.sent_back.get(shelf_mark(offer)) if self.sent_back else None
-        return bool(times) and clock.now() < times[-1] + NOT_AGAIN_S * 4 ** (len(times) - 1)
+        return any((times := self.sent_back.get(mark)) and clock.now() < times[-1] + NOT_AGAIN_S * 4 ** (len(times) - 1)
+                   for mark in ((shelf_mark(offer), offer["producer"]) if self.sent_back else ()))
 
     def decided_for(self, offer: dict, need) -> bool:
         """Has it been shown, or turned down, since this was asked for? (What was shown for a request of last week can be the answer to one of today. What there is

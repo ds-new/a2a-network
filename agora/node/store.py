@@ -530,6 +530,16 @@ def restore_buyer(b, s: dict) -> None:
     b.paid.extend((float(t), float(x), str(bank)) for t, x, bank in s.get("paid", []))
 
 
+def paid_by_the_list(b, deals) -> None:
+    """A state that v0.7 has written says nothing of what counts against the budget. The node's own list of purchases does: when, how much, and how it ended. (Without that
+    an agent that had 10 left would have thought that it had 400, for up to a month after the update: the sixteenth verification.)"""
+    from ..agents.consumer import CAME_BACK  # noqa: PLC0415
+
+    bank = next(iter(b.banks))
+    b.paid.extend(sorted((float(d["t"]), float(d["amount"]), bank) for d in deals if d.get("escrowId") and d.get("amount") and d["escrowId"] not in b.open_orders
+                         and d.get("status") not in CAME_BACK))
+
+
 def buyer_catches_up(b, e: dict, on_end=None) -> None:
     """One entry of the log, applied to a buy drive that was restored from the snapshot before it."""
     if e["op"] == "order":
@@ -598,6 +608,8 @@ def needs_wait_for_their_orders(b) -> None:
 
 
 def snapshot_seller(m) -> dict:
+    from ..agents.merchant import batch_written  # noqa: PLC0415
+
     return {
         "stock": _counter_dict(m.stock), "input_cost": dict(m.input_cost), "price_factor": dict(m.price_factor),
         "batches": _counter_dict(m.batches), "sold_units": _counter_dict(m.sold_units), "selling_since": dict(m.selling_since),
@@ -618,6 +630,7 @@ def snapshot_seller(m) -> dict:
         # made to order: for whom, by what words, what the model has been asked about, and how many batches a day
         "recipes": {sku: list(r) for sku, r in m.recipes.items() if sku in m.listings}, "wanted": [[*r, [list(x) for x in ts]] for r, ts in m.in_demand.items()],
         "not_made": [[c, makes, list(choice), until] for (c, makes, choice), until in m.not_made.items()],
+        "workshop": {bid: batch_written(b) for bid, b in m.workshop.items()},
         "made_for": dict(m.made_for), "asked_words": {s: w for s, w in m.asked_words.items() if s in m.listings}, "asked_how": sorted(m._asked_how),
         "made_batches": sorted([c, d, n] for (c, d), n in m._made_batches.items() if n and d >= int(clock.now() // 86400) - 1),
         "feedback_stats": {k: _counter_dict(v) for k, v in m.feedback_stats.items()},
@@ -627,6 +640,14 @@ def snapshot_seller(m) -> dict:
         "orders": {eid: {k: v for k, v in o.items() if k != "busy"} for eid, o in m._orders.items()},
         "filled_quotes": dict(m._filled_quotes),
     }
+
+
+def _batch(d: dict) -> dict:
+    from ..agents.merchant import Listing  # noqa: PLC0415
+
+    r = d.get("recipe")
+    return {"listing": _made(Listing, {**d["listing"], "least": d.get("least")}), "recipe": None if r is None else (r[0], int(r[1]), tuple(int(x) for x in r[2])),
+            "at": float(d["at"]), "readyAt": float(d["readyAt"])}
 
 
 def restore_seller(m, s: dict) -> None:
@@ -660,6 +681,7 @@ def restore_seller(m, s: dict) -> None:
     m.recipes.update({sku: (c, int(k), tuple(int(x) for x in choice)) for sku, (c, k, choice) in s.get("recipes", {}).items()})
     m.in_demand.update({(c, int(k), tuple(int(x) for x in choice)): [(float(t), int(n)) for t, n in ts] for c, k, choice, ts in s.get("wanted", [])})
     m.not_made.update({(c, makes, tuple(choice)): float(until) for c, makes, choice, until in s.get("not_made", [])})
+    m.workshop.update({bid: _batch(d) for bid, d in s.get("workshop", {}).items()})
     m.asked_words.update(s.get("asked_words", {}))
     m._asked_how |= set(s.get("asked_how", []))
     m._made_batches.update({(c, int(d)): int(n) for c, d, n in s.get("made_batches", [])})
@@ -699,8 +721,16 @@ def seller_catches_up(m, e: dict) -> None:
                 m.listings[old].inventory = 0
         if (whom := e.get("madeFor")) is not None:
             m.was_made_for(*whom, payload, e["t"])
+        m.workshop.pop(e.get("batch"), None)         # (it was being made until then)
         m.stock.clear()
         m.stock.update(e["stock"])
+    elif e["op"] == "batch_begun":
+        m.workshop[e["id"]] = _batch(e["batch"])
+        m.stock.clear()
+        m.stock.update(e["stock"])
+    elif e["op"] == "batch_off":
+        if e["id"] in m.workshop:
+            m.batch_off(e["id"], e["t"])
     elif e["op"] == "order_taken":
         m.order_taken(e["id"], e["order"])
     elif e["op"] == "order_undone":

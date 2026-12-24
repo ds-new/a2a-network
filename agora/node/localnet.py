@@ -797,7 +797,7 @@ def main(argv: list[str] | None = None) -> int:
                     help="N times during the run, kill -9 a random process (bank and escrow included) and start it again")
     ap.add_argument("--seed", type=int, default=0, help="which processes --kill picks, and when")
     ap.add_argument("--spare", action="store_true", help="two banks, with half of everybody's money each, two escrows, one with an account at each bank, and two carriers")
-    ap.add_argument("--down", default=None, metavar="NAME", help="kill -9 this one (bank, escrow, carrier) after a third of the run, and start it again after another third")
+    ap.add_argument("--down", default=None, metavar="NAME", help="kill -9 this one (bank, escrow, carrier) as soon as everybody is there, and start it again after half of the run")
     ap.add_argument("--with-me", action="store_true",
                     help="one more agent whose principal is you: prints the address of your page and runs until Ctrl-C")
     ap.add_argument("--claude", action="store_true",
@@ -846,8 +846,8 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         print(f"localnet: {exc}", file=sys.stderr)
         return 2
-    third = args.ticks * args.tick_seconds / 3
-    net = LocalNet(base, nodes, ticks=args.ticks, timeout=args.timeout, kills=args.kill, seed=args.seed, down=(args.down, third, third) if args.down else None)
+    # (at once: this small market has traded what there is to trade within a few seconds)
+    net = LocalNet(base, nodes, ticks=args.ticks, timeout=args.timeout, kills=args.kill, seed=args.seed, down=(args.down, 0.0, args.ticks * args.tick_seconds / 2) if args.down else None)
     _stop_when_told()
     try:
         if args.with_me:

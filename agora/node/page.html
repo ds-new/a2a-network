@@ -122,6 +122,7 @@ const WORDS = {
     block: "Block", friends: "Friends: what you tell friends goes to them", endIt: "End it", invite: "Invite a friend", inviteText: "Give this to one person you know. It works once, for a week.",
     join: "Take up an invite", joinText: "Paste what your friend gave you", joinGo: "Connect", joined: "You are connected.", joinFailed: "That did not work. The invite may be used or out of date.",
     selling: "Selling", stock: "In stock: {n}", sold: "{orders} orders, {units} units, {rev} taken in", makeMore: "Make another batch of {cat}", made: "It is on offer now.",
+    forShelf: "To be made for your shelf", shelfBy: "by {when}", isMade: "It is ready: put it up", leaveIt: "Take it off this list, and do not offer it for a month?", left: "Taken off the list.", begun: "Noted. You find below what is to be made.",
     wanted: "Asked for, and nothing you have is it", wantedFor: "{cat}, up to {n} {cur}{each}, until {when}", each: " each, {q} pieces", haveIt: "I have this", putUp: "Put something on offer", putUpFor: "For the one who asks: {text}",
     itTitle: "What it is", itText: "More about it", itCat: "Category", itPrice: "Price", itPieces: "How many", itLeast: "Lowest price (empty: no haggling)", itContent: "What the buyer gets to read", itGo: "Put it on offer", toldThem: "It is on offer, and they have been told.", tellLater: "It is on offer. Whoever asked cannot be reached just now; your agent will try again.", toldTooDear: "It is on offer, and they have been told. It costs more than they want to spend, so they may not take it.", dropIt: "Not for them",
     private: "Prices given to one agent alone: {n}", soldList: "Sold", madeFor: "Made for whoever asked for:", notSent: "not sent yet", inEscrow: "sent, the money is with the escrow", paidOut: "paid", cameBack: "sent back",
@@ -166,6 +167,7 @@ const WORDS = {
     block: "拉黑", friends: "朋友（你点「告诉朋友」，告诉的就是他们）", endIt: "不再来往", invite: "邀请朋友", inviteText: "把它交给一位你认识的人。只能用一次，一周内有效。",
     join: "接受邀请", joinText: "把朋友给你的内容粘贴到这里", joinGo: "建立联系", joined: "已经建立联系。", joinFailed: "没有成功。邀请可能已被使用或已过期。",
     selling: "在卖的", stock: "库存：{n}", sold: "{orders} 单，{units} 件，收入 {rev}", makeMore: "再做一批 {cat}", made: "已经上架。",
+    forShelf: "要为货架做的", shelfBy: "{when} 前做好", isMade: "做好了，上架", leaveIt: "从单子上去掉，一个月内不再拿出来卖？", left: "已经去掉。", begun: "记下了。要做什么，看下面的单子。",
     wanted: "有人在找，你这里还没有的", wantedFor: "{cat}，最多 {n} {cur}{each}，{when} 前", each: "（每件），{q} 件", haveIt: "我有", putUp: "上架一样东西", putUpFor: "给提出这条需求的人：{text}",
     itTitle: "是什么", itText: "补充说明", itCat: "类别", itPrice: "价格", itPieces: "有几件", itLeast: "最低价（不填就不还价）", itContent: "买家付款后读到的内容", itGo: "上架", toldThem: "已经上架，也告诉了提出需求的人。", tellLater: "已经上架。提出需求的人现在联系不上，智能体过一会儿再试。", toldTooDear: "已经上架，也告诉了提出需求的人。不过价钱超过了他愿意出的，他不一定会买。", dropIt: "不是给这个人的",
     private: "只给某一个人的价，给过 {n} 次", soldList: "卖出的", madeFor: "为这条求购做的：", notSent: "还没有发出", inEscrow: "已发出，货款在托管方手里", paidOut: "货款已到账", cameBack: "被退回",
@@ -376,10 +378,10 @@ function offerForm(s) {
 }
 const forWhom = (o) => o.madeFor ? el("div", { class: "soft small" }, t("madeFor"), " ", el("span", { class: "others" }, o.madeFor), o.description ? [" → ", el("span", { class: "others" }, o.description)] : null) : null;
 // (it cannot be taken back: so the button says what it does before it does it)
-const cannot = (o) => btn(t("cannotMake"), "plain", (b) => {
-  if (b.dataset.sure) return act(b, "cannot", { escrowId: o.escrowId }, t("calledOff"));
+const cannot = (id, sure, done) => btn(t("cannotMake"), "plain", (b) => {
+  if (b.dataset.sure) return act(b, "cannot", { escrowId: id }, done);
   b.dataset.sure = "yes";
-  b.textContent = t("giveBack", { n: money(o.amount) });
+  b.textContent = sure;
 });
 function selling(s) {
   const cats = s.makes;
@@ -388,9 +390,12 @@ function selling(s) {
       el("span", { class: "soft small num" }, money(o.price), " ", o.toOrder != null ? t("toOrder", { n: o.toOrder, days: o.leadDays || 0 }) : o.inventory != null ? t("stock", { n: o.inventory }) : ""), forWhom(o)))),
     s.sold.length ? [el("h3", {}, t("soldList")), el("ul", { class: "tight" }, s.sold.slice(0, 8).map((o) => el("li", {}, o.quantity > 1 ? o.quantity + " × " : "", el("span", { class: "others" }, o.title), " ",
       el("span", { class: "soft small num" }, money(o.amount), " ", day(o.at), " ", o.readyAt ? t("beingMade", { when: day(o.readyAt) }) : t(o.off ? "off" : o.madeFor && o.status === "notSent" ? "toMake" : o.status)),
-      o.readyAt ? [" ", btn(t("isReady"), "", (b) => act(b, "ready", { escrowId: o.escrowId }, t("sentNow"))), " ", cannot(o)] : null, forWhom(o))))] : null,
+      o.readyAt ? [" ", btn(t("isReady"), "", (b) => act(b, "ready", { escrowId: o.escrowId }, t("sentNow"))), " ", cannot(o.escrowId, t("giveBack", { n: money(o.amount) }), t("calledOff"))] : null, forWhom(o))))] : null,
+    s.forTheShelf.length ? [el("h3", {}, t("forShelf")), el("ul", { class: "tight" }, s.forTheShelf.slice(0, 12).map((o) => el("li", {}, o.quantity > 1 ? o.quantity + " × " : "", el("span", { class: "others" }, o.title), " ",
+      el("span", { class: "soft small" }, el("span", { class: "others" }, o.description), " ", t("shelfBy", { when: day(o.readyAt) })), " ",
+      btn(t("isMade"), "", (b) => act(b, "ready", { escrowId: o.id }, t("made"))), " ", cannot(o.id, t("leaveIt"), t("left")))))] : null,
     s.privatePrices ? el("p", { class: "soft small" }, t("private", { n: s.privatePrices })) : null,
-    el("div", { class: "answers" }, cats.map((c) => btn(t("makeMore", { cat: c }), "", (b) => act(b, "offer", { category: c }, t("made"))))),
+    el("div", { class: "answers" }, cats.map((c) => btn(t("makeMore", { cat: c }), "", (b) => act(b, "offer", { category: c }, (d) => t(d.offer ? "made" : "begun"))))),
     wanted(s.wanted),
     el("details", { class: "put-up", open: !!offering }, el("summary", {}, t("putUp")), offerForm(s)));
 }

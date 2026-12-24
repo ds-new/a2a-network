@@ -51,7 +51,7 @@ def test_makers_open_with_empty_shelves_and_have_to_buy_before_they_can_sell_muc
     def look(world, r):
         if r == 0:
             seen.append(sum(len(m.listings) for m in world.sellers if world.meta[m.did]["role"] == "maker" and world.meta[m.did]["honest"]))
-    world = build()
+    world = build(batch_days=0)            # (as before v0.8: a batch is there in the moment in which it is decided on)
     report = play(world, 8, look)
     assert seen == [0]
     assert report["supply_chain"]["goods_lots"] > 0 and report["supply_chain"]["makers_units_sold"] > 0
@@ -82,7 +82,7 @@ def test_nobody_spends_more_than_the_week_allows_and_appetite_wears_off():
 
 
 def test_a_fake_nobody_recognizes_is_paid_for_found_out_and_put_on_the_record():
-    world = build(detect=0.0, find_out=1.0, consumers=10, scammers=True)
+    world = build(detect=0.0, find_out=1.0, consumers=10, scammers=True, trial=0.0)      # (nobody tries out what looks right: see tests/test_tried_out_first.py)
 
     def tempt(w, r):     # everyone wants what the counterfeiter copies
         for c in w.consumers:
@@ -203,7 +203,7 @@ def test_the_platform_takes_its_cut_bargains_with_nobody_and_keeps_sellers_off_p
     # what was not shown can still be shown: only what a person has seen is out of the running
     c = world.consumers[0]
     assert len(c.memory.decided) <= sum(1 for _ in c.memory.events) + len(c.profile.needs) + 5
-    network, _ = simulate(3, rounds=6)
+    network, _ = simulate(3, rounds=6, trial=0.0)
     assert network["totals"]["platform_income"] == 0 and network["prices"]["needs_paid_over_list"] < 1.0
     assert HOUR == 3600.0
     # its search shows what can be had: in stock, and at a price within the limit when the label is the price
@@ -213,7 +213,7 @@ def test_the_platform_takes_its_cut_bargains_with_nobody_and_keeps_sellers_off_p
     told = {i for m in p.shops.values() for i in {*m.store.intents, *m.answered_intents}}
     assert asked and set(asked) <= told                                   # what nobody had, the sellers were told of
     # the two baselines in between: one that lets people bargain, and one that takes nothing either
-    haggling, _ = simulate(3, rounds=6, platform=True, platform_bargain=True)
+    haggling, _ = simulate(3, rounds=6, trial=0.0, platform=True, platform_bargain=True)
     assert haggling["totals"]["platform_income"] > 0 and haggling["prices"]["needs_paid_over_list"] < 1.0
     assert haggling["first_principle"]["seller_initiative"]["proposals_sent"] < 100                                    # (between businesses)
     free, _ = simulate(3, rounds=6, platform=True, platform_bargain=True, platform_commission_bps=0)

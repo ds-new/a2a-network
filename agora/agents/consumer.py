@@ -1208,7 +1208,9 @@ class ConsumerAgent(AgoraAgent):
         For a day if that is how it is (it costs more, its seller has taken back what it had agreed to, or cannot make it), and for some hours if it may be over by
         then (nobody is there, or something went wrong). Not if one of the services was away, or if there is no money for it: that is no fault of the offer."""
         status = out.get("status")
-        if need is None or self.as_before or status not in NOTHING_CAME_OF_IT or status == "cannot_pay":
+        if status == "rejected" and not self.as_before:          # (its seller has none, or not any more: that is so for every request, and until it says something else)
+            self.memory.turned_down(c.offer_id)
+        if need is None or self.as_before or status not in NOTHING_CAME_OF_IT or status in ("rejected", "cannot_pay"):
             return
         last = out.get("lastQuote") if out.get("reason") == "price" and (out.get("lastQuote") or 0.0) > need.max_price else None       # (else it was what we have left that was too little)
         self.memory.came_to_nothing(need.need_id, c.offer_id, asks=last, for_s=86400.0 if status in ("walked", "skipped", "cancelled") else 6 * 3600.0)
@@ -1930,13 +1932,14 @@ class ConsumerAgent(AgoraAgent):
             self.paid.append((float(o["at"]), float(o["amount"]), self._paid_at(o)))
         if status == "completed":
             seller["bought_ok"] += 1
+            seller["called_off"] = 0
         elif status == "refunded" and self._why_back(o) == NOT_WANTED:
             seller["not_wanted"] += 1                   # (what we had from them was what they said it was)
         elif status in ("refunded", "reclaimed"):       # sent back; or paid and never served
             seller["refunded"] += 1
             seller["negative"] += status == "reclaimed"
-        elif status == "cancelled":                     # it took the order, and gave the money back: that can happen, and is a day lost for whoever waited for it
-            seller["called_off"] += 1
+        elif status == "cancelled":
+            self.memory.called_off(o["producer"], at)
         if status in ("cancelled", "reclaimed", "fund_refused") and need_id is not None and not self.as_before:
             self.memory.came_to_nothing(need_id, offer["offerId"])
         if status in ("completed", "refunded") and need_id is not None:      # (what the principal picks out may be bought again)
@@ -1952,7 +1955,7 @@ class ConsumerAgent(AgoraAgent):
             need.status, need.satisfied_by = "satisfied", offer["offerId"]
             self.no_longer(need_id=need_id)
         else:
-            self._reopen_need(need_id, float(o["at"]), at)
+            self._reopen_need(need_id, o.get("at"), at)
 
     async def _pay_for(self, eid: str, order: dict) -> str:
         """Have the bank pay for an order. "paid" (the receipt is on record now), "refused", or "unknown" (no answer
@@ -2205,7 +2208,7 @@ class ConsumerAgent(AgoraAgent):
             elif d.get("type") in ("agora.dispute.noted", "agora.dispute.rejected"):   # it waits for the parcel, or has waited long enough
                 status = "returning"
                 self._order_changed(eid, returning=True, returnBy=d.get("until") or order.get("returnBy"), toldWhy=why)
-                self._reopen_need((order.get("ctx") or {}).get("need"), float(order["at"]))  # what it was for is still needed
+                self._reopen_need((order.get("ctx") or {}).get("need"), order["at"])  # what it was for is still needed
             else:
                 status = "unsettled"      # not settled just now (the bank did not answer, say): tried again
         settlement = st["settlement"] if st else None
@@ -2293,7 +2296,10 @@ class ConsumerAgent(AgoraAgent):
         for eid, o in list(self.open_orders.items()):
             escrow = self.escrows.get(o["escrow"])
             asked = now - self._asked_at.get(eid, float("-inf"))
-            if only not in (None, eid) or o.get("busy") or escrow is None or (o.get("returning") and asked < 600.0) or (self._nothing_new(o, now) and asked < 3600.0):
+            # (what should be here and is not: asked about often at first, and then less and less often, down to once in ten minutes. A node has a round every two seconds)
+            late = now - max(float(o["at"]), o.get("dueAt") or 0.0)
+            if only not in (None, eid) or o.get("busy") or escrow is None or (o.get("returning") and asked < 600.0) or (self._nothing_new(o, now) and asked < 3600.0) \
+                    or (only is None and o["reclaimableAt"] is not None and now < o["reclaimableAt"] and asked < min(600.0, 0.1 * late)):
                 continue
             self._asked_at[eid] = now
             try:

@@ -251,6 +251,7 @@ def main() -> int:
     ap.add_argument("--rounds", type=int, default=0, help="default: 21 rounds of 8 hours, a week (--classic: 12 of 4)")
     ap.add_argument("--weeks", type=int, default=0, help="so many weeks: persons are paid at the beginning of each")
     ap.add_argument("--lead-days", type=int, default=3, help="days until what is made to order is ready (0: at once, as in every run before v0.8)")
+    ap.add_argument("--batch-days", type=float, default=None, help="days until a batch for the shelf is ready (default: as many; 0: at once, as before v0.8)")
     ap.add_argument("--one-off", type=float, default=0.1, metavar="SHARE", help="what a thing costs more to make alone than in a batch, as a share of what it usually sells for")
     ap.add_argument("--hurry", type=float, default=1 / 3, metavar="SHARE", help="share of the goods that persons need which have to be there within two days")
     ap.add_argument("--waiting", type=float, default=0.02, metavar="SHARE", help="what a day between asking for a thing and having it takes off its worth")
@@ -333,7 +334,7 @@ def main() -> int:
                   scammers=not args.no_scammers, llm=args.llm, llm_looks_on=args.llm_looks_on, llm_decides=args.llm_decides, words=args.words, exact_words=args.exact_words,
                   stand_in=None if args.stand_in is None else dict(zip(("takes_wrong", "overlooks", "asks"), args.stand_in)), trajectories=args.trajectories,
                   to_order=args.to_order, on_the_spot=args.at_a_guess_too, needs_are_needs=args.needs_keep_their_worth, say_why=args.say_why,
-                  trial=args.trial, lead_days=args.lead_days, one_off=args.one_off, hurry=args.hurry, waiting=args.waiting,
+                  trial=args.trial, lead_days=args.lead_days, batch_days=args.batch_days, one_off=args.one_off, hurry=args.hurry, waiting=args.waiting,
                   shelf=args.shelf, shelf_days=args.shelf_days, shows=args.shows, as_before=args.as_before, banks=args.banks, carriers=args.carriers, failover=not args.no_failover,
                   down=tuple((name, *map(float, when.split("-"))) for name, when in (x.rsplit(":", 1) for x in args.down)),
                   producer_learning=not args.no_producer_learning, seller_push=not args.no_seller_push, news_only=not args.old_doors, private_prices=not args.no_private_prices, publish=not args.no_publishing,

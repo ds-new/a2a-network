@@ -80,15 +80,16 @@ def test_what_is_found_out_the_day_after_goes_back():
         shop, other, alice = shop_of(w), shop_of(w, "other"), person(w)
         await w.up()
         need = asks(alice)
+        until = need.deadline
         await alice.ingest([await shop.produce("coffee")])
         (bought,) = (await alice.step())["purchases"]
-        clock.get_clock().advance(50 * HOUR)         # (the time for looking is over by now)
+        clock.get_clock().advance(50 * HOUR)         # (the time for looking would be over by now)
         w.carrier.confirm_return = lambda co: True
         closed = await alice.judge(bought["escrowId"], False, 1, NOT_AS_DESCRIBED)
         assert [o["status"] for _, o in closed] == ["refunded"] and w.bank.balances[alice.principal_did] == 300.0 and alice.principal.had == []
         assert shop.did in alice.blocked and alice.can_pay() == alice.left_at(w.bank.did) and not alice.open_orders
-        # they still need one, and it is looked for, for a day at least
-        assert need.is_open() and need.satisfied_by is None and need.deadline == pytest.approx(clock.now() + 24 * HOUR, abs=5)
+        # they still need one, and it is looked for, for as long as there was time left when it came
+        assert need.is_open() and need.satisfied_by is None and need.deadline == pytest.approx(until + 50 * HOUR, abs=5) and until < clock.now()
         await alice.ingest([await other.produce("coffee")])
         report = await alice.step()
         assert need.status == "satisfied" and [p["producer"] for p in report["purchases"]] == [other.did]

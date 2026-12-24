@@ -221,7 +221,7 @@ def test_a_model_that_cannot_read_makes_the_wrong_things_and_one_that_does_not_a
 
 def test_in_an_economy_with_words_makers_that_read_requests_meet_more_of_them(tmp_path):
     def week(name, **kw):
-        return asyncio.run(run_world(SimConfig(consumers=8, rounds=12, seed=4, words=True, stand_in=errs(), **kw), tmp_path / name, verbose=False))
+        return asyncio.run(run_world(SimConfig(consumers=8, rounds=12, seed=4, words=True, stand_in=errs(), batch_days=0, **kw), tmp_path / name, verbose=False))
     without, to_order, quiet = week("a"), week("b", to_order=1.0, on_the_spot=True), week("c", to_order=1.0)
 
     assert to_order["words"]["met"] > without["words"]["met"] and to_order["words"]["share_met"] > without["words"]["share_met"]

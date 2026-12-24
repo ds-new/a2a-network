@@ -220,6 +220,8 @@ class SimConfig:
     #                                all they could do, and is what was asked for one time in six). Ten seeds: the same requests met, and an eighth more unsold
     # ---- v0.8: time (see World._payday for the money)
     lead_days: int = 3            # what is made to order is ready so many days after it was paid for (0: at once, as in every run before v0.8)
+    batch_days: float | None = None         # ... and what a maker makes for its shelf so many days after it has begun (None: as many; 0: at once, as before v0.8). It opens
+    #                               with a batch that is there already. (Suppliers sell what they have in store, and whoever sells fakes has them)
     one_off: float = 0.1          # ... and costs so much more to make alone than in a batch, as a share of what such a thing usually sells for
     hurry: float = 1 / 3          # share of what persons need (goods) that has to be there within two days
     waiting: float = 0.02         # what a day between asking for a thing and having it takes off its worth
@@ -245,7 +247,7 @@ class SimConfig:
     def classic(self) -> "SimConfig":
         """The v0.3 economy: two days, full shelves, money no object, every fake recognized."""
         return replace(self, rounds=12, round_hours=4.0, opening_stock=True, budgets=False, detect=1.0, defects=0.0,
-                       reentry=False, resale=False, quality=(0.55, 0.95), social=0.0,
+                       reentry=False, resale=False, quality=(0.55, 0.95), social=0.0, batch_days=0,
                        lot=(LOT_MIN, LOT, REORDER_POINT), split_tests=False)
 
     @classmethod
@@ -678,6 +680,8 @@ class World:
         face.on_publish = self._register_truth
         face.private_prices = self.cfg.private_prices and self.cfg.news_only
         face.shows, face.says_what_is_gone = (0, False) if self.cfg.as_before else (self.cfg.shows, self.cfg.says_gone)
+        if meta["honest"] and meta["role"] == "maker" and (days := self.cfg.lead_days if self.cfg.batch_days is None else self.cfg.batch_days):
+            face.batch_days = dict.fromkeys(face.capabilities, float(days))
         face.keeps_a_shelf, face.by_the_piece, face.shelf_days, face.follows_sales = self.cfg.shelf != "none", self.cfg.shelf == "pieces", self.cfg.shelf_days, self.cfg.shelf != "full"
         if self.cfg.words:
             face.on_propose = lambda did, offer, request: self.worded.note_answer(self, face, did, offer, request)
@@ -983,9 +987,9 @@ class World:
         await self._gather([s.publish_capabilities() for s in self.sellers])
         for m in self.sellers:  # who opens with something on the shelf: everybody, or everybody but the makers
             role, honest = self.meta[m.did]["role"], self.meta[m.did]["honest"]
-            if role != "reviewer" and (cfg.opening_stock or role != "maker" or not honest):
+            if role != "reviewer" and (cfg.opening_stock or role != "maker" or not honest or m.batch_days):
                 for cat in self.meta[m.did]["cats"]:
-                    await m.produce(cat)
+                    await m.produce(cat, at_once=True)
             if self.meta[m.did]["name"] == SCAM_SELLER[0]:
                 await self._stage_customers(m)
         await self._gather([a.gossip_round(fanout=2) for a in self.agents])
@@ -1803,11 +1807,12 @@ class World:
     @staticmethod
     def _shelf(seller: MerchantAgent) -> dict:
         """What a maker ends the run holding: goods made and not sold, inputs bought and not used."""
-        shelf = [lst for lst in seller.listings.values() if lst.kind == PHYSICAL]
+        shelf, coming = [lst for lst in seller.listings.values() if lst.kind == PHYSICAL], [b["listing"] for b in seller.workshop.values()]
         return {"units_sold": int(seller.metrics.counters.get("units_sold", 0) - seller.metrics.counters.get("units_taken_back", 0)),
                 # what is made to order is made when it is paid for: an offer of it that nobody took is nothing on a shelf and nothing spent (v0.7)
-                "units_unsold": int(sum(lst.made_yet() for lst in shelf)),
-                "unsold_at_cost": round(sum(lst.made_yet() * lst.cost for lst in shelf), 2),
+                # (and what is still being made for the shelf has cost its maker what it costs)
+                "units_unsold": int(sum(lst.made_yet() for lst in shelf) + sum(lst.inventory for lst in coming)),
+                "unsold_at_cost": round(sum(lst.made_yet() * lst.cost for lst in shelf) + sum(lst.inventory * lst.cost for lst in coming), 2),
                 "inputs_left": int(sum(seller.stock.values())),
                 "markdowns": int(seller.metrics.counters.get("markdowns", 0))}
 

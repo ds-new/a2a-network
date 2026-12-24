@@ -613,7 +613,7 @@ class Node:
             await s.publish_capabilities()
             if opening and self.cfg.sell.open_with_stock:
                 for cap in self.cfg.sell.capabilities:
-                    if s.active_count(cap.category) == 0:
+                    if s.active_count(cap.category) == 0 and not s.coming_units(cap.category):
                         await s.produce(cap.category, paid=cap.kind == INFORMATION)
         self.announced_at = time.time()
 
@@ -660,6 +660,8 @@ class Node:
         st.restore_replay_guard(a, data.get("nonces", {}))
         if (b := buy_face(a)) is not None and "buy" in data:
             st.restore_buyer(b, data["buy"])
+            if "paid" not in data["buy"]:
+                st.paid_by_the_list(b, self.deals)
         if (s := sell_face(a)) is not None and "sell" in data:
             st.restore_seller(s, data["sell"])
         if isinstance(a, BankAgent) and "bank" in data:

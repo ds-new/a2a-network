@@ -97,7 +97,7 @@ def test_whatever_is_put_together_leads_to_one_number_and_that_is_not_the_cost()
         maker.request_input(RAW)
         await maker.buy_step()
         assert heard
-        solved.append(card() / 1.15 - heard[0] / 0.75 / (1 - 3 * maker.buyer.profile.waiting_costs))     # (it opens at three quarters of its limit, less the days on the way: that can be read in the code, too)
+        solved.append(card() / 1.15 - heard[0] / 0.75)           # (it opens at three quarters of its limit: that can be read in the code, too)
 
         def least(cost):
             return s.lowest_price(Listing(sku="b", kind=PHYSICAL, title="b", description="x", category="coffee", tags=[], list_price=90.0, cost=cost, inventory=5, ship_regions=["SG"]))

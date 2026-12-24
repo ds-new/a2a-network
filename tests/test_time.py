@@ -289,20 +289,22 @@ def test_a_request_that_is_open_for_longer_than_a_day_is_broadcast_again():
 
 
 def test_whoever_waited_for_nothing_goes_on_looking():
-    """The time in which a thing was on order is no time in which anybody looked for another. If it does not come, a day is left to look for one."""
+    """The time in which a thing was on order is no time in which anybody looked for another. If it does not come, there is as much time left to look for one as there was."""
     async def scenario(w):
         shop, alice, escrow = w["shop"], w["alice"], w["escrow"]
         lst, need, done = await ordered(w, days=6)
-        assert done["status"] == "being_made" and need.deadline < clock.now() + 2.1 * DAY
+        until = need.deadline
+        assert done["status"] == "being_made" and until < clock.now() + 2.1 * DAY
         clock.get_clock().advance(5 * DAY)
         assert await shop.cannot_make(done["escrowId"]) is True and await shop.cannot_make(done["escrowId"]) is False
         assert escrow.contracts[done["escrowId"]]["status"] == "cancelled"
         await alice.follow_up_orders()
-        assert need.is_open() and need.deadline == pytest.approx(clock.now() + DAY, abs=5) and not alice.is_asked_for(need)
+        assert need.is_open() and need.deadline == pytest.approx(until + 5 * DAY, abs=5) and not alice.is_asked_for(need)
         await alice.step()
         await alice.step()
         assert alice.is_asked_for(need)                      # (and the others hear of it)
         # what had to be there by a day that is over is not looked for any more
+        shop.not_made.clear()                                # (it can be made again)
         lst, need, done = await ordered(w, days=6, by=clock.now() + 9 * DAY)
         clock.get_clock().advance(10 * DAY)
         need.status = "pending"

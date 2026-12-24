@@ -114,16 +114,38 @@ def test_what_cannot_be_paid_is_not_asked_for():
         rfqs = shop.metrics.counters["rfqs"]
         for _ in range(3):
             await alice.step()
-        assert not alice.within_means(need) and need.status == "open" and need.intent_token is None                # nobody is sent for it, and nobody makes it
-        assert shop.metrics.counters["rfqs"] == rfqs and alice.count("a2a_sent") - sent < 12
+        # something is left, so it goes on looking for one that costs no more than that; and of whoever wants more it asks nothing
+        assert alice.within_means(need) and need.status == "open" and alice.short_for(need) in (None, "found")
+        assert verify_intent(need.intent_token)["maxPrice"] == alice.at_the_most(need) <= left < 40.0
+        assert shop.metrics.counters["rfqs"] == rfqs and alice.count("a2a_sent") - sent < 16
         out = await alice.buy(cand(await shop.produce("coffee")), reservation=40)       # (a person who points at it is told)
         assert out["status"] == "cannot_pay" and out["left"] == left and shop.metrics.counters["rfqs"] == rfqs
         assert alice.more_at(40.0) is None and alice.more_at(30.0) == pytest.approx(next(iter(alice.paid))[0] + 30 * DAY)
         # what there is to read may cost nothing: that is looked for all the same
         assert alice.within_means(alice.profile.add_need(text="a report", kind=INFORMATION, category="ai", max_price=5000.0))
-        # and a request says no more than there is to spend
+        # with next to nothing left nobody is sent for anything
+        alice.paid.append((clock.now(), round(left - 0.3, 2), w.bank.did))
         some = alice.profile.add_need(text="a spoon", kind=PHYSICAL, category="coffee", max_price=25.0)
-        assert alice.within_means(some) == (left >= 10.0) and verify_intent(await alice.publish_intent(some))["maxPrice"] == round(min(25.0, left), 2)
+        for _ in range(3):
+            await alice.step()
+        assert alice.can_pay() == 0.3 and not alice.within_means(some) and some.attempts == 0 and some.intent_token is None
+    run(scenario)
+
+
+def test_a_request_says_how_far_it_goes_now_and_not_what_is_left():
+    """Whoever hears of a request whose limit was cut to what is left reads from it, to the cent, how much its principal has."""
+    async def scenario(w):
+        alice = buyer(w, budget=1000.0)
+        need = alice.profile.add_need(text="beans", kind=PHYSICAL, category="coffee", max_price=140.0)
+        said = {}
+        for left in (1000.0, 140.0, 139.99, 97.31, 60.0, 59.99, 12.34, 9.99, 1.07, 0.38, 0.01):
+            alice.paid.clear()
+            alice.paid.append((clock.now(), 1000.0 - left, w.bank.did))
+            said[left] = alice.at_the_most(need)
+        assert said == {1000.0: 140.0, 140.0: 140.0, 139.99: 125.0, 97.31: 80.0, 60.0: 60.0, 59.99: 50.0, 12.34: 10.0, 9.99: 8.0, 1.07: 1.0, 0.38: 0.3, 0.01: 0.01}
+        need.quantity = 10                                             # (for each of them)
+        alice.paid[0] = (clock.now(), 0.0, w.bank.did)
+        assert alice.at_the_most(need) == 100.0
     run(scenario)
 
 
@@ -133,7 +155,8 @@ def test_what_there_is_no_money_for_waits_for_it_and_is_looked_for_then():
         shop, alice = shop_of(w), buyer(w, budget=35.0)
         await w.up()
         await alice.buy(cand(await shop.produce("coffee")), reservation=40)
-        assert alice.can_pay() < 16
+        alice.paid.append((clock.now(), alice.can_pay(), w.bank.did))
+        assert alice.can_pay() == 0.0
         need = alice.profile.add_need(text="beans", kind=PHYSICAL, category="coffee", max_price=40.0)
         before = alice.count("a2a_sent")
         for _ in range(3):              # there is none in the store that would do: else this is the round in which it is broadcast
@@ -160,6 +183,7 @@ def test_an_answer_that_comes_when_there_is_no_money_is_kept_until_there_is():
         intent = await alice.publish_intent(need)
         await shop.ingest([intent])
         await alice.buy(cand(await shop.produce("coffee")), reservation=40)                       # meanwhile the money goes elsewhere (the principal's own doing)
+        alice.paid.append((clock.now(), alice.can_pay(), w.bank.did))
         assert not alice.within_means(need)
         shop.listings[next(iter(shop.listings))].inventory = 0
         token = await shop.produce("coffee")

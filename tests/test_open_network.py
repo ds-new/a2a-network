@@ -937,7 +937,7 @@ def test_a_node_whose_agent_asks_a_model(tmp_path, monkeypatch):
                 {"category": "tea", "kind": "physical", "unit_cost": 6.0, "base_price": 15.0}],
                 "product": [{"category": "tea", "title": "oolong tea", "inventory": 5}]}),
             cfg("alice", "consumer", services=svc, model=model, buy={
-                "region": "SG", "likes": {"tea": 0.9}, "use_evidence": False,
+                "region": "SG", "likes": {"tea": 0.9}, "use_evidence": False, "trial_hours": 0,
                 "need": [{"text": "oolong tea", "kind": "physical", "category": "tea", "max_price": 20.0}]}))]
         shop, alice = nodes[-2], nodes[-1]
         try:

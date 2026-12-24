@@ -198,7 +198,7 @@ class Market:
         self.base, self.faults, self.hours, self.returns, self.way_back = base, faults, hours, returns, way_back
         self.haste = None if busy is None else random.Random(f"busy/{busy}")
         # every fault can cost the escrow's waiting times
-        self.rounds = rounds or 14 + 8 * max(0, len(faults) - 1) + (18 + way_back if returns else 0)
+        self.rounds = rounds or 16 + 8 * max(0, len(faults) - 1) + (18 + way_back if returns else 0)
         self.round = 0
         self.late: list[tuple[Host, httpx.Request]] = []
         self.bad: str | None = None      # the order that goes back
@@ -247,7 +247,7 @@ class Market:
             d["input"] = [{"category": "raw:coffee", "lot": 40, "reorder_point": 10, "opening_stock": 5}]
         elif name == "alice":
             d["services"] = svc
-            d["buy"] = {"region": "SG", "likes": {"coffee": 0.8}, "budget": 300.0, "use_evidence": False,
+            d["buy"] = {"region": "SG", "likes": {"coffee": 0.8}, "budget": 300.0, "use_evidence": False, "trial_hours": 16,       # (two rounds: what is new to her is not paid out at once)
                         "need": [{"text": "espresso beans", "kind": "physical", "category": "coffee", "max_price": 38.0,
                                   "ttl_hours": 400},
                                  {"text": "coffee harvest report", "kind": "information", "category": "coffee-news",

@@ -148,7 +148,7 @@ class Reader:
         if self._calls[0] != day:
             self._calls, self._for_others, self._for_making = (day, 0), 0, 0
         now = self.calls_per_day * (0.25 + 0.75 * hours / 86400.0)
-        mine, few = self._for_making if making else self._for_others - self._for_making, self.calls_per_day < 8
+        mine, few = self._for_making if making else self._for_others - self._for_making, 4 <= self.calls_per_day < 8
         most, half = max(1, int(now / 4)) if making or few else int(now / 4), max(2, int(now / 2)) if few else int(now / 2)
         return self._calls[1] < now and (not for_others or (self._for_others < half and mine < most))
 

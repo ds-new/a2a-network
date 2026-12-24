@@ -85,7 +85,7 @@ class ProducerRuleBrain:
             if agent.only_by_hand(cat):
                 del scores[cat]
             elif cap["kind"] == PHYSICAL and int(cap.get("min_quantity", 1)) == 1:
-                if agent.unsold_units(cat) >= agent.wanted_units(cat) and agent.wished_for(cat) is None:
+                if agent.unsold_units(cat) + agent.coming_units(cat) >= agent.wanted_units(cat) and agent.wished_for(cat) is None:
                     del scores[cat]
             elif agent.has_it_all(cat):
                 del scores[cat]

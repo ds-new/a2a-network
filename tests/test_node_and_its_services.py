@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from dataclasses import replace
 
 import httpx
 import pytest
@@ -191,7 +192,13 @@ def test_the_page_says_what_is_being_made_what_is_left_and_who_is_away(tmp_path)
             left = s["principal"]["mandates"]["left"]
             assert left == round(60.0 - out["amount"], 2) and s["principal"]["mandates"]["moreAt"] == pytest.approx(clock.now() + 30 * DAY, abs=60)
             await c.post("/local/need", json={"text": "another jacket", "kind": "physical", "category": "apparel", "max_price": 60})
-            assert left * 2.5 < 60 and [n.get("waitsForMoney") for n in (await c.get("/local/state")).json()["needs"]] == [True, True]
+            # there is something left, so it is looked for (up to what is left); what is found and costs more waits. With nothing left, everything does
+            assert 20 < left < 60 and [n.get("waitsForMoney") for n in (await c.get("/local/state")).json()["needs"]] == [None, None]
+            other = b.profile.needs[1]
+            b.queue.append(cand(await shop.publish(replace(jacket, sku="dear", list_price=58.0, to_order=False, inventory=1, title="another jacket"))))
+            assert (await c.get("/local/state")).json()["needs"][1]["waitsForMoney"] == "found" and b.within_means(other)
+            b.paid.append((clock.now(), left - 0.2, w.bank.did))
+            assert [n.get("waitsForMoney") for n in (await c.get("/local/state")).json()["needs"]] == [None, "nothing"]
         await node.close()
         assert json.loads((node.state_dir / st.STATE).read_text())["buy"]["needed_by"] == {need.need_id: need.by}
     asyncio.run(scenario())

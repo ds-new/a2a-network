@@ -13,8 +13,9 @@ request but the one for the (empty) page itself needs the bearer token from the 
     POST /local/invite, /local/join {invite}: friends who know each other already
     POST /local/taste           {category, like: 0..1} or {category, avoid: true}; {category} alone takes back what was said
     POST /local/unblock         {did}
-    POST /local/ready           {escrowId}: something that was made to order is ready, sooner than was promised: it is sent now
-    POST /local/cannot          {escrowId}: it cannot be made after all: its buyer has the money back
+    POST /local/ready           {escrowId}: something that was made to order is ready, sooner than was promised: it is sent now. (Or the id of something that is
+                                being made for the shelf: it is on offer now)
+    POST /local/cannot          {escrowId}: it cannot be made after all: its buyer has the money back, and the same thing is not offered for a month
     POST /local/offer           {category, paid?}: make a batch now; {category, title, price, ...}: something that is not in the settings,
                                 {for: request}: for somebody who asked for it, who is told at once
 
@@ -39,7 +40,7 @@ from starlette.routing import Route
 
 from .. import clock
 from ..agents.consumer import ConsumerAgent, Reaction
-from ..agents.merchant import Listing, MerchantAgent
+from ..agents.merchant import BEGUN, Listing, MerchantAgent
 from ..crypto import SignatureError, jws_decode_unverified, loads
 from ..protocol.records import NOT_AS_DESCRIBED, NOT_WANTED
 from ..protocol.schema import INFORMATION, PHYSICAL, ProtocolError
@@ -239,16 +240,18 @@ class Page:
     async def ready(self, body: dict) -> dict:
         from .runtime import sell_face  # noqa: PLC0415
         s, eid = sell_face(self.node.agent), str(body.get("escrowId"))
+        shelf = s is not None and eid in s.workshop
         if s is None or not await s.made_ready(eid):
             raise NoSuchThing("nothing is being made under that id")
-        return {"escrowId": eid, "sent": (s._orders.get(eid) or {}).get("fulfil") is not None}
+        return {"escrowId": eid, "sent": (s._orders.get(eid) or {}).get("fulfil") is not None, **({"onTheShelf": True} if shelf else {})}
 
     async def cannot(self, body: dict) -> dict:
         from .runtime import sell_face  # noqa: PLC0415
         s, eid = sell_face(self.node.agent), str(body.get("escrowId"))
+        shelf = s is not None and eid in s.workshop
         if s is None or not await s.cannot_make(eid):
             raise NoSuchThing("nothing is being made under that id")
-        return {"escrowId": eid, "moneyIsBack": eid not in s._orders}
+        return {"escrowId": eid, **({"offTheList": True} if shelf else {"moneyIsBack": eid not in s._orders})}
 
     async def offer(self, body: dict) -> dict:
         from .runtime import _offer_brief, sell_face  # noqa: PLC0415
@@ -266,6 +269,8 @@ class Page:
         tok = await s.produce(cat, paid=bool(body.get("paid", s.capabilities[cat]["kind"] == INFORMATION)))
         if tok is None:
             raise NoSuchThing(f"nothing was made: inputs are out of stock ({dict(s.stock)}), or it is on offer already")
+        if tok == BEGUN:                         # (it is on the list of what is to be made for the shelf)
+            return {"offer": None, "beingMade": s.coming_units(cat), "_created": True}
         return {"offer": _offer_brief(s, jws_decode_unverified(tok)[1]), "_created": True}   # our own signature, just made
 
 
@@ -294,6 +299,8 @@ def sellers_view(s: MerchantAgent) -> dict:
     return {"wanted": [{"request": r["intentId"], "text": r["text"], "category": r["category"], "kind": r["kind"], "maxPrice": r["maxPrice"], "currency": r.get("currency", "USD"),
                         "quantity": int(r.get("quantity") or 1), "region": r.get("region"), "until": r["expiresAt"]} for r in s.unanswered()[:20]],
             "sells": {c: cap["kind"] for c, cap in s.capabilities.items()}, "makes": [c for c in s.capabilities if not s.only_by_hand(c)],
+            "forTheShelf": [{"id": bid, "title": b["listing"].title, "description": b["listing"].description, "quantity": b["listing"].inventory, "readyAt": b["readyAt"]}
+                            for bid, b in sorted(s.workshop.items(), key=lambda x: x[1]["readyAt"])],
             "privatePrices": s.count("private_prices"), "sold": [_sale(s, eid, o) for eid, o in sorted(s._orders.items(), key=lambda x: -x[1]["at"])[:20]]}
 
 
