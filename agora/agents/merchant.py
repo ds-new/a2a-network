@@ -1700,8 +1700,12 @@ class MerchantAgent(AgoraAgent):
         if order is None or not self.being_made(order):
             return False
         if not order.get("off"):
+            recipe = self.recipes.get(order["sku"])
             self.note("order_off", {"id": eid})
             self.order_off(eid)
+            for bid in [x for x, b in self.workshop.items() if recipe is not None and b["recipe"] == recipe]:      # (nor for the shelf, where it was begun as well)
+                self.note("batch_off", {"id": bid})
+                self.batch_off(bid)
         with contextlib.suppress(Exception):         # (the escrow is away: the next tick will do)
             await self._finish_order(eid)
         if order["sku"] in self.offer_of_sku:

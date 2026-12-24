@@ -98,9 +98,20 @@ def test_whoever_makes_it_says_when_it_is_ready_or_that_it_cannot_be_made():
         assert await shop.cannot_make(second) and not await shop.cannot_make(second)
         assert shop.stock[RAW] == 1 and shop.coming_units("apparel") == 3 and shop.metrics.counters["units_made"] == 4 and shop.batches["apparel"] == 4
         assert [" ".join(words) for _, _, words in shop.not_made] == [b] and on_the_shelf(shop) == {a: 1}
+        # (and what cannot be made for somebody who has ordered it is not made for the shelf either)
+        shop.shows = 0
+        third = next(iter(shop.workshop))
+        recipe, lst = shop.workshop[third]["recipe"], shop.workshop[third]["listing"]
+        await shop.produce("apparel", units=1, wish={"line": shop.lines["apparel"][0], "choice": list(recipe[2])})
+        ordered, alice = next(s for s, r in shop.recipes.items() if r == recipe and s in shop.listings), buyer(w)
+        out = await alice.buy(cand(shop.offer_of_sku[ordered][0]), reservation=60.0)
+        assert out["status"] == "being_made" and shop.coming_units("apparel") == 3 and shop.stock[RAW] == 0
+        assert await shop.cannot_make(out["escrowId"]) and third not in shop.workshop and shop.coming_units("apparel") == 2 and shop.stock[RAW] == 2 and lst.sku not in shop.recipes
+        shop.stock[RAW], shop.shows = 1, 1
         for _ in range(8):
             clock.get_clock().advance(DAY)
             await shop.step()
+        assert lst.description not in {p["description"] for _, p in shop.active_offer_tokens()}
         assert b not in {p["description"] for _, p in shop.active_offer_tokens()} and len(on_the_shelf(shop)) == 4
     run(scenario)
 
