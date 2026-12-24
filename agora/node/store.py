@@ -617,6 +617,7 @@ def snapshot_seller(m) -> dict:
         "subscribers": dict(m.subscribers), "answered_intents": sorted(m.answered_intents), "by_hand": {r: list(x) for r, x in m.by_hand.items()},
         # made to order: for whom, by what words, what the model has been asked about, and how many batches a day
         "recipes": {sku: list(r) for sku, r in m.recipes.items() if sku in m.listings}, "wanted": [[*r, [list(x) for x in ts]] for r, ts in m.in_demand.items()],
+        "not_made": [[c, makes, list(choice), until] for (c, makes, choice), until in m.not_made.items()],
         "made_for": dict(m.made_for), "asked_words": {s: w for s, w in m.asked_words.items() if s in m.listings}, "asked_how": sorted(m._asked_how),
         "made_batches": sorted([c, d, n] for (c, d), n in m._made_batches.items() if n and d >= int(clock.now() // 86400) - 1),
         "feedback_stats": {k: _counter_dict(v) for k, v in m.feedback_stats.items()},
@@ -658,6 +659,7 @@ def restore_seller(m, s: dict) -> None:
     m.made_for.update(s.get("made_for", {}))
     m.recipes.update({sku: (c, int(k), tuple(int(x) for x in choice)) for sku, (c, k, choice) in s.get("recipes", {}).items()})
     m.in_demand.update({(c, int(k), tuple(int(x) for x in choice)): [(float(t), int(n)) for t, n in ts] for c, k, choice, ts in s.get("wanted", [])})
+    m.not_made.update({(c, makes, tuple(choice)): float(until) for c, makes, choice, until in s.get("not_made", [])})
     m.asked_words.update(s.get("asked_words", {}))
     m._asked_how |= set(s.get("asked_how", []))
     m._made_batches.update({(c, int(d)): int(n) for c, d, n in s.get("made_batches", [])})
@@ -687,7 +689,7 @@ def seller_catches_up(m, e: dict) -> None:
         sku, payload = e["listing"]["sku"], jws_decode_unverified(e["offer"])[1]
         made = e.get("toOrder")
         m.listings[sku] = _made(Listing, {**e["listing"], "least": e.get("least"),
-                                         **({"to_order": True, "lead_days": int(made[1]), "inventory": int(made[2])} if made else {})})
+                                         **({"to_order": True, "lead_days": int(made[1]), "inventory": int(made[2]), "made_already": int(made[3]) if len(made) > 3 else 0} if made else {})})
         m.offer_of_sku[sku] = (e["offer"], payload)
         m.sku_of_offer[payload["offerId"]] = sku
         if (r := e.get("recipe")) is not None:
@@ -705,7 +707,7 @@ def seller_catches_up(m, e: dict) -> None:
         m.order_undone(e["id"])
     elif e["op"] == "order_off":
         if e["id"] in m._orders:
-            m.order_off(e["id"])
+            m.order_off(e["id"], e["t"])
     elif e["op"] == "order_ready":
         if e["id"] in m._orders:
             m._orders[e["id"]]["readyAt"] = float(e["at"])

@@ -66,7 +66,7 @@ from .page import Page, buyers_view, sellers_view
 from .principal import AutoPrincipal, HumanPrincipal
 
 log = logging.getLogger("agora.node")
-NOTHING_MOVED = {"rejected", "walked", "failed", "escrow_refused", "payment_refused", "service_away", "cannot_pay"}         # what can come of an order for which no money was paid
+NOTHING_MOVED = {"rejected", "walked", "failed", "skipped", "escrow_refused", "payment_refused", "service_away", "cannot_pay", "no_way"}         # what can come of an order for which no money was paid
 
 
 # --------------------------------------------------------------------------- assembling the agent
@@ -83,6 +83,7 @@ class Services:
     banks: list[Peer] = field(default_factory=list)          # all of them, the first included (v0.8)
     carriers: list[Peer] = field(default_factory=list)
     bank_of: dict[str, str] = field(default_factory=dict)    # escrow -> the bank at which it has its account
+    goes_by: dict[str, set[str]] = field(default_factory=dict)      # ... and the carriers whose word it takes
     away: list[str] = field(default_factory=list)            # did not answer when this node started: known from before (DID), or not at all (URL)
 
     def __post_init__(self) -> None:
@@ -140,20 +141,32 @@ async def resolve_services(cfg: NodeConfig, http, *, wait_s: float | None = None
     for u in away:
         log.warning("%s: %s does not answer%s", cfg.name, u, "; it is taken for who it was, and used when it is back" if u in known
                     else ", and nobody knows who it is: it is left out until this node starts again")
-    if len(sv.banks) > 1:          # who has accounts at several banks has to know which escrow is paid from which
-        for u in (u for u in sv.escrows if u in found):
+    goes_by: dict[str, set[str]] = {}
+    if cfg.buy is not None and sv.banks:       # who buys has to know at which bank an escrow has its account, and whose word for parcels it takes
+        async def ask(u: str) -> None:
             try:
                 said = probe.status_data(await probe.send(found[u].rpc_url, {"type": "agora.escrow.terms"}), "agora.escrow.terms") or {}
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001  (it is asked again later: ConsumerAgent.learn_terms)
                 said = {}
             if (bank := said.get("bank") or (known.get(u) or {}).get("bank")) is not None:
                 terms[found[u].did] = bank
-        at = {b: [e for e in terms if terms[e] == b] for b in (found[u].did for u in sv.banks if u in found)}
-        for b, who in at.items():
-            if cfg.buy is not None and not who:
-                log.warning("%s: no escrow on the list has its account at the bank %s: nothing can be paid from there", cfg.name, b)
+            if isinstance(said.get("carriers"), list):
+                goes_by[found[u].did] = {str(c) for c in said["carriers"]}
+        await asyncio.gather(*(ask(u) for u in sv.escrows if u in found and u not in away))
+        for u in (u for u in away if u in found and u in sv.escrows and (known.get(u) or {}).get("bank")):
+            terms[found[u].did] = known[u]["bank"]
+        ours, ships = {found[u].did: u for u in sv.banks if u in found}, {found[u].did for u in sv.carriers if u in found}
+        for u in (u for u in sv.escrows if u in found):
+            e = found[u].did
+            if (bank := terms.get(e)) not in ours and (bank is not None or len(ours) > 1):
+                log.warning("%s: the escrow %s %s: nothing is paid through it", cfg.name, u, "has its account at a bank that is not in the settings, or was not there"
+                            if bank is not None else "has not said at which bank it has its account; it is asked again")
+            if ships and e in goes_by and not goes_by[e] & ships:
+                log.warning("%s: the escrow %s does not take the word of any carrier in the settings: no goods can be paid through it", cfg.name, u)
+        for b in (b for b in ours if len(ours) > 1 and b not in terms.values()):
+            log.warning("%s: no escrow on the list has its account at the bank %s: nothing can be paid from there", cfg.name, ours[b])
     return Services(banks=[found[u] for u in sv.banks if u in found], carriers=[found[u] for u in sv.carriers if u in found], escrows=[found[u] for u in sv.escrows if u in found],
-                    labelers=[found[u] for u in sv.labelers if u in found], reviewers=[found[u] for u in sv.reviewers if u in found], bank_of=terms,
+                    labelers=[found[u] for u in sv.labelers if u in found], reviewers=[found[u] for u in sv.reviewers if u in found], bank_of=terms, goes_by=goes_by,
                     away=[found[u].did if u in found else u for u in away])
 
 
@@ -323,7 +336,7 @@ def build_agent(cfg: NodeConfig, *, identity: dict, services: Services, http=Non
         max_order = b.max_order_amount or round(b.max_item_price * max([1, *lots]), 2)
         person = HumanPrincipal() if cfg.principal.mode == "human" else AutoPrincipal(
             profile, like_threshold=cfg.principal.like_threshold, rating=cfg.principal.rating)
-        buy = dict(principal=person, social=b.social, principal_key=principal_key, profile=profile, bank=services.banks, bank_of=services.bank_of,
+        buy = dict(principal=person, social=b.social, principal_key=principal_key, profile=profile, bank=services.banks, bank_of=services.bank_of, goes_by=services.goes_by,
                    escrows=services.escrows, logistics=services.carriers, labelers={p.did for p in services.labelers},
                    reviewers={p.did for p in services.reviewers}, use_x_skills=b.use_x_skills,
                    brain=mind(ConsumerRuleBrain(explore_rate=0.35 if b.explore else 0.0)), budget=b.budget,
@@ -664,9 +677,10 @@ class Node:
         report: dict[str, Any] = {"tick": self.ticks + 1}
         ROUND.set(Patience())
         b = buy_face(a)
-        if b is not None and self.principal_key is not None and b.mandates_until() - clock.now() < 3600:
+        if b is not None and self.principal_key is not None and (b.has_to_be_signed() or b.mandates_until() - clock.now() < 3600):
+            log.info("%s: the standing mandates %s are signed again, for another 30 days", cfg.name,
+                     "say nothing yet of an escrow that has told us where it has its account, and" if b.has_to_be_signed() else "run out, and")
             b.renew_mandates(self.principal_key)
-            log.info("%s: the standing mandates ran out and were signed again for another 30 days", cfg.name)
         s, part = sell_face(a), self._part
         if time.time() - self.announced_at > cfg.announce_hours * 3600:
             await part("announcing", self.announce())
@@ -880,7 +894,7 @@ class Node:
         if self.model is not None:
             out["model"] = {"name": self.cfg.model.name, "answering": not self.model.client.down, "trouble": self.model.client.trouble, "looksOn": self.cfg.model.looks_on, **self.model.client.summary()}
         if b is not None:
-            out["needs"] = [{**n.brief(), "status": n.status, "purpose": n.purpose, "satisfiedBy": n.satisfied_by, "found": n.found, **({} if b.within_means(n) else {"waitsForMoney": True})}
+            out["needs"] = [{**n.brief(), "status": n.status, "purpose": n.purpose, "satisfiedBy": n.satisfied_by, "found": n.found, **({"waitsForMoney": why} if n.status == "open" and (why := b.short_for(n)) else {})}
                             for n in b.profile.needs]
             out["purchases"] = list(self.deals)[-100:]
             out["principal"] = {"mode": self.cfg.principal.mode, **buyers_view(b, self)}

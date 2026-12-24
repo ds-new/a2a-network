@@ -157,6 +157,11 @@ def budget_of(open_payment: str) -> float | None:
     return float(got) if is_amount(got) else None
 
 
+def payees_of(open_payment: str) -> list[str] | None:
+    """Whom a standing mandate lets its agent pay. None: it does not say (anybody)."""
+    return (_constraint(jws_decode_unverified(open_payment)[1], "payment.allowed_payees") or {}).get("allowed")
+
+
 def order_rules(open_checkout: str) -> list[dict]:
     """What a standing mandate lets its agent order."""
     return (_constraint(jws_decode_unverified(open_checkout)[1], "checkout.line_items") or {}).get("items", [])

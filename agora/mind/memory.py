@@ -65,7 +65,7 @@ class Recent:
 class Memory:
     def __init__(self, maxlen: int = 400):
         self.events: deque = deque(maxlen=maxlen)
-        self.producers: dict[str, defaultdict] = defaultdict(_counter)   # proposed/accepted/positive/negative/bought_ok/refunded
+        self.producers: dict[str, defaultdict] = defaultdict(_counter)   # proposed/accepted/positive/negative/bought_ok/refunded/called_off
         self.friends: dict[str, defaultdict] = defaultdict(_counter)     # recommended/accepted/positive
         self.categories: dict[str, defaultdict] = defaultdict(_counter)  # shown/positive
         self.labs: dict[str, defaultdict] = defaultdict(_counter)        # n/err: how far a reviewer's scores were from our own experience
@@ -135,8 +135,9 @@ class Memory:
 
     def came_to_nothing(self, need_id: str, offer_id: str, asks: float | None = None, for_s: float = 86400.0) -> None:
         """It is just what this request asks for, and it is not to be had for it: its seller does not come down to the limit, or is not one that the rules let
-        in. (Until v0.8 it went on counting as "there is something": the agent bargained over it anew in every round, up to the same price, asked nobody else,
-        and the request was not broadcast. One in ten requests for goods ended that way.) ``asks``: as far as its seller came down: whoever may pay that asks again."""
+        in, or is not there, or has taken the order and called it off. (Until v0.8 it went on counting as "there is something": the agent bargained over it anew in
+        every round, up to the same price, asked nobody else, and the request was not broadcast. One in ten requests for goods ended that way.) ``asks``: as far as
+        its seller came down: whoever may pay that asks again."""
         self.no_use.pop((need_id, offer_id), None)
         self.no_use[need_id, offer_id] = clock.now() + for_s, asks
         if len(self.no_use) > 5_000:
@@ -185,7 +186,7 @@ class Memory:
         if not c:
             return 0.5
         good = c["positive"] + 2 * c["bought_ok"]
-        bad = c["negative"] + 3 * c["refunded"]
+        bad = c["negative"] + 3 * c["refunded"] + c["called_off"]
         return (1 + good) / (2 + good + bad)
 
     def precision(self, did: str) -> float:

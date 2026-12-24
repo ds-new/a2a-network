@@ -75,9 +75,9 @@ class ConsumerRuleBrain:
 
     def _would_do(self, agent, it, need) -> bool:
         """Does it meet the need? Free reading that the principal has seen already does not: it is no news to them. Nor does what has just been tried for it,
-        and came to nothing."""
+        and came to nothing, or what costs more than there is to spend: something that does not may be had next door."""
         return need_fit(agent, it, need) >= self.need_fit_min and self._is_new(agent, it) and not agent.memory.of_no_use(need, it.offer_id) \
-            and (agent.as_before or agent.memory.may_ask(it.offer_id))
+            and (agent.as_before or agent.memory.may_ask(it.offer_id)) and (it.offer["price"]["amount"] <= 0 or agent.affordable(it.offer, need.quantity))
 
     @staticmethod
     def _is_new(agent, it) -> bool:
@@ -153,6 +153,7 @@ class ConsumerRuleBrain:
         # 2) hard rejections (items seen before and found again for a need are dropped silently)
         ok = []
         for it in items:
+            it.meta["passed"] = False
             if not agent.memory.may_ask(it.offer_id):
                 continue            # its seller said today that it cannot be had
             verdict = safety.get(it.offer_id, ("ALLOW", None))[0]
@@ -168,6 +169,7 @@ class ConsumerRuleBrain:
                 if it.offer_id not in agent.memory.decided:
                     decisions.append(Decision("reject", it.offer_id, {"reasons": [why]}, reason=EXPLAIN[why]))
             else:
+                it.meta["passed"] = True
                 ok.append(it)
 
         # 3) needs: buy from the seller that is worth most for the money

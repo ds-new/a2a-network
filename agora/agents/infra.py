@@ -535,6 +535,7 @@ class EscrowAgent(AgoraAgent):
         out = {"escrowId": eid, "status": c["status"], "checkoutHash": checkout_hash(c["checkout"]),
                "amount": c["co"]["total"]["amount"], "delivered": c.get("delivered_at") is not None}
         if c["status"] == "funded":
+            out["fundedAt"] = c["funded_at"]                 # (the time that it takes to make something counts from here, for the buyer and for us: v0.8)
             out["reclaimableAt"] = self._reclaimable_at(c)   # until then the seller can still deliver
             if c["delivered_at"] is not None:
                 out["claimableAt"] = self._claimable_at(c)   # from then on the seller can take the money

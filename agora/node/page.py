@@ -381,7 +381,7 @@ def buyers_view(b: ConsumerAgent, node) -> dict:
         "dislikes": sorted(b.profile.dislikes), "onSale": dict(sorted(on_sale.items())[:200]), "blocked": [{"did": d, "name": names.get(d, "")} for d in sorted(b.blocked)][:100],
         "library": node.library(20), "attentionPerDay": b.profile.attention_per_day,
         "mandates": {"budget": b.budget, "maxItemPrice": b.max_item_price, "maxOrderAmount": b.max_order_amount,
-                     "maxQuantity": b.most_at_once(PHYSICAL, ""), "left": round(left, 2) if math.isfinite(left := sum(b.left_at(x) for x in b.open_payments)) else b.budget,
+                     "maxQuantity": b.most_at_once(PHYSICAL, ""), "left": round(left, 2) if math.isfinite(left := b.left_in_all()) else b.budget,
                      # (when there is less than one thing may cost: from when on there is that much again)
                      "moreAt": b.more_at(min(b.max_item_price, b.budget / max(1, len(b.open_payments)))) if left < min(b.max_item_price, b.budget) else None}}
 

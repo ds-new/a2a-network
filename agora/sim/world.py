@@ -708,7 +708,7 @@ class World:
         self._fund(owner.key.did, capital)
         self.principals[self._did(owner.name)] = owner
         return dict(
-            principal=owner, principal_key=owner.key, profile=prof, bank=self._bank_peer, escrows=self._escrow_peers, bank_of=self._bank_of,
+            principal=owner, principal_key=owner.key, profile=prof, bank=self._bank_peer, escrows=self._escrow_peers, bank_of=self._bank_of, goes_by=self._goes_by,
             logistics=self._carrier_peer, labelers={self.labelers[0].did}, use_x_skills=False,
             brain=make_consumer_brain(llm=False, explore_rate=0.0, pull=self.cfg.buyer_pull),
             budget=capital * 20, max_item_price=round(top * 2.0, 2),
@@ -750,7 +750,7 @@ class World:
         self.escrows = [EscrowAgent(n, port=self._port(), fee_bps=fee, bank=self._bank_peer[i % cfg.banks],
                                     carriers={x.did for x in self.carriers}, **kw)
                         for i, (n, fee) in enumerate((("escrow-a", 50), ("escrow-b", 80)))]
-        self._bank_of = {e.did: e.bank.did for e in self.escrows}
+        self._bank_of, self._goes_by = {e.did: e.bank.did for e in self.escrows}, {e.did: set(e.carriers) for e in self.escrows}
         trusted = {e.did for e in self.escrows}
         self._escrow_peers = [self._peer(e) for e in self.escrows]
         self.labelers = [LabelerAgent("labeler-strict", port=self._port(), min_refunds=2, refund_rate=0.3,
@@ -877,7 +877,7 @@ class World:
                 sell=dict(capabilities={c: {"kind": INFORMATION, "unit_cost": 0.0, "base_price": 0.0, "advises": True}
                                         for c in cats},
                           brain=lab_brain, referral_bps=0, regions=[region], **sell_kw),
-                buy=dict(principal=lab, principal_key=lab.key, profile=prof, bank=self._bank_peer, bank_of=self._bank_of,
+                buy=dict(principal=lab, principal_key=lab.key, profile=prof, bank=self._bank_peer, bank_of=self._bank_of, goes_by=self._goes_by,
                          escrows=self._escrow_peers, logistics=self._carrier_peer, labelers={self.labelers[0].did},
                          use_x_skills=False, brain=make_consumer_brain(llm=False, explore_rate=0.0, pull=cfg.buyer_pull),
                          budget=capital, max_item_price=220.0),
@@ -915,7 +915,7 @@ class World:
             use_x = (i % 2 == 0) if n_x == cfg.consumers / 2 else i < n_x
             prof = p.stated_profile(random.Random(i))
             prof.use_evidence, prof.compare_quotes = cfg.evidence, cfg.compare_quotes
-            buy = dict(principal=p, principal_key=p.key, profile=prof, bank=self._bank_peer, bank_of=self._bank_of, escrows=escrow_peers,
+            buy = dict(principal=p, principal_key=p.key, profile=prof, bank=self._bank_peer, bank_of=self._bank_of, goes_by=self._goes_by, escrows=escrow_peers,
                        logistics=self._carrier_peer, labelers=labelers, reviewers=relies_on,
                        brain=make_consumer_brain(**self._thinks(name), pull=cfg.buyer_pull), use_x_skills=use_x,
                        budget=(p.week if cfg.rounds * cfg.round_hours <= 168 else round(p.week * 30 / 7, 2)) if cfg.budgets
@@ -1025,7 +1025,7 @@ class World:
             owner = Business(self, name, set(), random.Random(i))
             owner.inspect = lambda offer: (True, 5)   # type: ignore[method-assign]
             sock = ConsumerAgent(name, principal=owner, principal_key=owner.key, profile=UserProfile(region="SG", disclosure="private"),
-                                 bank=self._bank_peer, bank_of=self._bank_of, escrows=self._escrow_peers, logistics=self._carrier_peer, labelers=set(),
+                                 bank=self._bank_peer, bank_of=self._bank_of, goes_by=self._goes_by, escrows=self._escrow_peers, logistics=self._carrier_peer, labelers=set(),
                                  use_x_skills=False, budget=400.0, max_item_price=150.0, **self._base(900 + i))
             self.bad |= {sock.did, owner.key.did}
             self.principals[sock.did] = owner
