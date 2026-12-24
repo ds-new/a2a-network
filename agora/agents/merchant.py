@@ -1593,7 +1593,7 @@ class MerchantAgent(AgoraAgent):
         wish = self.makes_better(cat, text, max_price, qty) if cap else None
         if not items and wish is None and cap:           # (it is on offer, and not enough of it)
             wish = self.best_of(cat, text, max_price, qty)[1]
-        # Whatever comes off the line next is what somebody asked for in words one time in five (measured: python -m agora.sim.words --makes). A maker whose
+        # Whatever comes off the line next is what somebody asked for in words one time in six (measured: python -m agora.sim.words --makes). A maker whose
         # agent reads what is asked for and has lines to make it from can leave that: when the request is broadcast, it makes the one thing (``make_to_order``).
         reads_it = not self.on_the_spot and bool(self.lines.get(str(cat))) and self.text_reader is not None and self.text_reader.counts and hasattr(self.text_reader, "configure") \
             and asks_more(text, str(cat))

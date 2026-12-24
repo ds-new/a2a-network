@@ -270,7 +270,7 @@ def main() -> int:
                     help="with --words and readers: makers make what a request asks for if nothing they have is it. Of all there is to choose from in a line of products, "
                          "each maker has this share (default 1.0)")
     ap.add_argument("--at-a-guess-too", action="store_true", help="with --to-order: such a maker still makes a batch of whatever comes next when somebody asks for something "
-                                                                 "it has not got (as all makers did before v0.6: one such batch in five is what was asked for)")
+                                                                 "it has not got (as all makers did before v0.6: one such batch in six is what was asked for)")
     ap.add_argument("--needs-keep-their-worth", action="store_true", help="with --words: what somebody asked for is worth to them, when it comes, what it was worth when they asked, "
                                                                          "whatever they have bought of that category since (another way of counting, for comparison)")
     ap.add_argument("--no-producer-learning", action="store_true", help="comparison: producers ignore feedback")

@@ -20,4 +20,4 @@ recommender stack is a set of optional skills an agent may call, not the core.
 Payment, escrow, logistics and moderation are independent, replaceable agents.
 """
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
