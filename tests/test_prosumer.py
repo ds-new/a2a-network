@@ -603,6 +603,8 @@ def test_the_escrow_refuses_an_order_outside_the_principals_mandate(monkeypatch)
         offer = verify_offer(lot)
         alice.max_order_amount = alice.max_item_price = 1000.0
         cand = Candidate(offer["offerId"], lot, offer, "search")
+        assert (await alice.buy(cand, reservation=20, quantity=40))["status"] == "skipped"        # an honest buying agent does not ask for it
+        alice.most_at_once = lambda kind, category: 1000
         honest = await alice.buy(cand, reservation=20, quantity=40)
         assert honest["status"] == "rejected"                 # an honest seller checks the mandate itself
 
