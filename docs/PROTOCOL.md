@@ -120,6 +120,8 @@
 
 **用哪家托管方、哪家承运方，由双方一起定。** `escrows[]`、`carriers[]` 是买方信得过、而且此刻联系得上的几家，按自己的偏好排；卖方取其中第一家自己也用、也联系得上的，写进报价单。没有 `carriers[]` 的（v0.7 的买方），用卖方自己的第一家，和以前一样。
 
+**做不了，就取消。** 卖方发现接了单的东西做不出来，用 `agora.cancel` 让托管方把钱退回去（`reason` 写明），不必等到取回时间；买方每小时问一次托管方，据此知道这一单没有了，重新去找。
+
 **「还在做」最多说到报价单写明的那一天。** 买方收到 `agora.being_made`，以「付款时间 + 报价单上的 `leadDays`」和 `readyAt` 里较早的一个为准：到那时为止，卖方不算迟，这条需求等着这一单，每小时最多问一次；过了还没有，就和别的没交付的订单一样，到托管方的取回时间把钱拿回来。报价单上没写 `leadDays` 的，说「还在做」等于没交付。在 v0.7 里，接单再做的东西付了款当场就发走，报价上的天数只有托管方当真。
 
 **卖方拿出来的交付物只是一个说法，买方自己验。** 实物：报价单上写明的那家承运方签的、对得上这张报价单的签收回执。信息：正文的哈希等于 Offer 承诺的，谁递过来都行；另一篇正文、但有卖方为这一单签的名，那是卖方作假的证据，拿去争议。除此之外什么都不说明：这一单仍然是「已付款、未交付」，继续跟进，到时间就取回货款。
@@ -198,7 +200,7 @@
 | `agora.offer+jws` | `producer` | `offerId`, `kind`(physical/information), `title`, `description`, `category`, `tags`, `price{amount,currency}`, `referral{bps,maxDepth}`, `createdAt`, `expiresAt`, `sku?`；实体另有 `inventory`（0：卖完了，取代先前说「有」的那一张，v0.8）, `shipping{regions,days,leadDays?}`（`leadDays`：这东西现在没有，接单之后要几天做出来，最多 30 天；v0.7）；信息另有 `license`，免费带 `content`，付费带 `contentHash` 和 `teaser`。可选：`for`、`insteadOf`（只给一个人的价，见 2.2）、`minQuantity`（起订量）、`trade`（别人生产用的投入，不给最终用户看）、`about{producer, category, score, offerId?, settlement?}`（这是一篇评测，见第 8 节） |
 | `agora.capability+jws` | `agent` | `capId`, `agentUrl`, `categories{品类: {kind, priceFrom, leadDays, madeToOrder, minQuantity, advises?, trade?}}`, `regions[]`, `issuedAt`, `expiresAt`（默认 72 小时，最长 7 天），最多 12 个品类。供给卡：我能供应什么 |
 | `agora.interest+jws` | `agent` | `cardId`, `agentUrl`, `kinds[]`, `categories{品类: 权重}`, `avoid[]`, `priceMax{品类: 价格}`, `maxPerDay`, `maxQuantity`, `trade`, `region`, `disclosure`, `for?`（开给谁；`public` 的卡没有这一项）, `looks?`（只有不自己找的写，值是 `false`）, `issuedAt`, `expiresAt`（默认 72 小时）。兴趣卡：我愿意收什么 |
-| `agora.intent+jws` | `consumer` | `intentId`, `consumerUrl`, `text`, `kind`, `category`, `maxPrice`, `quantity`, `region`, `trade`, `neededBy?`（实物最晚什么时候要到，v0.8：来不及的卖方不必答复）, `expiresAt` |
+| `agora.intent+jws` | `consumer` | `intentId`, `consumerUrl`, `text`, `kind`, `category`, `maxPrice`, `quantity`, `region`, `trade`, `neededBy?`（实物最晚什么时候要到，v0.8：来不及的卖方不必答复）, `expiresAt`（默认 24 小时：找到了的，不会一直有人来答复。还在找的，过期之后重新签一张发出去，`intentId` 是新的；v0.8 以前只发一次） |
 | `agora.endorsement+jws` | `endorser` | `endorsementId`, `offerId`, 根节点带 `offer`(令牌)，非根节点带 `parent`(上级背书令牌), `comment?` |
 | `agora.feedback+jws` | `from` | `to`, `offerId`, `decision`(accept/reject/purchased), `reasons[]`（第 5 节）, `at`；卖方只计入自己推过或答复过这张 Offer 的智能体发来的，同一智能体对同一张 Offer 的同一种 `decision` 只计一次 |
 | `agora.checkout+jws` | `merchant` | `checkoutId`, `buyer`, `lineItems[]`（`offerId`, `sku?`, `title`, `category`, `kind`, `quantity`, `unitPrice`）, `shipping{region, days, fee, carrier, leadDays?}`（信息为空；`leadDays` 抄自报价，托管方据此多等这些天再许可「没收到货」的退款）, `total`, `escrow`, `referral{bps,chain[]}`, `contentHash`, `payTo?`, `round`, `iat`, `exp` |

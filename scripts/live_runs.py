@@ -118,7 +118,7 @@ async def week(args, out: Path) -> None:
         worlds.append(self)
         return report(self)
     WM.World.report = keep
-    kw: dict = dict(seed=args.seed, words=True, concurrency=64)
+    kw: dict = dict(seed=args.seed, words=True, concurrency=64, **({"rounds": 21 * args.weeks} if args.weeks != 1 else {}))
     since_v06 = dict(to_order=args.to_order, on_the_spot=args.at_a_guess_too, needs_are_needs=args.needs_keep_their_worth)
     if set(since_v06) <= set(SimConfig.__dataclass_fields__):
         kw.update(since_v06)
@@ -170,6 +170,7 @@ def main(argv: list[str] | None = None) -> int:
     m.add_argument("--cases", nargs="+", type=int, default=[96, 48])
     m.add_argument("--at-once", nargs="+", type=int, default=[1, 4])
     k.add_argument("--seed", type=int, default=27)
+    k.add_argument("--weeks", type=int, default=1, help="how many (v0.8: persons are paid at the beginning of each)")
     k.add_argument("--share", type=float, default=1.0, help="of the agents: how many have the model")
     k.add_argument("--decides", action="store_true", help="the model takes the decisions too (else it reads, and the rules decide)")
     k.add_argument("--to-order", type=float, nargs="?", const=1.0, default=None, metavar="SHARE")

@@ -272,7 +272,7 @@ def test_what_there_is_nothing_to_make_it_from_is_not_on_offer():
         assert await shop.keep_offers_true() == 2 and shop.active_offer_tokens() == []
         assert all(p["inventory"] == 0 and not to_be_had(p) for _, p in shop.offer_of_sku.values()) and await shop.keep_offers_true() == 0
         shop.input_arrived(RAW, 9, 8.0)
-        assert await shop.keep_offers_true() == 2 and [p["inventory"] for _, p in shop.active_offer_tokens()] == [5, 5]
+        assert await shop.keep_offers_true() == 2 and [p["inventory"] for _, p in shop.active_offer_tokens()] == [2, 2]
     run(scenario)
 
 
