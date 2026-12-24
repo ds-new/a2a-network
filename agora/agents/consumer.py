@@ -1232,7 +1232,7 @@ class ConsumerAgent(AgoraAgent):
         if self.memory.of_no_use(need, offer["offerId"]):
             return True
         n, _, at, _ = self.memory.let_down.get(need.need_id, (0, 0.0, 0.0, ()))
-        return n > 0 and not self.as_before and clock.now() < at + min(86400.0 * 3 ** (n - 1), 0.5 * max(0.0, (need.deadline or math.inf) - at)) \
+        return n > 0 and not self.as_before and clock.now() < at + min(86400.0 * 3 ** min(n - 1, 9), 0.5 * max(0.0, (need.deadline or math.inf) - at)) \
             and not self._known_enough(offer["producer"], need)
 
     def _known_enough(self, producer: str, need) -> bool:

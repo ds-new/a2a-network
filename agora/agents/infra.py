@@ -871,15 +871,17 @@ class EscrowAgent(AgoraAgent):
         ever there it is over two weeks later all the same: nobody's money waits for ever.
 
         And if the last hours of that time were hours in which nobody could reach it, there is one more hour from when somebody could. (Else whoever asks first when it is
-        back has the money, and somebody who has said no in time, to an escrow that was not there, has lost: the seventeenth verification, and the eighteenth.)"""
+        back has the money, and somebody who has said no in time, to an escrow that was not there, has lost: the seventeenth verification, and the eighteenth.) If it was here
+        and nobody said anything to it, that may be because nobody could, or because nobody had anything to say, as in every small network: that is worth one such hour, and
+        not another one after it for ever (the nineteenth)."""
         now, latest = clock.now(), since + for_s + 14 * 86400.0
         there = sum(max(0.0, b - max(a, since)) for a, b in self._there) + now - max(since, self._there[-1][1])
         missing = min(for_s, self.absence_s) - there
         due = max(since + for_s, min(now + missing, latest) if missing > 0 else 0.0)
-        for gone, back in sorted([(a[1], b[0]) for a, b in zip(self._there, self._there[1:])] + [(a, b) for a, b in self._quiet]) if self._quiet or len(self._there) > 1 else ():
-            if since < back and gone < due < back + self.hears_out_s:
-                due = min(back + self.hears_out_s, latest)
-        return due
+        for a, b in zip(self._there, self._there[1:]):
+            if since < b[0] and a[1] < due < b[0] + self.hears_out_s:
+                due = min(b[0] + self.hears_out_s, latest)
+        return max([due, *(min(back + self.hears_out_s, latest) for gone, back in self._quiet if since < back and gone < due)])
 
     def _reclaimable_at(self, c: dict) -> float:
         """From then on a buyer to whom nothing has come can have its money back. (What is made when it is ordered may take as long as its seller has said before, and the

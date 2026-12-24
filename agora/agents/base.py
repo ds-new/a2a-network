@@ -375,7 +375,7 @@ class AgoraAgent:
         now = clock.now()
         if now < at or news > at:
             n = 0
-        if ok := n < 3 or now - at >= min(most, 2.0 ** (n - 1)):
+        if ok := n < 3 or now - at >= min(most, 2.0 ** min(n - 1, 30)):
             n, at = n + 1, now
         self._turns[key] = (n, at)
         while len(self._turns) > 5_000:
@@ -576,7 +576,8 @@ class AgoraAgent:
 
     def _nobody_there_yet(self, base: str) -> bool:
         at, times = self.nobody_there.get(base, (0.0, 0))
-        return times > 0 and 0 <= clock.now() - at < min(6 * 3600.0, 10.0 * 6 ** (times - 1))
+        return times > 0 and 0 <= clock.now() - at < min(6 * 3600.0, 10.0 * 6 ** min(times - 1, 9))       # (6 ** 397 is more than a float can hold: an address
+        #                                                            in the configuration that is down for a quarter of an hour is tried as often as that)
 
     def _hear_of_topic(self, t: str) -> None:
         if t not in self.known_topics and not t.startswith("labels:"):

@@ -111,8 +111,9 @@ def test_a_signed_card_that_makes_no_sense_costs_a_node_nothing(tmp_path):
         for _ in range(12):
             clock.get_clock().advance(3600.0)
             await alice.node.tick()
-        assert alice.node.tick_errors == 0 and not set(urls) & set(alice.node.agent.hints)
-        assert k.did not in alice.node.agent.peers
+        assert alice.node.tick_errors == 0 and k.did not in alice.node.agent.peers
+        # (the others, who stand still here, go on telling her: she looks after ten seconds, a minute, six, ... and then every six hours)
+        assert all(3 <= alice.node.agent.nobody_there[u][1] <= 7 for u in urls)
     asyncio.run(scenario())
 
 
