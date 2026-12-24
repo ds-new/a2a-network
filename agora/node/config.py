@@ -144,6 +144,7 @@ class BuyConfig:
     exact_words: bool = True               # without a model, buy for a need only if it says no more than its category; else show what comes closest
     max_quantity: int = 2
     max_lead_days: int = 14                # how many days you will wait for something that is made when it is ordered (v0.7)
+    trial_hours: float = 60.0              # goods from a seller you have never kept anything of: though they look right, the money stays with the escrow so long (v0.8)
     waiting_costs: float = 0.02            # what a day of waiting takes off a thing's worth: of two as good, the one that is there sooner (v0.8)
     trade: bool = False
     explore: bool = False
@@ -591,7 +592,7 @@ def _buy(t: _Table) -> BuyConfig:
         attention_per_tick=t.num("attention_per_tick", 6, lo=0, integer=True),
         attention_per_day=t.num("attention_per_day", None, lo=0, integer=True), exact_words=t.bool("exact_words", True),
         max_quantity=t.num("max_quantity", 2, lo=1, integer=True), max_lead_days=t.num("max_lead_days", 14, lo=0, hi=MAX_LEAD_DAYS, integer=True),
-        waiting_costs=t.num("waiting_costs", 0.02, lo=0.0, hi=0.5),
+        waiting_costs=t.num("waiting_costs", 0.02, lo=0.0, hi=0.5), trial_hours=t.num("trial_hours", 60.0, lo=0.0, hi=71.0),
         trade=t.bool("trade", False),
         explore=t.bool("explore", False), browse=t.bool("browse", None), use_evidence=t.bool("use_evidence", True),
         compare_quotes=t.bool("compare_quotes", True), use_x_skills=t.bool("use_x_skills", False),

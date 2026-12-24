@@ -771,7 +771,7 @@ def test_everything_the_page_can_do(tmp_path):
         def cfg(n, role, **t):
             return parse_config({"agent": {"name": n, "role": role, "port": ports[n], "state_dir": n, "tick_seconds": 0,
                                            "bootstrap": [url["bank"], url["escrow"], url["carrier"]]}, **t}, base_dir=tmp_path)
-        buy = {"region": "SG", "likes": {"tea": 0.9}, "use_evidence": False, "info_price_max": 6.0}
+        buy = {"region": "SG", "likes": {"tea": 0.9}, "use_evidence": False, "trial_hours": 0, "info_price_max": 6.0}
         nodes = {c.name: Node(c) for c in (
             cfg("bank", "bank", bank={"account": [{"did": d, "balance": 200.0} for d in pd.values()]}),
             cfg("carrier", "logistics", services={"escrows": [url["escrow"]]}),

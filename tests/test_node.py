@@ -434,7 +434,7 @@ def test_nodes_trade_over_http_in_one_process(tmp_path):
             _cfg(tmp_path, "maker", "prosumer", ports["maker"], urls, services=svc, sell=maker["sell"],
                  buy=maker["buy"], input=maker["input"]),
             _cfg(tmp_path, "alice", "consumer", ports["alice"], urls, services=svc,
-                 buy={**doc("consumer")["buy"], "use_evidence": False}),
+                 buy={**doc("consumer")["buy"], "use_evidence": False, "trial_hours": 0}),
         ]
         http = httpx.AsyncClient(timeout=30, trust_env=False)
         nodes = [Node(c, http=http) for c in cfgs]

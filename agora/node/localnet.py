@@ -430,7 +430,7 @@ def write_configs(base: Path, *, small: bool = False, tick_seconds: float = 1.0,
                      "services": services}
         for key in ("sell", "buy"):
             if key in spec:
-                doc[key] = spec[key]
+                doc[key] = {**spec[key], "trial_hours": 0} if key == "buy" else spec[key]       # (a demonstration is over long before anybody could try anything out)
         if "input" in spec:
             doc["input"] = spec["input"]
         doc["principal"] = spec.get("principal", {"mode": "auto"})

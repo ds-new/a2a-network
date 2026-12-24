@@ -344,6 +344,7 @@ def build_agent(cfg: NodeConfig, *, identity: dict, services: Services, http=Non
         seller.shows, seller.keeps_a_shelf = cfg.sell.shows, cfg.sell.shelf
     if buyer is not None:
         buyer.confirm_within_s = cfg.principal.confirm_within_hours * 3600.0
+        buyer.trial_s = cfg.buy.trial_hours * 3600.0
     if model is not None:
         reader = model.reader(cfg)               # one for both drives: they share what may be asked in a day
         if seller is not None:
