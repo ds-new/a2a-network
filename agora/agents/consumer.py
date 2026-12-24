@@ -899,6 +899,12 @@ class ConsumerAgent(AgoraAgent):
         self.metrics.inc("intents")
         return token
 
+    def is_asked_for(self, need) -> bool:
+        """Does anybody still hear that this is looked for? What is broadcast is good for a day: who has found it leaves nothing behind that goes on calling for
+        it. So what is looked for for longer than that has to be broadcast again. (Until v0.8 it was broadcast once: a request that was to be open for two weeks
+        was heard of on the first day, and by nobody after that.)"""
+        return need.intent_token is not None and jws_decode_unverified(need.intent_token)[1]["expiresAt"] > clock.now()
+
     async def intent_from_text(self, text: str) -> str:
         """Free text from the principal ("300元以内的咖啡豆") -> a need, pursued at the next tick."""
         from ..llm import parse_intent  # noqa: PLC0415
@@ -1041,7 +1047,7 @@ class ConsumerAgent(AgoraAgent):
                 await self._buy_for_need(it, d, report, feedback, by_id)
             elif d.action == "intent":
                 need = next((n for n in self.profile.needs if n.need_id == d.target), None)
-                if need is not None and need.intent_token is None:
+                if need is not None and need.is_open() and not self.is_asked_for(need):
                     await self.publish_intent(need)
             elif d.action == "subscribe":
                 await self.subscribe(d.target)
@@ -1101,6 +1107,10 @@ class ConsumerAgent(AgoraAgent):
                 (o.get("ctx") or {}).get("need") == need_id and not o.get("returning")
                 for o in self.open_orders.values()):
             need.status = "open"
+            if need.deadline is not None and (need.by is None or need.by > clock.now()):
+                # (while it was waited for, nobody was looking: what comes to nothing after a week leaves a day to look for another. Until v0.8 the request had run
+                # out by then, and whoever got a fake and sent it back had neither the thing nor anybody who went on looking for it)
+                need.deadline = max(need.deadline, clock.now() + 86400.0)
 
     async def _book_purchase(self, it: Candidate, outcome: dict, need, report: dict, feedback: dict) -> None:
         """What a purchase for a need changes on our side, whenever it comes to a close."""

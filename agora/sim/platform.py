@@ -106,7 +106,7 @@ class PlatformBrain(ConsumerRuleBrain):
                     obs["items"].append(c)
             if not any(self._would_do(agent, c, need) for c in obs["items"]):
                 need.attempts += 1
-                if need.intent_token is None:
+                if not agent.is_asked_for(need):
                     unmet.append(Decision("intent", need.need_id, reason="nobody has it: on the list of things asked for"))
         return unmet
 

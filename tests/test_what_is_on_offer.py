@@ -170,7 +170,7 @@ def test_the_shelf_holds_one_each_of_several_things_and_is_as_long_as_it_sells()
     async def scenario(w):
         shop, alice = w["shop"], w["alice"]
         maker(shop)
-        shop.lines["apparel"][0]["choices"] = MANY
+        shop.lines["apparel"][0]["choices"], shop.shelf_days = MANY, 21.0
         assert shop.wanted_units("apparel") == shop.min_batch                                # it opens with a few things
         await shop.produce("apparel")
         shelf = [lst for lst in shop.listings.values() if lst.category == "apparel" and not lst.to_order]

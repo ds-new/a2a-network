@@ -31,6 +31,7 @@ were added for that:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import math
@@ -200,7 +201,7 @@ class MerchantAgent(AgoraAgent):
         self.shows = 3                             # of each category it has lines in: how many things are on show that nobody has asked for, and that are not there yet (0: none)
         self.keeps_a_shelf = True                  # ... and it keeps some of it on a shelf, for those who cannot wait and those who are only looking (False: it makes nothing that nobody has paid for)
         self.by_the_piece = True                   # ... one of each of several things, and not a batch of one
-        self.shelf_days, self.stock_days = 21.0, 14.0     # how long the shelf is to last, at the rate at which things were taken from it in so many days
+        self.shelf_days, self.stock_days = 7.0, 14.0     # how long the shelf is to last, at the rate at which things were taken from it in so many days
         self.recipes: dict[str, tuple] = {}        # article -> (category, which line, which choices), if it was made from a line
         self.wanted: dict[tuple, list[tuple[float, int]]] = {}     # ... and what was ordered of it, or asked for sooner than it could be made: [(when, how many)]
         self.price_factor: dict[str, float] = defaultdict(lambda: 1.0)
@@ -1484,16 +1485,19 @@ class MerchantAgent(AgoraAgent):
             said.remove((order["at"], order["qty"]))
         listing = self.listings.get(order["sku"])
         if listing is not None and listing.kind == PHYSICAL:
-            listing.inventory += order["qty"]
+            make = int(order.get("made", 0))              # what was to be made for it; the rest came off the shelf, and is there again
+            # (the article may have changed sides since: what was made to order is kept on the shelf by now, or the last one from the shelf can be made again)
+            listing.inventory += order["qty"] if listing.to_order else order["qty"] - make
             if listing.to_order:
-                make = int(order.get("made", order["qty"]))               # what was made for it; the rest came off the shelf
                 listing.made_already += order["qty"] - make
+                if order.get("off"):
+                    listing.inventory = listing.made_already         # what cannot be made is not on offer, either
+            if make:
                 for ic, per in self.inputs_of(listing.category).items():
                     self.stock[ic] += per * make
-                if make:
-                    self.batches[listing.category] -= 1
-                    self.metrics.inc("units_made", -make)
-                    self.metrics.inc("made_at_cost", -make * listing.cost)
+                self.batches[listing.category] -= 1
+                self.metrics.inc("units_made", -make)
+                self.metrics.inc("made_at_cost", -make * order.get("unitCost", listing.cost))
 
     def order_filled(self, eid: str, fulfil: dict) -> None:
         order = self._orders[eid]
@@ -1522,12 +1526,32 @@ class MerchantAgent(AgoraAgent):
         await self._finish_order(eid)
         return True
 
+    async def cannot_make(self, eid: str) -> bool:
+        """Our principal says that it cannot be made after all: its buyer has the money back now, and not when the escrow's waiting time is over. Once that is said
+        nothing is sent for this order any more, whatever comes in between, and the escrow is told until it has heard it. Nor is the same thing offered again."""
+        order = self._orders.get(eid)
+        if order is None or not self.being_made(order):
+            return False
+        if not order.get("off"):
+            self.note("order_off", {"id": eid})
+            self.order_off(eid)
+        with contextlib.suppress(Exception):         # (the escrow is away: the next tick will do)
+            await self._finish_order(eid)
+        if order["sku"] in self.offer_of_sku:
+            await self.keep_offers_true(order["sku"])
+        return True
+
+    def order_off(self, eid: str) -> None:
+        order = self._orders[eid]
+        order["off"] = True
+        self.recipes.pop(order["sku"], None)
+
     async def _fill_order(self, eid: str) -> None:
         """Have the goods of a taken order shipped, or make its content. Afterwards the order is filled, or it
         is undone and the buyer has its money back (the carrier will not take it), or it stays as it is (the carrier
         did not answer: the parcel may be on its way, and asking again never sends a second one)."""
         order = self._orders[eid]
-        if order["fulfil"] is not None or order.get("busy") or self.being_made(order):
+        if order["fulfil"] is not None or order.get("busy") or order.get("off") or self.being_made(order):
             return
         order["busy"] = True
         try:
@@ -1583,7 +1607,7 @@ class MerchantAgent(AgoraAgent):
         Otherwise it is called off, unless the parcel is on its way already."""
         order = self._orders.get(eid)
         escrow = self.escrows.get(order["escrow"]) if order else None
-        if order is None or order["fulfil"] is not None or order.get("busy") or escrow is None or self.being_made(order):
+        if order is None or order["fulfil"] is not None or order.get("busy") or escrow is None or (self.being_made(order) and not order.get("off")):
             return
         try:
             st = self.status_data(await self.ask(escrow, {"type": "agora.escrow.status", "escrowId": eid}), "agora.escrow.status")
@@ -1591,6 +1615,16 @@ class MerchantAgent(AgoraAgent):
             return
         if st is None or st["status"] == "settling" or eid not in self._orders or order["fulfil"] is not None or order.get("busy"):
             return            # (somebody else may have begun, or finished, while we asked)
+        if order.get("off"):          # (no carrier has ever heard of it. The escrow comes first: as long as it holds the money, we have to know what for)
+            order["busy"] = True
+            try:
+                if st["status"] in ("open", "funded"):
+                    await self._cancel_escrow(escrow, eid, "it cannot be made")
+            finally:
+                order.pop("busy", None)
+            self.note("order_undone", {"id": eid})
+            self.order_undone(eid)
+            return
         if st["status"] == "released" or (st["status"] == "funded" and clock.now() < st.get("reclaimableAt", 0.0) - 1800):
             await self._fill_order(eid)
             return
@@ -1608,6 +1642,8 @@ class MerchantAgent(AgoraAgent):
         order = self._orders.get(eid)
         if order is None or order["buyer"] != asker:
             raise ProtocolError("not an order of this buyer")
+        if order.get("off"):
+            return reply({"type": "agora.error", "error": "it cannot be made after all: the escrow gives the money back"})
         if self.being_made(order):
             says = reply({"type": "agora.being_made", "escrowId": eid, "readyAt": order["readyAt"]}, "It is being made, and is sent when it is ready.")
             if handle.task is None:

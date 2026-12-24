@@ -231,6 +231,60 @@ def test_whoever_makes_the_thing_says_on_the_page_that_it_is_ready(tmp_path):
     asyncio.run(scenario())
 
 
+def test_what_cannot_be_made_after_all_is_called_off_and_paid_back(tmp_path):
+    """On the page of whoever makes it. The escrow is away when they say so, and the node is started anew before it is back."""
+    async def scenario():
+        w = Net()
+        clock.set_clock(clock.VirtualClock(1_790_000_000.0))
+        alice = w.person("alice", ["apparel"], funds=300.0)
+        await w.up()
+        d = doc()
+        d["sell"]["capability"].append({"category": "apparel", "kind": "physical", "unit_cost": 20.0, "base_price": 45.0, "lead_days": 5})
+        d["sell"]["product"].append({"category": "apparel", "title": "a jacket", "inventory": 3})
+
+        def start():
+            node = Node(parse_config(d, base_dir=tmp_path), http=w.kw["http"])
+            node.token = "t" * 40
+            node.open(IDENT, Services(bank=peer(w.bank), escrows=[peer(w.escrow)], logistics=peer(w.carrier)))
+            w.net.register(node.agent.base_url, node.agent.app)
+            s = sell_face(node.agent)
+            to_order(s)
+            s.capabilities["apparel"]["lead_days"], s.text_reader, s.shows, s.keeps_a_shelf = 5, Reads(), 1, False
+            return node, s
+        node, s = start()
+        await s.dress_the_window()
+        jacket = next(x for x in s.listings.values() if x.to_order)
+        inputs = dict(s.stock)
+        need = alice.profile.add_need(text=jacket.title, kind="physical", category="apparel", max_price=60.0)
+        out = await alice.buy(cand(s.offer_of_sku[jacket.sku][0]), reservation=60.0, need=need)
+        assert out["status"] == "being_made"
+        need.status = "pending"
+        away(w, w.escrow)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=node.local_app()), base_url="http://127.0.0.1", headers={"Authorization": f"Bearer {node.token}"}) as c:
+            assert (await c.post("/local/cannot", json={"escrowId": "x"})).status_code == 409
+            r = await c.post("/local/cannot", json={"escrowId": out["escrowId"]})
+            assert r.status_code == 200 and r.json()["moneyIsBack"] is False
+            (sold,) = (await c.get("/local/state")).json()["sold"]
+            assert sold["off"] is True and "readyAt" not in sold
+        node.ahead.close()                            # (killed: no snapshot is written)
+        node, s = start()
+        assert s._orders[out["escrowId"]]["off"] is True and jacket.sku not in s.recipes
+        clock.get_clock().advance(6 * DAY)            # ... and the day it was promised for goes by
+        await s.follow_up_orders()
+        assert not any(x["receipt"] for x in w.carrier.shipped.values()) and out["escrowId"] in s._orders
+        away(w)
+        await s.follow_up_orders()
+        assert out["escrowId"] not in s._orders and w.escrow.contracts[out["escrowId"]]["status"] == "cancelled" and not any(x["receipt"] for x in w.carrier.shipped.values())
+        assert w.bank.balances[alice.principal_did] == 300.0 and dict(s.stock) == inputs
+        await s.keep_offers_true(jacket.sku)
+        assert s.offer_of_sku[jacket.sku][1]["inventory"] == 0 and jacket.sku not in {s.sku_of_offer[p["offerId"]] for _, p in s.active_offer_tokens()}
+        # its buyer hears of it by itself, and looks for another one
+        await alice.follow_up_orders()
+        assert not alice.open_orders and need.is_open() and alice.can_pay() == alice.left_at(w.bank.did) > 0 and not alice.paid
+        await node.close()
+    asyncio.run(scenario())
+
+
 # --------------------------------------------------------------------------- real processes
 
 

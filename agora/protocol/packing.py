@@ -16,6 +16,7 @@ import base64
 import json
 import re
 import zlib
+from functools import lru_cache
 
 import numpy as np
 
@@ -86,6 +87,23 @@ def _whole(raw: bytes) -> str:
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
 
 
+def _in_parts(token: str) -> tuple[str, tuple[str, ...], bytes] | None:
+    """Head, body (cut at its quotation marks) and signature. None: it is written in a way that would not come out the same."""
+    try:
+        head, body, sig = token.split(".")
+        h, b, s = _part(head), _part(body), _part(sig)
+        text = b.decode("utf-8")
+        if len(s) == 64 and (_whole(h), _whole(b), _whole(s)) == (head, body, sig) and b"\n" not in h and not re.search("[\x00-\x1f]", text):
+            return h.decode("utf-8"), tuple(text.split('"')), s
+    except ValueError:
+        pass
+    return None
+
+
+_in_parts_lately = lru_cache(maxsize=1024)(_in_parts)         # (what is new goes to one neighbour after the other)
+KEPT = 8192                                                   # ... if it is no longer than this, and few objects are: what is kept has to have a size, too
+
+
 def pack(tokens: list[str]) -> str:
     """Signed objects, taken apart and compressed."""
     index: dict[str, int | None] = {}
@@ -96,22 +114,16 @@ def pack(tokens: list[str]) -> str:
         """Where it is in the pack. None: it is written in a way that would not come out the same."""
         if token not in index:
             index[token] = None
-            try:
-                head, body, sig = token.split(".")
-                h, b, s = _part(head), _part(body), _part(sig)
-                text = b.decode("utf-8")
-                if len(s) == 64 and (_whole(h), _whole(b), _whole(s)) == (head, body, sig) and b"\n" not in h and not re.search("[\x00-\x1f]", text):
-                    # (what it quotes stands in it as a text of its own, between two quotation marks. The text is a stranger's, and looked
-                    # through at every exchange: so no pattern that would have to try again from every one of its letters)
-                    parts = text.split('"')
-                    for i, x in enumerate(parts):
-                        if x.startswith("eyJ") and x.count(".") == 2 and (n := take_apart(x)) is not None:
-                            parts[i] = f"\x01{n}\x02"
-                    texts.append(h.decode("utf-8") + "\n" + '"'.join(parts))
-                    signatures.append(s)
-                    index[token] = len(texts) - 1
-            except ValueError:
-                pass
+            if (known := (_in_parts_lately if len(token) <= KEPT else _in_parts)(token)) is not None:
+                # (what it quotes stands in it as a text of its own, between two quotation marks. The text is a stranger's, and looked
+                # through at every exchange: so no pattern that would have to try again from every one of its letters)
+                head, parts, signature = known[0], list(known[1]), known[2]
+                for i, x in enumerate(parts):
+                    if x.startswith("eyJ") and x.count(".") == 2 and (n := take_apart(x)) is not None:
+                        parts[i] = f"\x01{n}\x02"
+                texts.append(head + "\n" + '"'.join(parts))
+                signatures.append(signature)
+                index[token] = len(texts) - 1
         return index[token]
     top = [n if (n := take_apart(t)) is not None else t for t in tokens]
     text = "\n".join([json.dumps(top), *texts]).encode()

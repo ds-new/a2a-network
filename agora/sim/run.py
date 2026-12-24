@@ -256,7 +256,7 @@ def main() -> int:
     ap.add_argument("--shows", type=int, default=3, metavar="N", help="of each category a maker to order shows so many things that are not made yet, and makes for the shelf only what is "
                                                                       "ordered again and again (0: it fills its shelf with whatever comes next, as before v0.8)")
     ap.add_argument("--shelf", choices=("pieces", "batches", "none"), default="pieces", help="what a maker to order keeps on its shelf: one each of several things, batches of one thing, nothing")
-    ap.add_argument("--shelf-days", type=float, default=21.0, help="... and how long that is to last, at the rate at which things were taken from it lately")
+    ap.add_argument("--shelf-days", type=float, default=7.0, help="... and how long that is to last, at the rate at which things were taken from it lately")
     ap.add_argument("--as-before", action="store_true", help="the makers do as they did before v0.8 (--shows 0, and what is sold out stays on offer), in the economy as it is now")
     ap.add_argument("--banks", type=int, default=1, help="with an account at each for everybody, and an equal part of their money")
     ap.add_argument("--carriers", type=int, default=1)

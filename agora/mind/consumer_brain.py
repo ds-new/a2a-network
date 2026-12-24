@@ -125,7 +125,7 @@ class ConsumerRuleBrain:
         await self._read(agent, items, obs)
         for need, fresh in looked:
             if (not any(self._would_do(agent, g, need) for g in (fresh if agent.text_reader is None else items)) and need.attempts >= 1
-                    and need.intent_token is None):
+                    and not agent.is_asked_for(need)):
                 decisions.append(Decision("intent", need.need_id, reason="search, producers and friends had nothing "
                                           "suitable; broadcasting a signed intent so producers can come to us"))
             need.attempts += 1

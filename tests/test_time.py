@@ -262,3 +262,72 @@ def test_the_word_that_it_is_being_made_is_worth_nothing_without_a_quote_that_sa
         clock.get_clock().advance(DAY + 60)
         assert (await alice.follow_up_orders())[0][1]["status"] == "reclaimed"
     run(scenario)
+
+
+def test_a_request_that_is_open_for_longer_than_a_day_is_broadcast_again():
+    """What is broadcast is good for a day. A request for the next two weeks was broadcast once, and on the second day nobody knew of it any more (until v0.8)."""
+    async def scenario(w):
+        shop, alice = w["shop"], w["alice"]
+        need = alice.profile.add_need(text="a jacket", kind=PHYSICAL, category="apparel", max_price=60.0, ttl_s=5 * DAY)
+        sent = []
+        for _ in range(5 * 24 + 4):
+            await alice.step()
+            if need.intent_token not in (None, *sent):
+                sent.append(need.intent_token)
+            clock.get_clock().advance(3600)
+        assert len(sent) == 5 and alice.metrics.counters["intents"] == 5 and need.status == "expired"            # one a day, and none when it is over
+        # a request that is met is not asked for again, and one that nobody has the money for is not either
+        need = alice.profile.add_need(text="another jacket", kind=PHYSICAL, category="apparel", max_price=60.0, ttl_s=5 * DAY)
+        await alice.step()
+        await alice.step()
+        assert alice.is_asked_for(need) and alice.metrics.counters["intents"] == 6
+        need.status = "satisfied"
+        clock.get_clock().advance(2 * DAY)
+        await alice.step()
+        assert alice.metrics.counters["intents"] == 6 and not shop.unanswered()
+    run(scenario)
+
+
+def test_whoever_waited_for_nothing_goes_on_looking():
+    """The time in which a thing was on order is no time in which anybody looked for another. If it does not come, a day is left to look for one."""
+    async def scenario(w):
+        shop, alice, escrow = w["shop"], w["alice"], w["escrow"]
+        lst, need, done = await ordered(w, days=6)
+        assert done["status"] == "being_made" and need.deadline < clock.now() + 2.1 * DAY
+        clock.get_clock().advance(5 * DAY)
+        assert await shop.cannot_make(done["escrowId"]) is True and await shop.cannot_make(done["escrowId"]) is False
+        assert escrow.contracts[done["escrowId"]]["status"] == "cancelled"
+        await alice.follow_up_orders()
+        assert need.is_open() and need.deadline == pytest.approx(clock.now() + DAY, abs=5) and not alice.is_asked_for(need)
+        await alice.step()
+        await alice.step()
+        assert alice.is_asked_for(need)                      # (and the others hear of it)
+        # what had to be there by a day that is over is not looked for any more
+        lst, need, done = await ordered(w, days=6, by=clock.now() + 9 * DAY)
+        clock.get_clock().advance(10 * DAY)
+        need.status = "pending"
+        alice.open_orders.clear()
+        alice._reopen_need(need.need_id)
+        assert not need.is_open() and need.status == "expired"
+    run(scenario)
+
+
+def test_an_order_that_is_undone_puts_back_what_was_there_and_nothing_else():
+    """What was to be made for it goes back to being inputs; a piece that came off the shelf is on the shelf again. Whatever has become of the article since."""
+    async def scenario(w):
+        shop = w["shop"]
+        lst, need, done = await ordered(w)
+        eid = done["escrowId"]
+        assert lst.to_order and (lst.made_already, shop.stock[RAW], shop.metrics.counters["units_made"]) == (0, 8, 1)
+        # meanwhile the same article is put on the shelf: two pieces that are really there
+        lst.to_order, lst.inventory = False, 2
+        shop.order_undone(eid)
+        assert (lst.inventory, lst.made_already, shop.stock[RAW], shop.metrics.counters["units_made"]) == (2, 0, 10, 0)
+        # and the other way round: one from the shelf is ordered, the article is made to order after that, and the order comes to nothing
+        order = {"buyer": "did:key:x", "checkout": done["escrowId"], "escrow": "e", "sku": lst.sku, "qty": 1, "category": "apparel", "at": clock.now(), "fulfil": None, "noted": False, "free": True}
+        shop.order_taken("o2", order)
+        assert lst.inventory == 1 and "made" not in order
+        lst.to_order, lst.inventory = True, 5
+        shop.order_undone("o2")
+        assert (lst.inventory, lst.made_already, shop.stock[RAW]) == (6, 1, 10)
+    run(scenario)

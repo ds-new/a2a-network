@@ -86,7 +86,18 @@ config error: input[0].category: 'raw:tea' is not an input of any capability
 
 **[services]**：`bank`、`escrows`、`logistics`、`labelers`、`reviewers`，都写 URL。买的驱动要 bank、logistics、至少一个 escrow；卖实物要 escrow 和 logistics；escrow 要 bank，要接实物的单还必须写 logistics：它只认写在这里的承运方，没写就只接信息商品。logistics 写上 escrows，就只给钱在这些托管方手里的单发货，并自己去登记交付。
 
-**[sell]**：`referral_bps`（300）、`regions`、`min_margin`（0.15）、`ttl_hours`（48）、`min_batch`（5）、`open_with_stock`（true）。只是偶尔有东西要卖的人（`mode = "human"`）可以只写品类，不写 `[[sell.product]]`：智能体不自己做货，只卖你在网页上自己上架的。`[[sell.capability]]`：`category`、`kind`、`unit_cost`、`base_price`、`inputs`、`input_price`、`min_quantity`、`trade`、`lead_days`、`paid_only`、`advises`。`[[sell.product]]`：上架用的模板：`category`、`title`、`description`、`tags`、`inventory`、`content` / `teaser`、`ttl_hours`。每个 capability 至少一份（或者至少一条下面的 `[[sell.line]]`）。
+`bank` 和 `logistics` 写一个地址，或者像 `escrows` 那样写一串（v0.8）：一家停了就用下一家，启动时有的不在也能起来，每一种至少要有一家在。
+
+```toml
+[services]
+bank = ["https://bank-a.example", "https://bank-b.example"]
+escrows = ["https://escrow-a.example", "https://escrow-b.example"]      # 头一个是你更想用的
+logistics = ["https://carrier-a.example", "https://carrier-b.example"]
+```
+
+一个托管方只在一家银行开户（它自己会说是哪一家），所以有几家银行就至少要有几个托管方，每家银行背后一个。**额度在几家银行之间均分**：写两家，`budget = 400` 就是每家每 30 天最多付 200，一家停着的时候只剩一半可以花。这样做是因为每家银行只看得见自己付出去的钱，各写 400 就等于总共允许 800。
+
+**[sell]**：`referral_bps`（300）、`regions`、`min_margin`（0.15）、`ttl_hours`（48）、`min_batch`（5）、`open_with_stock`（true）、`ship_days`（3，路上要几天，每份实物报价都写）、`shows`（3）和 `shelf`（false）：见下面的「先摆样子，再接单」。只是偶尔有东西要卖的人（`mode = "human"`）可以只写品类，不写 `[[sell.product]]`：智能体不自己做货，只卖你在网页上自己上架的。`[[sell.capability]]`：`category`、`kind`、`unit_cost`、`base_price`、`inputs`、`input_price`、`min_quantity`、`trade`、`lead_days`（接单之后做几天，默认 3）、`one_off`（单独做一件比成批做多花多少，默认 0，v0.8）、`paid_only`、`advises`。`[[sell.product]]`：上架用的模板：`category`、`title`、`description`、`tags`、`inventory`、`content` / `teaser`、`ttl_hours`。每个 capability 至少一份（或者至少一条下面的 `[[sell.line]]`）。
 
 `[[sell.line]]`（v0.6）：**按需定制**。写清你能做的一类东西和几组选项，每组挑一个就是一件货：
 
@@ -103,6 +114,10 @@ inventory = 6                                   # 一条求购最多报几件（
 别人广播的求购，你货架上没有一样是它要的，模型就去读这条求购，从这些选项里说出该做哪一条线、每组选哪一个；有一组说不出来，或者它说「这里做不了」，就不做。然后上门答复那条求购，报价里写明每一个选项和要几天做好。要有 `[model]`（不能是 `looks_on`）；每个品类每天最多 6 条这样的报价，谁来问都算在内。只写 `[[sell.line]]`、不写 `[[sell.product]]` 也可以：货架上什么都不摆，全部接单再做。
 
 **v0.7：先报价，付款之后再做。** v0.6 是模型一读懂就把货做出来——没人下单也做了，原料也花了。独立验收（`docs/reports/v0.6-verification-13a.md`）算出这样一天能被一个陌生人骗出 120 件货。现在：读懂了只是挂出一份报价（件数就是对方要的件数，能力里的 `lead_days` 写进报价，第三方托管就多等这几天再许可退款），**货是在钱进托管之后才做的**（`order_taken`）——所以请求撤了、过期了、或者被别人先买走，你一分钱都没花。被别人先买走时，原来问的那个人会重新得到一份报价。要做的东西在网页的「卖出」里：每一个选项、给谁做的、付没付钱（`mode = "human"` 的话，这就是你要动手做、要寄出去的清单；仿真里由物流智能体代送）。
+
+**v0.8：先摆样子，再接单，付款之后再做。** 只有 `[[sell.line]]` 的店，以前货架上什么都没有，只在名片上说一句「能做」；看不到东西，也就没有人来逛。现在每个品类挂出 `shows` 样「可以做」的例子（先挂最近有人问过的），没人下单就一分钱不花。`shelf = true` 再留一小排现货，给等不及的人和随便看看的人：开张时 `min_batch` 件，**每件都不一样**，往后货架上只留一周里卖得掉的数（最少两件）；最近被订过的、有人要得急而来不及做的，先补。
+
+付了款到做好之间，订单在网页的「卖出」里写着「在做」和哪天做好。提前做好了，按「做好了」（`POST /local/ready`），马上发货；到了日子没按，也会按做好处理，所以做不完要先说。
 
 信息类的线（`parts` / `program`，v0.7）：见下。
 `[[sell.line]]` 的文字怎么来（v0.7，只对 `kind = "information"`）：两选一。
@@ -122,7 +137,7 @@ parts = [["kyoto.md", "sapporo.md"],            # 每个选项对应你自己的
 
 `parts` 的文件每次现读（你改了下一份就是新的；某个文件没了就这一份不做）。`program`：选项以一行 JSON 从标准输入给它（`{"category","makes","choices","picked"}`，**不含**对方写的求购原文），它把成品写到标准输出；超时连同它启动的子进程一起杀掉，退出码不是 0、输出为空、不是 UTF-8、超过 60000 字符都算没做出来，日志里写明原因。文字做好之后和实物一样：挂报价、对方买了才给内容。两个人要的是同一份（同一条线、同一组选项），只写一次，两边都用这一份。
 
-**[buy]**：`region`、`disclosure`（public / subscribers / private）、`budget`（每 30 天的上限）、`max_item_price`、`max_order_amount`、`likes`、`dislikes`、`price_max`、`default_price_max`、`info_price_max`、`attention_per_tick`、`attention_per_day`（真人默认 12）、`exact_words`、`max_quantity`（同一样东西一次最多买几件，默认 2；写在授权里，要得更多的需求当场拒绝）、`max_lead_days`（接单之后才做的东西，你最多愿意等几天，默认 14，最大 30：超过的不看也不买，因为你的钱要在托管方那里多等这些天）、`trade`、`browse`（注意力有空时，自己去找你可能喜欢的；个人默认开，做生意的默认关。个人关掉它，兴趣卡上会写明，卖家就把公开的东西也送上门来，由它挡一道再给你看）、`explore`（偶尔看点你没提过的）、`use_evidence`、`compare_quotes`、`use_x_skills`。`[[buy.need]]`：`text`、`kind`、`category`、`max_price`、`quantity`、`ttl_hours`、`purpose`，只在第一次启动时加入。`[[buy.checkout_item]]`：授权允许买什么，不写就按上面的设置推出来。
+**[buy]**：`region`、`disclosure`（public / subscribers / private）、`budget`（每 30 天的上限）、`max_item_price`、`max_order_amount`、`likes`、`dislikes`、`price_max`、`default_price_max`、`info_price_max`、`attention_per_tick`、`attention_per_day`（真人默认 12）、`exact_words`、`max_quantity`（同一样东西一次最多买几件，默认 2；写在授权里，要得更多的需求当场拒绝）、`max_lead_days`（接单之后才做的东西，你最多愿意等几天，默认 14，最大 30：超过的不看也不买，因为你的钱要在托管方那里多等这些天）、`waiting_costs`（0.02，等一天，东西对你少值百分之几：一样好的两份里挑先到的，要等的那份出价低一点，v0.8）、`trade`、`browse`（注意力有空时，自己去找你可能喜欢的；个人默认开，做生意的默认关。个人关掉它，兴趣卡上会写明，卖家就把公开的东西也送上门来，由它挡一道再给你看）、`explore`（偶尔看点你没提过的）、`use_evidence`、`compare_quotes`、`use_x_skills`。`[[buy.need]]`：`text`、`kind`、`category`、`max_price`、`quantity`、`ttl_hours`、`purpose`、`within_days`（实物：几天之内要到，来不及的不买，v0.8），只在第一次启动时加入。`[[buy.checkout_item]]`：授权允许买什么，不写就按上面的设置推出来。
 
 **[buy.social]**：写了才交友，不写就谁也不找、谁也不答。`adult = true`（必须）、`seeking`（friends / activity-partner / professional / language-exchange）、`languages`、`about`、`tags`、`contact`（只在两边都点头之后加密交给对方）。
 
@@ -173,6 +188,7 @@ provider = "anthropic"        # 用 claude-sonnet-5-5；要换别的就再写一
 | ahead.jsonl | 快照之后发生的、不能随进程一起丢的每一步。写下来才生效，下一次快照后清空，只留一行，说明有过快照 |
 | library.jsonl | 付钱买来读的东西 |
 | trajectories.jsonl | 大模型的决策记录（开了 `record` 才有） |
+| services.json | 上一次看见每家银行、托管、承运时的身份（v0.8）。它不在的时候节点靠这个也能启动；它回来以后换了钥匙，签名对不上，就不认 |
 | local.json | 名字、DID、地址、进程号，不含秘密 |
 | lock | 正在使用这个目录的进程 |
 
@@ -248,6 +264,7 @@ curl -s -H "Authorization: Bearer $TOKEN" $LOCAL/local/need \
 | `POST /local/taste`、`/local/unblock` | 改口味、放回来 |
 | `POST /local/person`、`/local/invite`、`/local/join` | 交友：见或不见、拉黑，发邀请、用邀请；`{did, end: true}` 是和一个朋友不再来往 |
 | `POST /local/offer` | 卖方按模板再上一批：`{category}`。写上 `title`、`price`（可以再写 `description`、`pieces`；文章写 `content`），就是上架一样配置里没有的东西。`least` 是最低多少肯卖，不写就按 `price`，不还价；`for` 写一条求购的编号，做好了马上告诉那个人，他出不起 `price` 而你肯再低的，就给他一个只给他的价。返回的 `told`：true 告诉他了，null 他现在不在（之后会再试），false 没有告诉谁；`tooDear`：告诉他的价比他愿意出的高 |
+| `POST /local/ready` | 卖方：`{escrowId}`，在做的这一件做好了，现在就发货（v0.8） |
 
 ## 8. 本地网络
 
@@ -258,6 +275,7 @@ curl -s -H "Authorization: Bearer $TOKEN" $LOCAL/local/need \
 | `python -m agora.node.localnet --dir /tmp/agora-claude --claude` | 同样，而且由 Claude 替你读报价；要先把 API key 放进环境变量 `ANTHROPIC_API_KEY`。启动之前先问它一句，没有人回答就写明为什么，什么也不起。换一个模型用 `AGORA_LLM_MODEL`，走自己的网关用 `AGORA_LLM_BASE_URL` |
 | `python -m agora.node.localnet --dir /tmp/agora-100 --ticks 12 --agents 100` | 100 个进程 |
 | `python -m agora.node.localnet --dir /tmp/killed --ticks 20 --kill 15` | 边跑边 kill -9 |
+| `python -m agora.node.localnet --dir /tmp/spare --ticks 18 --spare --down escrow` | 银行、托管、承运各两家；跑到三分之一处 `kill -9` 第一个托管方，再过三分之一放回来。`--down` 也可以写 `bank` 或 `carrier`；不写 `--spare`，就看得到只有一家时会怎样 |
 
 目录必须是空的或不存在。里面有每个智能体的配置、`state/<name>/` 和 `logs/<name>.log`，跑完可以逐个翻看。钱从哪来：localnet 先给每个节点生成身份，再把每个委托人的 DID 和初始余额写进银行的配置。跑完打印每个智能体买卖了什么、余额变化、每一笔成交，并对账。
 
@@ -281,9 +299,11 @@ curl -s -H "Authorization: Bearer $TOKEN" $LOCAL/local/need \
 ## 9. 已知限制
 
 - **密钥明文存在本机文件里**，只靠文件权限保护；委托人的种子和智能体在同一个进程里。内核智能体拿到的只是签好的授权，但拿到节点进程或 `identity.json` 的人可以签任意授权。要去掉这一条，授权得在别处（比如手机上）签好再送进来。同样的原因，调低额度只影响之后签的授权，之前签的那份在到期（最多 30 天）之前仍然有效。
-- **银行、托管、物流是演示用的**：一家银行，余额是本地文件；没有真实的包裹，`confirm_delivery` / `confirm_return` 没接上扫描记录之前，承运方照单签字。
+- **银行、托管、物流是演示用的**：银行的余额是它自己机器上的一个文件；没有真实的包裹，`confirm_delivery` / `confirm_return` 没接上扫描记录之前，承运方照单签字。
 - **没有 NAT 穿透**：要让别人找到，需要一个连得到的地址或一个反向代理。
-- **磁盘坏了、换回旧备份**不在保护范围内：银行如果被换回昨天的快照，昨天之后的付款就不见了。银行和托管是单点。
+- **磁盘坏了、换回旧备份**不在保护范围内：银行如果被换回昨天的快照，昨天之后的付款就不见了。
+- **多写几家，只保住新的买卖**（v0.8）：一家停着的时候，存在它那里的钱取不出来，经它付过款的单子要等它回来才能接着办。钱不会丢，也不会付两次，但那几单会晚。几家银行之间不能转账，额度是均分的，不会因为一家停了就挪到另一家。
+- **「做好了」没有人核对**：到了报价里写的日子，节点就当做好了去发货；做不完，要在那之前取消这一单，钱退给买家。
 - **社交卡不是秘密**：上面没有姓名和联系方式，是给陌生人看的；有很多身份的人可以把它们逐张收集起来。
 - **重启会丢的**：正在进行的议价（没付款的，对方重新询价即可）、还没看的收件队列、X 技能学到的模型。
 - **目录锁和信号**只在 Linux 和 macOS 上有；Windows 没有测过。

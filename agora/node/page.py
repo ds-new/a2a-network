@@ -14,6 +14,7 @@ request but the one for the (empty) page itself needs the bearer token from the 
     POST /local/taste           {category, like: 0..1} or {category, avoid: true}; {category} alone takes back what was said
     POST /local/unblock         {did}
     POST /local/ready           {escrowId}: something that was made to order is ready, sooner than was promised: it is sent now
+    POST /local/cannot          {escrowId}: it cannot be made after all: its buyer has the money back
     POST /local/offer           {category, paid?}: make a batch now; {category, title, price, ...}: something that is not in the settings,
                                 {for: request}: for somebody who asked for it, who is told at once
 
@@ -65,7 +66,7 @@ class Page:
     def app(self) -> Starlette:
         post = {"need": self.need, "need/cancel": self.cancel_need, "react": self.react, "judge": self.judge,
                 "complain": self.complain, "person": self.person, "invite": self.invite, "join": self.join,
-                "taste": self.taste, "unblock": self.unblock, "offer": self.offer, "ready": self.ready}
+                "taste": self.taste, "unblock": self.unblock, "offer": self.offer, "ready": self.ready, "cannot": self.cannot}
         return Starlette(routes=[
             Route("/local/ui", self.page, methods=["GET"]),
             Route("/local/state", self._guarded(self.state, act=False), methods=["GET"]),
@@ -242,6 +243,13 @@ class Page:
             raise NoSuchThing("nothing is being made under that id")
         return {"escrowId": eid, "sent": (s._orders.get(eid) or {}).get("fulfil") is not None}
 
+    async def cannot(self, body: dict) -> dict:
+        from .runtime import sell_face  # noqa: PLC0415
+        s, eid = sell_face(self.node.agent), str(body.get("escrowId"))
+        if s is None or not await s.cannot_make(eid):
+            raise NoSuchThing("nothing is being made under that id")
+        return {"escrowId": eid, "moneyIsBack": eid not in s._orders}
+
     async def offer(self, body: dict) -> dict:
         from .runtime import _offer_brief, sell_face  # noqa: PLC0415
         s = sell_face(self.node.agent)
@@ -294,7 +302,7 @@ def _sale(s: MerchantAgent, eid: str, o: dict) -> dict:
     co = jws_decode_unverified(o["checkout"])[1]           # (our own quote)
     return {"title": co["lineItems"][0]["title"], "description": getattr(s.listings.get(o["sku"]), "description", ""), "quantity": o["qty"], "amount": co["total"]["amount"], "at": o["at"],
             "status": "notSent" if o["fulfil"] is None else "cameBack" if o.get("back") else "inEscrow" if eid in s.unsettled else "paidOut",
-            **({"readyAt": o["readyAt"], "escrowId": eid} if s.being_made(o) else {}),
+            **({"readyAt": o["readyAt"], "escrowId": eid} if s.being_made(o) and not o.get("off") else {}), **({"off": True} if o.get("off") else {}),
             **({"madeFor": s.asked_words[o["sku"]]} if o["sku"] in s.asked_words else {})}
 
 

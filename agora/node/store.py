@@ -699,6 +699,9 @@ def seller_catches_up(m, e: dict) -> None:
         m.order_taken(e["id"], e["order"])
     elif e["op"] == "order_undone":
         m.order_undone(e["id"])
+    elif e["op"] == "order_off":
+        if e["id"] in m._orders:
+            m.order_off(e["id"])
     elif e["op"] == "order_ready":
         if e["id"] in m._orders:
             m._orders[e["id"]]["readyAt"] = float(e["at"])
