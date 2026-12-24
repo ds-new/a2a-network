@@ -86,7 +86,21 @@ config error: input[0].category: 'raw:tea' is not an input of any capability
 
 **[services]**：`bank`、`escrows`、`logistics`、`labelers`、`reviewers`，都写 URL。买的驱动要 bank、logistics、至少一个 escrow；卖实物要 escrow 和 logistics；escrow 要 bank，要接实物的单还必须写 logistics：它只认写在这里的承运方，没写就只接信息商品。logistics 写上 escrows，就只给钱在这些托管方手里的单发货，并自己去登记交付。
 
-**[sell]**：`referral_bps`（300）、`regions`、`min_margin`（0.15）、`ttl_hours`（48）、`min_batch`（5）、`open_with_stock`（true）。只是偶尔有东西要卖的人（`mode = "human"`）可以只写品类，不写 `[[sell.product]]`：智能体不自己做货，只卖你在网页上自己上架的。`[[sell.capability]]`：`category`、`kind`、`unit_cost`、`base_price`、`inputs`、`input_price`、`min_quantity`、`trade`、`lead_days`、`paid_only`、`advises`。`[[sell.product]]`：上架用的模板：`category`、`title`、`description`、`tags`、`inventory`、`content` / `teaser`、`ttl_hours`。每个 capability 至少一份。
+**[sell]**：`referral_bps`（300）、`regions`、`min_margin`（0.15）、`ttl_hours`（48）、`min_batch`（5）、`open_with_stock`（true）。只是偶尔有东西要卖的人（`mode = "human"`）可以只写品类，不写 `[[sell.product]]`：智能体不自己做货，只卖你在网页上自己上架的。`[[sell.capability]]`：`category`、`kind`、`unit_cost`、`base_price`、`inputs`、`input_price`、`min_quantity`、`trade`、`lead_days`、`paid_only`、`advises`。`[[sell.product]]`：上架用的模板：`category`、`title`、`description`、`tags`、`inventory`、`content` / `teaser`、`ttl_hours`。每个 capability 至少一份（或者至少一条下面的 `[[sell.line]]`）。
+
+`[[sell.line]]`（v0.6）：**按需定制**。写清你能做的一类东西和几组选项，每组挑一个就是一件货：
+
+```toml
+[[sell.line]]
+category = "apparel"
+makes = "a winter jacket"                       # 这是什么
+choices = [["size M", "size L", "size XL"],     # 一组选项：每组里挑一个
+           ["with a hood", "stand-up collar, no hood"],
+           ["black", "signal orange"]]
+inventory = 6                                   # 一条求购最多做几件
+```
+
+别人广播的求购，你货架上没有一样是它要的，模型就去读这条求购，从这些选项里说出该做哪一条线、每组选哪一个；有一组说不出来，或者它说「这里做不了」，就不做。做出来的件数就是对方要的件数，描述里写明每一个选项，然后上门答复那条求购。写了 `[[sell.line]]` 的节点不再为这类求购「随便做一批碰运气」（测下来六批里只有一批对路）。要有 `[model]`（不能是 `looks_on`）；只对实物；每个品类每天最多做 6 批，谁来问都算在内（陌生人的求购不能让你无限地开工）。只写 `[[sell.line]]`、不写 `[[sell.product]]` 也可以：货架上什么都不摆，全部接单再做。
 
 **[buy]**：`region`、`disclosure`（public / subscribers / private）、`budget`（每 30 天的上限）、`max_item_price`、`max_order_amount`、`likes`、`dislikes`、`price_max`、`default_price_max`、`info_price_max`、`attention_per_tick`、`attention_per_day`（真人默认 12）、`exact_words`、`max_quantity`（同一样东西一次最多买几件，默认 2；写在授权里，要得更多的需求当场拒绝）、`trade`、`browse`（注意力有空时，自己去找你可能喜欢的；个人默认开，做生意的默认关。个人关掉它，兴趣卡上会写明，卖家就把公开的东西也送上门来，由它挡一道再给你看）、`explore`（偶尔看点你没提过的）、`use_evidence`、`compare_quotes`、`use_x_skills`。`[[buy.need]]`：`text`、`kind`、`category`、`max_price`、`quantity`、`ttl_hours`、`purpose`，只在第一次启动时加入。`[[buy.checkout_item]]`：授权允许买什么，不写就按上面的设置推出来。
 
@@ -118,7 +132,7 @@ provider = "anthropic"        # 用 claude-sonnet-5-5；要换别的就再写一
 | timeout_s | 60，Claude 120 | 一个问题最多等多久，重试几次都算在里面；`concurrency` 个位置都占着时，排队的时间不算 |
 | record | false | 把它看到什么、说了什么、后来怎样写进 `trajectories.jsonl` |
 | looks_on | false | 只旁观：照样问它、记下来，但照规则办。想先看看它靠不靠得住，用这个（要同时开 record） |
-| decides | false | 买不买、给你看什么也由它定（仍在代码允许的范围内）。问的次数约是只读的八倍，测下来没有更好 |
+| decides | false | 买不买、给你看什么、做什么货、找谁，也由它定（仍在代码允许的范围内）。问的次数是只读的几倍。v0.6 用 Opus 5.6 测过并修了它的接口（`docs/DESIGN-v0.6.md`），测下来不比只读好，默认仍是关 |
 
 问一次花多少：在实验的市场里，按字数估，一次提问约 500 个 token，回答不到 50 个，一个智能体一周问三四次。按 Sonnet 5.5 现在的[价格](https://platform.claude.com/docs/en/about-claude/pricing)（每百万 token 输入 2 美元、输出 10 美元），一次不到 0.002 美元；它回答之前想的那一段另算，`effort` 越高越多。
 

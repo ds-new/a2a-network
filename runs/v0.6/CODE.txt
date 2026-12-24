@@ -1,0 +1,80 @@
+The runs in this folder were made on 2026-12-24, on three states of the code. Claude Opus 5.6 answered through a queue (agora/sim/relay.py): who brought the
+answers, and what they were told, is in docs/reports/v0.6-worker.md. Every answer is in the answers.jsonl of its folder, with who gave it and under which prompt.
+
+  baseline      commit 7218b110ae99ec18cd7410cadca328b2f7d5ba35
+                agora/ fingerprint dd2148358bac75da48dd77ad4e21af86383161402ab5473084d750aad09e7827
+                v0.5 (3468ab1) and two things: a model that decides has read first, as a node's does (e20b2d1), and the queue's repairs
+  first-fixes   commit 379e121c7b1a695c2eacd1dd8e2e238411ab9801
+                agora/ fingerprint 973c110f6915d629b4587ddd5483fbb3c3a51114b46b3a2568f0893f4d1a44c9
+                the repairs as they were first made, with a check ("low-trust needs grounds") and a sentence in the buyer's prompt that were both taken out again
+                (docs/DESIGN-v0.6.md, 2.3 and 3.5). The tests of that state are not kept.
+  final         commit 3f383b1a44e6dfa6d005eb70b5fb0c390aa16ea9
+                agora/ fingerprint 452779d9e067b1646c817c0bfb90c12a2f3a12cd210602e1f78a3687b7d5cca1
+  fingerprint   find agora \( -name '*.py' -o -name '*.html' \) -not -path '*__pycache__*' | LC_ALL=C sort | xargs sha256sum | sha256sum
+
+After the final runs four lines were changed. Three do nothing: a comment in agora/agents/merchant.py and in agora/sim/world.py and a help text in agora/sim/run.py
+said that a batch made at a guess is what was asked for "one time in five"; measured, it is one in six. The fourth is the version number (agora/__init__.py, 0.6.0),
+which is in every agent's card.
+  this version  commit 7e9ec829a4235604338fe14e3848eae231fc5c3a
+                agora/ fingerprint c506b0d76e33101e82808dc22efaba960479939953df56056410486acbd86ce0
+On this version every run of final/ was made again from its record, by the commands below: each gives the same report and the same people.json, item by item, but
+for the times it took and the name of a file. The runs of baseline/ and first-fixes/ were made again in the same way at their commits, with this version's
+scripts/live_runs.py taken along, and give the same. (The people.json of the three baseline weeks were written by an earlier form of the script: they lack three
+entries for each maker that it writes now, and all they hold is the same.)
+
+How a run is made again without the model (OUT is a new folder):
+
+  final/words                           python scripts/live_runs.py words OUT --answers runs/v0.6/final/words/answers.jsonl --seeds 801 1801 2801 --cases 32 32 24
+  final/makes                           python scripts/live_runs.py makes OUT --answers runs/v0.6/final/makes/answers.jsonl
+  final/week-reads-to-order/seed27      python scripts/live_runs.py week OUT --answers runs/v0.6/final/week-reads-to-order/seed27/answers.jsonl --seed 27 --to-order
+  final/week-reads-to-order/seed28      python scripts/live_runs.py week OUT --answers runs/v0.6/final/week-reads-to-order/seed28/answers.jsonl --seed 28 --to-order
+  final/week-decides/seed27             python scripts/live_runs.py week OUT --answers runs/v0.6/final/week-decides/seed27/answers.jsonl --seed 27 --share 0.25 --decides
+  final/week-decides-to-order/seed28    python scripts/live_runs.py week OUT --answers runs/v0.6/final/week-decides-to-order/seed28/answers.jsonl --seed 28 --share 0.25 --decides --to-order
+  final/week-rules/seed28               python scripts/live_runs.py week OUT --no-model --seed 28
+
+  at commit 379e121 (git worktree add DIR 379e121; cp scripts/live_runs.py DIR/scripts/; cd DIR; RUNS is runs/v0.6 of this version):
+  first-fixes/week-decides/seed27       python scripts/live_runs.py week OUT --answers RUNS/first-fixes/week-decides/seed27/answers.jsonl --seed 27 --share 0.25 --decides
+
+  at commit 7218b11 (in the same way):
+  baseline/words                        python scripts/live_runs.py words OUT --answers RUNS/baseline/words/answers.jsonl
+  baseline/week-reads/seed27            python scripts/live_runs.py week OUT --answers RUNS/baseline/week-reads/seed27/answers.jsonl --seed 27
+  baseline/week-decides/seed27          python scripts/live_runs.py week OUT --answers RUNS/baseline/week-decides/seed27/answers.jsonl --seed 27 --share 0.25 --decides
+  baseline/week-rules/seed27            python scripts/live_runs.py week OUT --no-model --seed 27
+
+A run made again writes OUT/report/report.json and OUT/people.json (a test: words.json, makes.json). A question that is not in the record is turned away, and the
+run says how many were ("open"): nothing is asked of any model.
+
+final/makes was answered when the code was at first-fixes. The question, the cases and how they are scored are the same in the final code, and it is one of the
+runs that were made again on this version.
+
+With a model at the other end: add --port 8311, and let whoever has the model bring the answers (docs/reports/v0.6-worker.md). With a key, nothing of this is
+needed: AGORA_LLM_PROVIDER=anthropic AGORA_LLM_MODEL=claude-opus-5-6 python -m agora.sim.words --llm [--decides] [--makes], and python -m agora.sim.run --words --llm
+[--llm-decides] [--to-order]. These ask the API, one request for each question, and were not run here.
+
+A week with a model runs with 64 agents acting at once, so that their questions can be answered in batches; the others with 8, as in v0.5. The same seed gives a
+different week under each of the two.
+
+  to-order/                              ten seeds, a stand-in reads:  python -m agora.sim.run --words --stand-in 0.005 0.005 0.024 --seed <27..36> --out <folder>  and, by folder:
+    words                                (nothing else)      the same as runs/v0.5/words/reads, item by item (seed 27 was compared)
+    to-order                             --to-order
+    to-order-at-a-guess-too              --to-order --at-a-guess-too
+    words-needs-keep-their-worth         --needs-keep-their-worth
+    to-order-needs-keep-their-worth      --to-order --needs-keep-their-worth
+
+  to-order-64-at-once/                   the first two of them with 64 agents acting at once, on this version:
+    words                                python scripts/live_runs.py week OUT --no-model --stand-in 0.005 0.005 0.024 --seed <27..36>
+    to-order                             the same with --to-order
+
+Whoever uses neither a model nor --to-order gets what v0.5 gave: python -m agora.sim.run --agents 100 --seed 28 gives the report of runs/v0.5/full/seed28, item by
+item, but for wall_seconds, three new entries in config, and lists that v0.5's record cut short. This was checked on this version, with its new version number.
+
+Seeds. 27 is the seed of v0.5's week with a model, and of every week here that is compared with it. 28 had not been used for a week with a model before the final
+runs; what a stand-in makes of it in the ten-seed comparison had been seen. The cases of the reading test with seeds 801, 1801, 2801 and of the made-to-order test
+with seeds 901, 2901 had not been used before the runs that are here.
+
+final/week-reads-to-order/seed27/answers.jsonl began as a copy of baseline/week-reads/seed27/answers.jsonl: six of those 218 answers were used again, the rest is
+just there. Trajectories (*.jsonl.gz) hold every question, what the model said, what the code made of it and what came of it.
+
+Tests on this version: the whole suite (1,052 tests) on Python 3.11, 3.12 and 3.13; ruff.
+
+Tables: python scripts/results_v06.py runs/v0.6

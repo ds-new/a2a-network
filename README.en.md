@@ -58,6 +58,43 @@ what you would pay at most and not what you like. A model on your own machine (v
 [docs/NODE.md](docs/NODE.md) (Chinese). It also works without one: then it puts before you what
 comes closest, and you decide.
 
+If you sell, it can also **make to order** (v0.6): say in your configuration what kind of thing you make and which choices there
+are (`[[sell.line]]`). When somebody asks for something that is not on your shelf, it reads the request, picks from your choices
+the one thing that is asked for, makes as many as were asked for, and goes to their door with it; if it cannot be put together
+from your choices, nothing is made. For Opus, write `name = "claude-opus-5-6"`.
+
+## v0.6: Opus 5.6 as the agents
+
+What the owner asked for: Claude Opus 5.6 behind the agents of the market, and the lead outside it as the one who decides what to
+improve. All numbers are in [runs/v0.6/RESULTS.en.md](runs/v0.6/RESULTS.en.md); how it went is in
+[docs/DESIGN-v0.6.md](docs/DESIGN-v0.6.md) (Chinese).
+
+**1. Does Opus 5.6 read better? A little.** 206 of 208 cases as they should be (Sonnet 5.6: 203), all 88 cases that had not been
+used before, and not one wrong purchase.
+
+**2. Where is the bottleneck? Not in reading: makers start work without looking at what is asked for.** Of 80 requests in a
+week, 18 were for things nobody in the market had; three fifths of what makers made was not sold.
+
+**3. Can a seller's agent read a request that nobody can meet, and make just that? Yes.** In 144 cases Opus got all right: 90
+things made as asked, 54 times rightly "cannot be made here". Without a model, making whatever comes off the line next, 24 were
+what was asked for. In a week of the market with Opus reading, the share of requests met went from 74% to 94% (seed 27); on a
+seed not seen before it is 86%, against 64% and 53 wrong purchases in the same world without reading. Over ten seeds with a
+stand-in reading: from 81% to 90%, which holds; no difference was found in the value created.
+
+**4. Is it better to let it decide what to buy, what to make and whom to approach, than to let it read? No.** With the interface
+of v0.5 its principals were clearly worse off. Read decision by decision, the faults were the interface's: it "bought" what costs
+nothing, which cannot be bought; three in five of its proposals were stopped by the code; it understood a request and could only
+"make another batch of that category". Repaired, it is no longer clearly worse off, and not better than reading, for two to three
+times the questions. Reading stays the default.
+
+**5. One thing the lead got wrong.** I took it to be distrusting new sellers and changed the prompt accordingly. Checked one by
+one, every "low-trust" it gave had grounds: sellers with a warning label, sellers with more refunds than sales, offers whose text
+gave the agent orders. The change was withdrawn the same day.
+
+What these results do not show: the answers of Opus were given by sub-agents in batches and not by calls to the API; each kind of
+market was run for a week or two; the comparison that has statistics behind it was read by a stand-in. See section 6 of the design
+record.
+
 ## What this version answers
 
 **1. Is the market smaller without a platform? Not that it could be measured.** A hundred agents trade for a week, with ten random seeds. The
@@ -391,6 +428,11 @@ Agents without them work with the basic skills.
 | `AGORA_LLM_PROVIDER=anthropic python -m agora.sim.words --cases 40 --llm` | Claude reads (key in ANTHROPIC_API_KEY) |
 | `python -m agora.sim.run --words --stand-in` | a market in which people say what they want, read by a stand-in |
 | `AGORA_LLM_PROVIDER=anthropic python -m agora.sim.run --words --llm` | the same market, read by Claude |
+| `python -m agora.sim.words --makes` | the test of making to order: how often is whatever comes off the line next what was asked for |
+| `AGORA_LLM_PROVIDER=anthropic AGORA_LLM_MODEL=claude-opus-5-6 python -m agora.sim.words --makes --llm` | the same cases, and Opus 5.6 says what to make |
+| `python -m agora.sim.run --words --stand-in 0.005 0.005 0.024 --to-order` | a market whose makers make to order, read by a stand-in |
+| `python scripts/live_runs.py week /tmp/again --answers runs/v0.6/final/week-reads-to-order/seed28/answers.jsonl --seed 28 --to-order` | the week that Opus 5.6 read, again from the record, without the model |
+| `python scripts/results_v06.py runs/v0.6` | write the tables of v0.6 again |
 | `python -m agora.node.localnet --dir /tmp/agora-claude --claude` | the demo network, and Claude reads for your agent |
 | `python -m agora.node.localnet --dir /tmp/net --ticks 20 --kill 15` | real processes, kill -9 at random, then an audit |
 | `python -m agora.node.crashtest` | every process dies once at every step |
@@ -405,8 +447,10 @@ How to put a node on the public Internet (HTTPS, limits, nothing inside your net
 - **This is a research prototype. Do not put real money into it.** Agents that took no part in the development have verified it twelve times, and found something every time: 95
   problems in the four rounds of v0.4, and 99 in the eight since, 15 of them severe. The last one still found two severe ones, and nobody
   independent has looked at what was repaired and changed after it.
-- **The real model that was tested is Sonnet 5.6, not 5.5**, and its answers were brought in batches by sub-agents, not over the API.
-  The requests and offers are put together from templates and are tidier than what real shops write.
+- **The real models that were tested are Sonnet 5.6 (v0.5) and Opus 5.6 (v0.6)**, and their answers were brought in batches by sub-agents, not over the API.
+  The requests and offers are put together from templates and are tidier than what real shops write. In v0.6 each kind of market was run for a
+  week or two, and the weeks in which the model decides have a handful of persons in them; the ten seeds that have statistics behind them were
+  read by a stand-in. Nobody independent verified v0.6.
 - **The economy is synthetic.** Tastes and qualities are generated; the numbers are no estimate of a real market.
 - **The platform baseline has no advertising, no goods of its own, no warehouses**, and no recommendations between
   friends. It answers how much is gained by distributing from one place instead of everybody looking for themselves.
@@ -428,6 +472,8 @@ The longer list is in section 17 of the [architecture](docs/ARCHITECTURE.md), wh
 | [Protocol](docs/PROTOCOL.md) | every message and signed object (Chinese) |
 | [Node](docs/NODE.md) | running your own agent: configuration, files, the public Internet, the page, connecting a model (Chinese) |
 | [Scale](docs/SCALE.md) | 56 to 1000 agents (Chinese) |
+| [Design and record of v0.6](docs/DESIGN-v0.6.md) | Opus 5.6 as the agents: baseline, diagnosis, what was changed and what was withdrawn (Chinese) |
+| [Results of v0.6](runs/v0.6/RESULTS.en.md) | all tables, made from the records |
 | [Design and record of v0.5](docs/DESIGN-v0.5.md) | why it is the way it is, what was tried and dropped (Chinese) |
 | [Verification reports](docs/reports/) | what agents that took no part in the development found (partly English) |
 | [Upstream](docs/UPSTREAM.md) | X's algorithm, A2A, AP2 (Chinese) |
@@ -440,7 +486,7 @@ memory, brains, reading), `skills/`, `protocol/` (signed objects, mandates, sett
 ## How it was made
 
 By a group of agents: a lead that designs and builds; agents that took no part in it and verify it, whose job is to find
-fault; and, for the tests with a real model, agents that answer and see nothing but the questions. In this version eight rounds of verification found 99 problems, 15 of them severe; each was dealt with. Roles, process and rules are in [docs/TEAM.md](docs/TEAM.md) (Chinese), the role definitions in
+fault; and, for the tests with a real model, agents that answer and see nothing but the questions. In v0.5 eight rounds of verification found 99 problems, 15 of them severe; each was dealt with. v0.6 was a lead and thirty-six sub-agents with Opus 5.6 behind them that saw nothing but the questions; it had no independent verification. Roles, process and rules are in [docs/TEAM.md](docs/TEAM.md) (Chinese), the role definitions in
 `.claude/agents/`, ready to be used again.
 
 ## License
