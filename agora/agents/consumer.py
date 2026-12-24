@@ -192,6 +192,7 @@ class ConsumerAgent(AgoraAgent):
         self.first_seen: dict[str, str] = {}      # offer id -> how it first came to the agent's attention
         self.memory = Memory()
         self.queue: list[Candidate] = []
+        self.as_before = False                    # (to compare with: what v0.8 has taught it about its means, and about requests that get stuck, is left out)
         self._last_word: dict[tuple[str, str], float] = {}      # (need, offer) -> how far its seller came down, where that was not far enough
         self.max_queue = 400                      # undecided items kept between two ticks
         self.inbox: deque[Received] = deque(maxlen=300)    # what was received lately (read by the x_for_you skill)
@@ -330,11 +331,11 @@ class ConsumerAgent(AgoraAgent):
     def within_means(self, need) -> bool:
         """Could it be paid for, if it was found? What nobody can pay for is not looked for, and nobody is asked to make it. (What there is to read may
         cost nothing.) As with a price that is too high: what costs two and a half times as much is not worth bargaining about."""
-        return need.kind == INFORMATION or 2.5 * self.can_pay() >= need.max_price * need.quantity
+        return self.as_before or need.kind == INFORMATION or 2.5 * self.can_pay() >= need.max_price * need.quantity
 
     def affordable(self, offer: dict, quantity: int = 1) -> bool:
         """Is it worth asking for a price, by what may still be paid? (A seller comes down by a third at the most, as a rule.)"""
-        return offer["price"]["amount"] * quantity <= 1.5 * self.can_pay()
+        return self.as_before or offer["price"]["amount"] * quantity <= 1.5 * self.can_pay()
 
     def waits_for_money(self, it: Candidate, needs: list) -> bool:
         """It would meet a request, and there is no money for it now. It is kept until there is, and nobody is told no."""
@@ -362,7 +363,7 @@ class ConsumerAgent(AgoraAgent):
         """Through which escrows an order of this amount can be paid now, the one its principal would rather have first: that are there, and so is the bank they
         have their account at, and we may pay as much from there. If there is none, those with which something can be paid."""
         up = [e for e in self.there(self.escrows.values()) if self._bank_for(e.did) not in self.silent] or self.there(self.escrows.values())
-        left = {e.did: self.left_at(self._bank_for(e.did)) for e in up}
+        left = {e.did: amount if self.as_before else self.left_at(self._bank_for(e.did)) for e in up}
         return [d for d, x in left.items() if x >= amount - 0.005] or [d for d, x in sorted(left.items(), key=lambda kv: -kv[1]) if x >= 0.01][:1]
 
     def card_skills(self):
@@ -890,7 +891,7 @@ class ConsumerAgent(AgoraAgent):
 
     async def publish_intent(self, need) -> str:
         token = make_intent(self.key, consumer_url=self.rpc_url, text=need.text, kind=need.kind,
-                            category=need.category, max_price=max(0.01, min(need.max_price, self.can_pay() / need.quantity)), quantity=need.quantity,
+                            category=need.category, max_price=need.max_price if self.as_before else max(0.01, min(need.max_price, self.can_pay() / need.quantity)), quantity=need.quantity,
                             region=self.profile.region, trade=need.purpose == "input" or self.profile.trade,
                             needed_by=need.by if need.kind == PHYSICAL else None)
         need.intent_token = token
@@ -904,7 +905,7 @@ class ConsumerAgent(AgoraAgent):
         """Does anybody still hear that this is looked for? What is broadcast is good for a day: who has found it leaves nothing behind that goes on calling for
         it. So what is looked for for longer than that has to be broadcast again. (Until v0.8 it was broadcast once: a request that was to be open for two weeks
         was heard of on the first day, and by nobody after that.)"""
-        return need.intent_token is not None and jws_decode_unverified(need.intent_token)[1]["expiresAt"] > clock.now()
+        return need.intent_token is not None and (self.as_before or jws_decode_unverified(need.intent_token)[1]["expiresAt"] > clock.now())
 
     async def intent_from_text(self, text: str) -> str:
         """Free text from the principal ("300元以内的咖啡豆") -> a need, pursued at the next tick."""
@@ -1088,7 +1089,7 @@ class ConsumerAgent(AgoraAgent):
         else:
             outcome = await self.buy(it, most(it), need.quantity, need=need)
         for oid in d.args.get("then", []):        # nobody asked has it any more, or for what it may cost: on to the next best, today and not tomorrow
-            if outcome["status"] not in ("rejected", "walked"):
+            if outcome["status"] not in ("rejected", "walked") or self.as_before and outcome["status"] == "walked":
                 break
             if (nxt := by_id.get(oid)) is not None and not self.done_with(nxt.offer, need) and self.memory.may_ask(oid):
                 it, outcome = nxt, await self.buy(nxt, most(nxt), need.quantity, need=need)
@@ -1119,7 +1120,7 @@ class ConsumerAgent(AgoraAgent):
     def _no_agreement(self, c: Candidate, need, neg: dict) -> None:
         """Bargained for in vain: that offer does not stand in the way of others any more (see ``Memory.came_to_nothing``)."""
         out = neg.get("outcome") or {}
-        if need is not None and (out.get("status") == "walked" and out.get("reason") == "price" or out.get("status") == "skipped"):
+        if need is not None and not self.as_before and (out.get("status") == "walked" and out.get("reason") == "price" or out.get("status") == "skipped"):
             self.memory.came_to_nothing(need.need_id, c.offer_id, asks=out["lastQuote"] / self.after_the_wait(c.offer) if out.get("lastQuote") else None)
             if out.get("lastQuote"):
                 self._last_word[need.need_id, c.offer_id] = float(out["lastQuote"])
@@ -1133,7 +1134,7 @@ class ConsumerAgent(AgoraAgent):
                 (o.get("ctx") or {}).get("need") == need_id and not o.get("returning")
                 for o in self.open_orders.values()):
             need.status = "open"
-            if need.deadline is not None and (need.by is None or need.by > clock.now()):
+            if need.deadline is not None and (need.by is None or need.by > clock.now()) and not self.as_before:
                 # (while it was waited for, nobody was looking: what comes to nothing after a week leaves a day to look for another. Until v0.8 the request had run
                 # out by then, and whoever got a fake and sent it back had neither the thing nor anybody who went on looking for it)
                 need.deadline = max(need.deadline, clock.now() + 86400.0)
@@ -1708,7 +1709,7 @@ class ConsumerAgent(AgoraAgent):
         if list_price > 2.5 * reservation:
             return stop("skipped")
         ways = self._ways_to_pay(min(list_price, reservation) * quantity)
-        purse = min((self.left_at(self._bank_for(e)) for e in ways), default=0.0) / quantity
+        purse = math.inf if self.as_before else min((self.left_at(self._bank_for(e)) for e in ways), default=0.0) / quantity
         if purse < 0.01 or list_price > 2.5 * purse:       # what cannot be paid is not asked for: it would cost a seller its time, and end at the bank
             self.metrics.inc("cannot_pay")
             return stop("cannot_pay", left=self.can_pay())

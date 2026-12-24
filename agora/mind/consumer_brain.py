@@ -77,7 +77,7 @@ class ConsumerRuleBrain:
         """Does it meet the need? Free reading that the principal has seen already does not: it is no news to them. Nor does what has just been tried for it,
         and came to nothing."""
         return need_fit(agent, it, need) >= self.need_fit_min and self._is_new(agent, it) and not agent.memory.of_no_use(need, it.offer_id) \
-            and agent.memory.may_ask(it.offer_id)
+            and (agent.as_before or agent.memory.may_ask(it.offer_id))
 
     @staticmethod
     def _is_new(agent, it) -> bool:
@@ -163,7 +163,7 @@ class ConsumerRuleBrain:
             if why is None and it.offer.get("trade") and not prof.trade and fits[it.offer_id][1] < self.need_fit_min:
                 why = "off-topic"   # a production input nobody here asked for
             if why:
-                if why != "off-topic" and fits[it.offer_id][1] >= self.need_fit_min:
+                if why != "off-topic" and fits[it.offer_id][1] >= self.need_fit_min and not agent.as_before:
                     agent.memory.came_to_nothing(fits[it.offer_id][0].need_id, it.offer_id)          # (so that it is looked for elsewhere)
                 if it.offer_id not in agent.memory.decided:
                     decisions.append(Decision("reject", it.offer_id, {"reasons": [why]}, reason=EXPLAIN[why]))

@@ -230,6 +230,8 @@ class SimConfig:
     banks: int = 1                # everybody has an account at each, with an equal part of their money; the escrows keep theirs at one each, in turn
     carriers: int = 1
     down: tuple = ()              # who is away, and when: (name, from which hour, until which hour)
+    as_before: str = ""           # "makers": they do as they did before v0.8 (nothing on show, batches for the shelf, what is sold out stays on offer); "all": and so do
+                                  # those who buy (they do not know what they may still spend, broadcast a request once, and bargain over the same thing again)
     failover: bool = True         # who does not answer is passed over for another (False: whoever comes first on the list is waited for, as before v0.8)
     needs_are_needs: bool = False  # ... and what somebody asked for is worth to them, when it comes, what it was worth when they asked. (Else, as with everything: less,
     #                                if they have bought something else of that category in the meantime. Which of the two is true of people, no simulation knows:
@@ -656,7 +658,7 @@ class World:
         face.make_listing = self._factory(face)
         face.on_publish = self._register_truth
         face.private_prices = self.cfg.private_prices and self.cfg.news_only
-        face.shows, face.says_what_is_gone = self.cfg.shows, self.cfg.says_gone
+        face.shows, face.says_what_is_gone = (0, False) if self.cfg.as_before else (self.cfg.shows, self.cfg.says_gone)
         face.keeps_a_shelf, face.by_the_piece, face.shelf_days = self.cfg.shelf != "none", self.cfg.shelf == "pieces", self.cfg.shelf_days
         if self.cfg.words:
             face.on_propose = lambda did, offer, request: self.worded.note_answer(self, face, did, offer, request)
@@ -926,6 +928,8 @@ class World:
             persons.append(c)
         self.consumers = persons
         self.buy_faces = persons + self.buy_faces + [n.buyer for n in self.labs]
+        for face in self.buy_faces if cfg.as_before == "all" else ():
+            face.as_before = True
         for face in (*self.buy_faces, *self.sellers) if not cfg.failover else ():
             face.there = list                      # type: ignore[method-assign]
             face._another_way = lambda: False      # type: ignore[attr-defined]

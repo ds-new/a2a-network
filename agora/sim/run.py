@@ -257,7 +257,9 @@ def main() -> int:
                                                                       "ordered again and again (0: it fills its shelf with whatever comes next, as before v0.8)")
     ap.add_argument("--shelf", choices=("pieces", "batches", "none"), default="pieces", help="what a maker to order keeps on its shelf: one each of several things, batches of one thing, nothing")
     ap.add_argument("--shelf-days", type=float, default=7.0, help="... and how long that is to last, at the rate at which things were taken from it lately")
-    ap.add_argument("--as-before", action="store_true", help="the makers do as they did before v0.8 (--shows 0, and what is sold out stays on offer), in the economy as it is now")
+    ap.add_argument("--as-before", choices=("all", "makers"), nargs="?", const="all", default="",
+                    help="as before v0.8, in the economy as it is now: makers show nothing that they could make, and what is sold out stays on offer; and (all) buyers do not know what they "
+                         "may still spend, broadcast a request once, and bargain over the same thing again")
     ap.add_argument("--banks", type=int, default=1, help="with an account at each for everybody, and an equal part of their money")
     ap.add_argument("--carriers", type=int, default=1)
     ap.add_argument("--down", action="append", default=[], metavar="NAME:FROM-TO", help="a service that is away from that hour to that: escrow-a:168-216, bank:168-216, swiftship:168-216")
@@ -329,7 +331,7 @@ def main() -> int:
                   stand_in=None if args.stand_in is None else dict(zip(("takes_wrong", "overlooks", "asks"), args.stand_in)), trajectories=args.trajectories,
                   to_order=args.to_order, on_the_spot=args.at_a_guess_too, needs_are_needs=args.needs_keep_their_worth, say_why=args.say_why,
                   lead_days=args.lead_days, one_off=args.one_off, hurry=args.hurry, waiting=args.waiting,
-                  shelf=args.shelf, shelf_days=args.shelf_days, shows=0 if args.as_before else args.shows, says_gone=not args.as_before, banks=args.banks, carriers=args.carriers, failover=not args.no_failover,
+                  shelf=args.shelf, shelf_days=args.shelf_days, shows=args.shows, as_before=args.as_before, banks=args.banks, carriers=args.carriers, failover=not args.no_failover,
                   down=tuple((name, *map(float, when.split("-"))) for name, when in (x.rsplit(":", 1) for x in args.down)),
                   producer_learning=not args.no_producer_learning, seller_push=not args.no_seller_push, news_only=not args.old_doors, private_prices=not args.no_private_prices, publish=not args.no_publishing,
                   buyer_pull=not args.no_buyer_pull, evidence=not args.no_evidence,
