@@ -80,7 +80,7 @@ class Memory:
         self.sent_back: dict[str, list[float]] = {}      # what went back (see shelf_mark) -> when, each time. And under "off:<producer>": when it had called off orders
         self.untried: dict[str, list[list[float]]] = {}  # a seller -> what this principal has of its goods, and has not had for long: [when it came, what it cost]
         self.no_at_once: dict[str, list[float]] = {}     # a seller -> when it last took back what it had agreed to, in that same moment (the last five times)
-        self.lost_to: dict[str, float] = {}      # a seller -> how much time went by, in pieces of less than an hour, until it called off what had been paid for
+        self.lost_to: dict[str, float] = {}      # a seller ("text:" and it, for what is to be read) -> how much time went by, in pieces of less than an hour, until it called off what was paid
         # a need -> how often what was paid for it did not come and an hour had been lost; what was lost since the last time; when that was; and who had such things on offer
         # already when it happened first (but not whoever it was)
         self.let_down: dict[str, list] = {}
@@ -116,7 +116,8 @@ class Memory:
         and the money for it, for weeks, two days at a time. (That is what it costs: time. A shop of single pieces that has sold one to somebody who was quicker says so in the
         same second, and the next best is bought: that says nothing about the shop, and who came second three days running was not to buy there for weeks. Only whoever does
         it five times in a day is not asked again on that day. The eighteenth verification. And an hour is an hour in however many pieces, here as for the request.)"""
-        self.lost_to[producer] = lost = self.lost_to.pop(producer, 0.0) + max(0.0, lost_s)
+        mark = producer if goods else f"text:{producer}"
+        self.lost_to[mark] = lost = self.lost_to.pop(mark, 0.0) + max(0.0, lost_s)
         while len(self.lost_to) > 1_000:
             del self.lost_to[next(iter(self.lost_to))]
         if lost < 3600.0:
@@ -124,17 +125,18 @@ class Memory:
             while len(self.no_at_once) > 1_000:
                 del self.no_at_once[next(iter(self.no_at_once))]
             return
-        del self.lost_to[producer]
+        del self.lost_to[mark]
         c = self.producers[producer]
         c["called_off"] += 1
         c["goods_off"] += goods
         if c["called_off"] >= 2:
             self._not_again(f"off:{producer}", at)
 
-    def delivered(self, producer: str) -> None:
-        """Something of theirs has come and was kept: what they called off before that is forgotten."""
+    def delivered(self, producer: str, goods: bool = True) -> None:
+        """Something of theirs has come and was kept: what they called off before that is forgotten. (A text for a cent does not make good what was lost waiting for a coat.)"""
         self.producers[producer].update(called_off=0, goods_off=0)
-        self.lost_to.pop(producer, None)
+        for mark in (f"text:{producer}", *[producer] * goods):
+            self.lost_to.pop(mark, None)
         self.sent_back.pop(f"off:{producer}", None)
 
     def kept_of(self, producer: str, after_s: float) -> tuple[float, float]:

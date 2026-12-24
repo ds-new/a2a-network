@@ -64,7 +64,7 @@ from ..protocol.schema import (
     verify_checkout,
 )
 from ..protocol.store import label_topic
-from .base import AgoraAgent, Refused, reply
+from .base import AgoraAgent, Refused, _host, reply
 
 log = logging.getLogger("agora.escrow")
 
@@ -346,9 +346,11 @@ class EscrowAgent(AgoraAgent):
         self._read_until = self._read_at = 0.0  # the bank's statement: up to when, and when it was read last
         self.absence_s = 12 * 3600.0       # away for longer than this (switched off, asleep), it could not be told anything ...
         self._there = [[clock.now(), clock.now()]]     # ... and this is when it could: from, to
-        self.quiet_s = math.inf            # if nobody has said anything to it for longer than this, then because nobody could reach it (a node, in a network that is alive: a minute) ...
-        self._heard = clock.now()                      # ... when somebody has last ...
+        self.quiet_s = math.inf            # after so long without a word from anybody it may be that nobody could reach it (a node: a minute) ...
+        self._heard = clock.now()                      # ... when somebody has last said something to it ...
         self._quiet: list[list[float]] = []            # ... and when it was as quiet as that: from, to
+        self._alive = clock.now()                      # when somebody has last said something to it, or has answered it ...
+        self._cut: list[list[float]] = []              # ... and when neither was so for as long as that: it was not running, or cut off from everybody
         self.hears_out_s = 3600.0          # so long after that nobody has run out of time
         self.handlers.update({"agora.escrow.open": self.on_open, "agora.escrow.fund": self.on_fund, "agora.escrow.terms": self.on_terms,
                               "agora.escrow.status": self.on_status, "agora.escrow.release": self.on_release,
@@ -630,6 +632,8 @@ class EscrowAgent(AgoraAgent):
         Every step of this round waits for somebody, and meanwhile others deal with the same orders. So each is looked at
         again when its turn comes; what was true when the round began does not count."""
         self.notice_absence()
+        if clock.now() - self._alive > 0.5 * self.quiet_s and self.its_turn("knock", most=0.25 * self.quiet_s):
+            await self._knock()
         self.housekeeping()
         for eid in [e for e, c in self.contracts.items() if c["status"] == "settling"]:
             c = self.contracts.get(eid)
@@ -855,7 +859,22 @@ class EscrowAgent(AgoraAgent):
         if now - self._heard > self.quiet_s:
             self._quiet = [*self._quiet[-99:], [self._heard, now]]
         self._heard = now
+        self._in_touch()
         return await super().execute(ctx, handle)
+
+    def _in_touch(self) -> None:
+        now = clock.now()
+        if now - self._alive > self.quiet_s:
+            self._cut = [*self._cut[-99:], [self._alive, now]]
+        self._alive = now
+
+    async def _knock(self) -> None:
+        """Nobody has said anything for half a minute. In a small network that is so for hours, and means nothing; or this escrow is cut off, and then nobody answers it either.
+        (Somebody on another machine, if it knows one: what runs on the same answers when the line is down, too.)"""
+        here, peers = _host(self.base_url), list(self.peers.values())
+        some = [p for p in peers if _host(p.base_url) != here][:4] or peers[:4]
+        if any(await asyncio.gather(*(self.is_there(p) for p in some))):
+            self._in_touch()
 
     def notice_absence(self) -> None:
         """At every tick, and when a node starts: has this escrow been away?"""
@@ -870,17 +889,17 @@ class EscrowAgent(AgoraAgent):
         of repairs is to send away the money of a buyer who has been knocking all the time.) With an escrow that is hardly
         ever there it is over two weeks later all the same: nobody's money waits for ever.
 
-        And if the last hours of that time were hours in which nobody could reach it, there is one more hour from when somebody could. (Else whoever asks first when it is
-        back has the money, and somebody who has said no in time, to an escrow that was not there, has lost: the seventeenth verification, and the eighteenth.) If it was here
-        and nobody said anything to it, that may be because nobody could, or because nobody had anything to say, as in every small network: that is worth one such hour, and
-        not another one after it for ever (the nineteenth)."""
+        And if the last hours of that time were hours in which it was not running, or cut off, there is one more hour from when it was back, as often as that happens. (Else
+        whoever asks first when it is back has the money, and somebody who has said no in time, to an escrow that was not there, has lost: the seventeenth verification, and the
+        eighteenth.) If it was here, and others answered it, and nobody said anything to it, that may still be because nobody could (its address leads nowhere any more),
+        but as a rule because nobody had anything to say: that is worth one such hour, and not another one after it for two weeks (the nineteenth, and the twentieth)."""
         now, latest = clock.now(), since + for_s + 14 * 86400.0
         there = sum(max(0.0, b - max(a, since)) for a, b in self._there) + now - max(since, self._there[-1][1])
         missing = min(for_s, self.absence_s) - there
         due = max(since + for_s, min(now + missing, latest) if missing > 0 else 0.0)
-        for a, b in zip(self._there, self._there[1:]):
-            if since < b[0] and a[1] < due < b[0] + self.hears_out_s:
-                due = min(b[0] + self.hears_out_s, latest)
+        for gone, back in sorted([(a[1], b[0]) for a, b in zip(self._there, self._there[1:])] + [(a, b) for a, b in self._cut]) if self._cut or len(self._there) > 1 else ():
+            if since < back and gone < due < back + self.hears_out_s:
+                due = min(back + self.hears_out_s, latest)
         return max([due, *(min(back + self.hears_out_s, latest) for gone, back in self._quiet if since < back and gone < due)])
 
     def _reclaimable_at(self, c: dict) -> float:
@@ -1089,8 +1108,11 @@ class EscrowAgent(AgoraAgent):
 
     def _says_why(self, eid: str, instr: dict) -> None:
         """(Until it is settled, the last word counts: a person can press the wrong button.)"""
-        if (why := instr.get("reason")) in (NOT_AS_DESCRIBED, NOT_WANTED) and why != self.contracts[eid].get("said"):
-            self._change(eid, said=why, said_at=instr["at"])
+        if (why := instr.get("reason")) in (NOT_AS_DESCRIBED, NOT_WANTED):
+            if why != self.contracts[eid].get("said"):
+                self._change(eid, said=why, said_at=instr["at"])
+            else:
+                self.contracts[eid]["said_at"] = instr["at"]       # (said again, every ten minutes: nothing to write down)
 
     async def on_cancel(self, ctx, data, handle):
         """The seller calls an order off before it is settled (sold out, cannot ship): the payer gets
@@ -1369,9 +1391,11 @@ class LogisticsAgent(AgoraAgent):
         parcel = self.shipped.get(h)
         if parcel is None or parcel.get("never"):
             raise ProtocolError("this carrier did not deliver that order")
-        if order.get("reason") in (NOT_AS_DESCRIBED, NOT_WANTED) and order["reason"] != self._why(parcel) and not parcel.get("toldBack"):
-            self.note("parcel", {"hash": h, "set": {"order": data["order"]}})       # (for the escrow, which believes the buyer's signature and not ours)
-            parcel["order"] = data["order"]
+        if order.get("reason") in (NOT_AS_DESCRIBED, NOT_WANTED) and order["reason"] != self._why(parcel) and not parcel.get("toldBack") \
+                and len(data["order"]) <= 2 * len(order["checkout"]) + 2_000 and parcel.get("orders", 0) < 10:       # (nothing else in it, and not for ever: it is written down)
+            said = {"order": data["order"], "orders": parcel.get("orders", 0) + 1}
+            self.note("parcel", {"hash": h, "set": said})       # (for the escrow, which believes the buyer's signature and not ours)
+            parcel.update(said)
         if parcel["returned"] is None:
             if not self._is_back(order["checkout"]):
                 if not parcel.get("expects"):

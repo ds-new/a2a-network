@@ -1241,7 +1241,7 @@ class ConsumerAgent(AgoraAgent):
         n, _, _, there = self.memory.let_down.get(need.need_id, (0, 0.0, 0.0, ()))
         kept = sum(self.memory.kept_of(producer, self.trial_s)) if need.kind == PHYSICAL else (self.memory.producers.get(producer) or {}).get("bought_ok")
         return n == 0 or n == 1 and producer in there or bool(kept) \
-            or self.store.merchant_stats(producer)["gmv"] >= max(1.0, need.max_price * need.quantity) * 3 ** (n - 1)
+            or self.store.merchant_stats(producer)["gmv"] >= max(1.0, need.max_price * need.quantity) * 3 ** min(n - 1, 20)
 
     def _came_to_nothing(self, c: Candidate, need, out: dict) -> None:
         """It was to be bought, and nothing came of it, for whatever reason: that offer does not stand in the way of others any more (see ``Memory.came_to_nothing``).
@@ -2012,7 +2012,7 @@ class ConsumerAgent(AgoraAgent):
         if status == "completed":
             seller["bought_ok"] += 1
             if offer["kind"] == PHYSICAL or not seller["goods_off"]:           # (a text for a cent does not make good that a coat never came)
-                self.memory.delivered(o["producer"])
+                self.memory.delivered(o["producer"], goods=offer["kind"] == PHYSICAL)
             if offer["kind"] == PHYSICAL:
                 self.memory.untried.setdefault(o["producer"], []).append([float(o.get("deliveredAt") or (clock.now() if at is None else at)), float(o.get("amount") or 0.0)])
                 self.memory.kept_of(o["producer"], self.trial_s)
@@ -2265,8 +2265,9 @@ class ConsumerAgent(AgoraAgent):
                     why = says(offer) if callable(says) else None
                     now_said = [False, rating, why if why in (NOT_AS_DESCRIBED, NOT_WANTED) else None]     # it goes back, however long it takes to settle that
                 self._give_back(eid, order, now_said)
-                evidence = await self._return_receipt(checkout_token, self._why_back(order))
-                if evidence is None and order.get("returning") and order.get("toldWhy") == self._why_back(order):       # the escrow knows, and the parcel is still on its way
+                why, before = self._why_back(order), order.get("carrierWhy")
+                evidence = await self._return_receipt(eid, why)
+                if evidence is None and order.get("returning") and order.get("toldWhy") == why and before in (None, why):       # the escrow knows, and the parcel is still on its way
                     return {**base, "status": "returning", "amount": amount, "escrowId": eid}
         elif shown == "delivered":
             ok, (_, rating) = True, self.principal.inspect(offer) or (True, 4)
@@ -2343,9 +2344,11 @@ class ConsumerAgent(AgoraAgent):
         theirs = x["producer"] == co["merchant"] and x["buyer"] == self.did and x["offerId"] == offer["offerId"]
         return ("fraud" if theirs else "nothing"), x
 
-    async def _return_receipt(self, checkout_token: str, why: str | None = None) -> str | None:
+    async def _return_receipt(self, eid: str, why: str | None = None) -> str | None:
         """Send goods back through their carrier. Its receipt for the parcel is what the money is given back for; None if it
-        does not have the parcel yet. ``why`` goes along: the carrier hands it to the escrow, which it may reach before we do."""
+        does not have the parcel yet. ``why`` goes along: the carrier hands it to the escrow, which it may reach before we do. (If the carrier has been told something else
+        than the escrow in the meantime, the escrow has to hear it again, or it takes what the carrier has for the later word.)"""
+        checkout_token = self.open_orders[eid]["checkout"]
         order = sign_instruction(self.key, {"type": "agora.return-order", "checkout": checkout_token, **({"reason": why} if why else {})})
         carrier = self.carriers.get((jws_decode_unverified(checkout_token)[1].get("shipping") or {}).get("carrier"), self.logistics)
         try:
@@ -2353,6 +2356,8 @@ class ConsumerAgent(AgoraAgent):
         except Exception:  # noqa: BLE001  it is away. The escrow has to hear all the same that this is not wanted: else the seller has its money when it comes back
             self.metrics.inc("service_away")
             return None
+        if why and (o := self.open_orders.get(eid)) is not None and o.get("carrierWhy") != why:
+            self._order_changed(eid, carrierWhy=why)
         return got["delivery"] if got else None
 
     def _verdict(self, eid: str, offer: dict) -> tuple[bool, int] | None:
@@ -2473,7 +2478,7 @@ class ConsumerAgent(AgoraAgent):
                 self.metrics.inc("follow_up_errors")
                 if o["kind"] == PHYSICAL and escrow.did in self.silent and (o.get("verdict") or [True])[0] is False:
                     # (but the carrier can be told at once that the goods go back. Whoever asks the escrow for the money first when it is there again hears that they are expected)
-                    await self._return_receipt(o["checkout"], self._why_back(o))
+                    await self._return_receipt(eid, self._why_back(o))
         return closed
 
     def _money_came_back(self, o: dict, got: dict) -> bool:

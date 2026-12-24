@@ -462,6 +462,7 @@ def snapshot_buyer(b) -> dict:
         "open_orders": {eid: {k: v for k, v in o.items() if k != "busy"} for eid, o in b.open_orders.items()},
         "invites": dict(b.invites), "joined": dict(b.joined), "decoys": list(b.decoys), "unseen": list(b.unseen.items()),
         "shown_at": list(b.shown_at), "strangers_at": list(b.strangers_at), "shown_dear": [[*k, x] for k, x in b._shown_dear.items()], "let_down": dict(b.memory.let_down), "untried": dict(b.memory.untried),
+        "lost_to": dict(b.memory.lost_to), "no_at_once": dict(b.memory.no_at_once),
         "social": b.social.state() if b.social is not None else None,
     }
 
@@ -520,6 +521,8 @@ def restore_buyer(b, s: dict) -> None:
     b._shown_dear.update({(need, what): float(x) for need, what, x in s.get("shown_dear") or []})
     b.memory.let_down.update({k: [int(x[0]), float(x[1]), float(x[2]), list(x[3])] if isinstance(x, list) else [int(x), 0.0, clock.now(), []] for k, x in (s.get("let_down") or {}).items()})
     b.memory.untried.update({did: [[float(t), float(x)] for t, x in xs] for did, xs in (s.get("untried") or {}).items()})
+    b.memory.lost_to.update({did: float(x) for did, x in (s.get("lost_to") or {}).items()})
+    b.memory.no_at_once.update({did: [float(t) for t in ts] for did, ts in (s.get("no_at_once") or {}).items()})
     b.decoys = list(s.get("decoys") or [])
     if b.social is not None and s.get("social"):
         b.social.restore(s["social"])
@@ -805,7 +808,8 @@ def snapshot_escrow(esc) -> dict:
     # the receipts already acted on are part of the escrow's books: forgetting them would let an old
     # receipt be "returned" a second time out of other customers' money
     return {"contracts": esc.contracts, "receipts": dict(esc._receipts), "bounced": dict(esc._bounced), "returning": dict(esc._returning), "books": esc.books,
-            "seq": esc._seq, "read_until": esc._read_until, "there": esc._there, "unread": esc._unread, "heard": esc._heard, "quiet": esc._quiet}
+            "seq": esc._seq, "read_until": esc._read_until, "there": esc._there, "unread": esc._unread, "heard": esc._heard, "quiet": esc._quiet,
+            "alive": esc._alive, "cut": esc._cut}
 
 
 def restore_escrow(esc, s: dict) -> None:
@@ -824,6 +828,8 @@ def restore_escrow(esc, s: dict) -> None:
     esc._unread = [[float(a), float(b)] for a, b in s.get("unread", [])]
     esc._heard = float(s.get("heard", esc._there[-1][1]))        # (when it is told something again, it finds out from this how long it was away)
     esc._quiet = [[float(a), float(b)] for a, b in s.get("quiet", [])]
+    esc._alive = float(s.get("alive", esc._heard))
+    esc._cut = [[float(a), float(b)] for a, b in s.get("cut", [])]
     for p in esc._returning.values():         # (a version before this one gives no date: it is not later than the last time that this escrow was there)
         p.setdefault("at", esc._there[-1][1])
     esc.books.update(s.get("books", {}))
@@ -849,7 +855,7 @@ def escrow_catches_up(esc, e: dict) -> None:
     from ..protocol.schema import checkout_hash  # noqa: PLC0415
 
     esc._there[-1][1] = max(esc._there[-1][1], e["t"])
-    esc._heard = max(esc._heard, e["t"])
+    esc._heard, esc._alive = max(esc._heard, e["t"]), max(esc._alive, e["t"])
     if e["op"] == "receipt":
         if e.get("returning"):
             esc._returning[e["id"]] = {"at": e["t"], **e["returning"]}

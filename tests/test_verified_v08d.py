@@ -47,13 +47,16 @@ def test_in_a_small_network_nobody_waits_for_ever_because_it_is_quiet(pause):
         esc, shop = w.escrow, shop_of(w)
         esc.quiet_s = 60.0                                    # (as in a node)
         await w.up()
-        t0 = clock.now()
+        t0 = asked = clock.now()
         while (now := clock.now()) < t0 + 3 * DAY:
-            if now >= esc._silent_until(t0, DAY):
-                break
-            clock.get_clock().advance(pause)
-            await shop.is_there(shop.escrows[esc.did])
-        assert t0 + DAY <= now <= t0 + DAY + HOUR + 2 * pause
+            if now >= asked + pause:
+                asked = now
+                await shop.is_there(shop.escrows[esc.did])
+                if now >= esc._silent_until(t0, DAY):
+                    break
+            await esc.upkeep()                                # (it goes round, as a node does, and somebody answers when it knocks)
+            clock.get_clock().advance(30.0)
+        assert t0 + DAY <= now <= t0 + DAY + HOUR + 2 * pause and not esc._cut
     run(scenario)
 
 
@@ -62,12 +65,14 @@ def test_who_could_not_reach_it_when_the_time_ran_out_still_has_an_hour():
         esc, shop = w.escrow, shop_of(w)
         esc.quiet_s = 60.0
         await w.up()
-        t0 = clock.now()
-        for at in (0.5, 0.9, 1.4, 1.41, 2.0, 2.6):            # (nobody reached it from hour 0.9 to 1.4, when an hour was up)
-            clock.get_clock().advance(t0 + at * HOUR - clock.now())
-            away(w)
-            await shop.is_there(shop.escrows[esc.did])
-        assert esc._silent_until(t0, HOUR) == pytest.approx(t0 + 2.4 * HOUR)
+        t0, asks_at = clock.now(), [0.5, 0.9, 1.4, 1.41, 2.0, 2.6]                     # (nobody reached it from hour 0.9 to 1.4, when an hour was up)
+        while asks_at:
+            if clock.now() >= t0 + asks_at[0] * HOUR:
+                asks_at.pop(0)
+                await shop.is_there(shop.escrows[esc.did])
+            await esc.upkeep()
+            clock.get_clock().advance(30.0)
+        assert not esc._cut and esc._silent_until(t0, HOUR) == pytest.approx(t0 + 2.4 * HOUR, abs=60.0)
     run(scenario)
 
 
@@ -142,7 +147,7 @@ def test_a_shop_whose_things_sell_to_new_customers_is_not_short_of_them():
         shop, now = jackets(w, shelf=True, wool=3000), clock.now()
         await w.up()
         await shop.produce("apparel", at_once=True)
-        assert shop._coming_back("apparel") == 0
+        assert shop._out("apparel") == (0, 1.0)
         clock.get_clock().advance(14 * DAY)
 
         def orders(n, days_ago, **kw):
@@ -152,12 +157,12 @@ def test_a_shop_whose_things_sell_to_new_customers_is_not_short_of_them():
                 if kw.get("open"):
                     shop.unsettled[eid] = 0.0
         orders(25, 6)                                                  # paid for
-        orders(20, 1, open=True)                                       # with people who may still send it back
-        assert shop._coming_back("apparel") == pytest.approx(20 * 5 / 30)
-        assert shop.wanted_units("apparel") == shop._shelf("apparel") == 23 and now < clock.now()
-        orders(25, 6, back=True)                                       # as many as were paid for have come back
-        assert shop._coming_back("apparel") == pytest.approx(20 * 30 / 55)
-        assert shop.wanted_units("apparel") == 26 - 10
+        orders(12, 1, open=True)                                       # with people who may still send it back
+        assert shop._out("apparel") == (12, pytest.approx(5 / 30))
+        assert shop.wanted_units("apparel") == shop._shelf("apparel") == 19 and now < clock.now()
+        orders(50, 6, back=True)                                       # twice as many as were paid for have come back
+        assert shop._out("apparel") == (12, pytest.approx(55 / 80))
+        assert shop.wanted_units("apparel") == 26 - 8 < shop._shelf("apparel")
     run(scenario)
 
 
