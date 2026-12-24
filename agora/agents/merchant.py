@@ -211,6 +211,7 @@ class MerchantAgent(AgoraAgent):
         self.shows = 3                             # of each category it has lines in: how many things are on show that nobody has asked for, and that are not there yet (0: none)
         self.keeps_a_shelf = True                  # ... and it keeps some of it on a shelf, for those who cannot wait and those who are only looking (False: it makes nothing that nobody has paid for)
         self.by_the_piece = True                   # ... one of each of several things, and not a batch of one
+        self.mixed_is_a_batch = True               # ... that are made in one go, and cost what a piece of a batch costs (False, to compare with: what one costs that is made alone)
         self.follows_sales = True                  # (False: a shelf for a day and a half, a batch on top of that, and what is asked for, as makers that do not make to order have it)
         self.shelf_days, self.stock_days = 7.0, 14.0     # how long the shelf is to last, at the rate at which things were taken from it in so many days ...
         self.shelf_least = 3                       # ... and at the least so many things: that is how it finds out when there is somebody who wants them
@@ -578,7 +579,7 @@ class MerchantAgent(AgoraAgent):
         if sku is None:
             return await self.produce(category, units=units, wish={**(self._wish(recipe) or {}), "shelf": True, "together": together}, at_once=at_once)
         lst = replace(self.listings[sku], to_order=False, lead_days=0, inventory=units, made_already=0,
-                      list_price=self.price_for(category) if max(units, together) >= self.min_batch else self.asked_for_one(category))
+                      list_price=self.price_for(category) if max(units, together * self.mixed_is_a_batch) >= self.min_batch else self.asked_for_one(category))
         with self._drawn():
             if not self._take_inputs(lst, together):
                 return None
@@ -773,7 +774,7 @@ class MerchantAgent(AgoraAgent):
         """Draw inputs for a new batch, shrinking the batch to what stock allows; report a shortage otherwise. ``together``: with how many pieces in all it is made in one go."""
         inputs = self.inputs_of(listing.category)
         if not inputs or (listing.kind == INFORMATION and listing.list_price <= 0):
-            if listing.sku in self.recipes and max(listing.inventory, together) < self.min_batch:
+            if listing.sku in self.recipes and max(listing.inventory, together * self.mixed_is_a_batch) < self.min_batch:
                 listing.cost = self.unit_cost(listing.category, alone=True)
             return True   # free information is commentary: it consumes no bought inputs
         wanted = listing.inventory if listing.kind == PHYSICAL else 1
@@ -785,7 +786,7 @@ class MerchantAgent(AgoraAgent):
             listing.inventory = units
         for ic, per in inputs.items():
             self.stock[ic] -= per * units
-        listing.cost = self.unit_cost(listing.category, alone=listing.sku in self.recipes and max(units, together) < self.min_batch)
+        listing.cost = self.unit_cost(listing.category, alone=listing.sku in self.recipes and max(units, together * self.mixed_is_a_batch) < self.min_batch)
         return True
 
     def unsold_units(self, category: str) -> int:
@@ -987,7 +988,7 @@ class MerchantAgent(AgoraAgent):
             return await self.publish(listing, made_for=wish.get("for"))
         if units and listing.kind == PHYSICAL:
             listing.inventory = int(units) if wish is not None and wish.get("shelf") else max(1, min(listing.inventory, max(int(units), min(pieces, self.max_batch))))
-        if wish is not None and wish.get("shelf") and max(listing.inventory, wish.get("together", 0)) < self.min_batch:
+        if wish is not None and wish.get("shelf") and max(listing.inventory, wish.get("together", 0) * self.mixed_is_a_batch) < self.min_batch:
             listing.list_price = max(listing.list_price, self.asked_for_one(category))
         with self._drawn():
             return await self._make(listing, at_once, wish)
