@@ -107,19 +107,20 @@ class Memory:
             for old in list(self.sent_back)[:1_000]:
                 del self.sent_back[old]
 
-    def called_off(self, producer: str, at: float | None = None, goods: bool = True) -> None:
+    def called_off(self, producer: str, at: float | None = None, goods: bool = True, lost_s: float = 3600.0) -> None:
         """It took an order that was paid, and gave the money back. That can happen: somebody else was quicker, or it cannot be made. Whoever does it twice running gets no
         order for a while, whatever it has on offer (longer every time, until it has delivered something): a maker that can make nothing would otherwise have the same request,
-        and the money for it, for weeks, two days at a time."""
+        and the money for it, for weeks, two days at a time. (That is what it costs: time. A shop of single pieces that has sold one to somebody who was quicker says so in the
+        same second, and the next best is bought. That counts a fifth, and says nothing about what one would get from it: see ``trust``. The eighteenth verification.)"""
         c = self.producers[producer]
-        c["called_off"] += 1
+        c["called_off" if lost_s >= 3600.0 else "off_at_once"] += 1
         c["goods_off"] += goods
-        if c["called_off"] >= 2:
+        if c["called_off"] + c["off_at_once"] / 5 >= 2:
             self._not_again(f"off:{producer}", at)
 
     def delivered(self, producer: str) -> None:
         """Something of theirs has come and was kept: what they called off before that is forgotten."""
-        self.producers[producer].update(called_off=0, goods_off=0)
+        self.producers[producer].update(called_off=0, off_at_once=0, goods_off=0)
         self.sent_back.pop(f"off:{producer}", None)
 
     def was_let_down(self, need_id: str, by: str, lost_s: float, at: float | None = None, there: Callable[[], set[str]] = set) -> None:

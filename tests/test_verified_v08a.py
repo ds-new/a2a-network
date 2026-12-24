@@ -265,7 +265,7 @@ def test_two_days_of_looking_are_two_days():
         deadline = need.deadline
         seen = await look(w, alice, need)
         assert need.status == "expired" or not need.is_open()
-        assert seen.count("cancelled") <= 2 and need.deadline == pytest.approx(deadline, abs=60)
+        assert seen.count("cancelled") <= 3 and need.deadline == pytest.approx(deadline, abs=60)              # (once a day)
         # what was waited for does not count: nobody was looking
         need = alice.profile.add_need(text="coffee item", kind=PHYSICAL, category="coffee", max_price=40.0, ttl_s=2 * DAY)
         since, deadline = clock.now(), need.deadline

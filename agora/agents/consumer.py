@@ -450,9 +450,13 @@ class ConsumerAgent(AgoraAgent):
         have their account at, and we may pay as much from there. If there is none, those with which something can be paid."""
         ours = [e for e in self.escrows.values() if self._may_pay(e.did)]
         up = [e for e in self.there(ours) if self._bank_for(e.did) not in self.silent] or self.there(ours)
-        up = [e for e in up if self._refused_at.get(e.did, -math.inf) < clock.now() - REFUSED_FOR_S] or up
+        # (one that has just turned an order down comes last, and is not left out: there are sellers who work with no other, and what it did not take may have been that order)
+        up = sorted(up, key=lambda e: self._has_refused(e.did))
         left = {e.did: amount if self.as_before else self.left_at(self._bank_for(e.did)) for e in up}
-        return [d for d, x in left.items() if x >= amount - 0.005] or [d for d, x in sorted(left.items(), key=lambda kv: -kv[1]) if x >= 0.01][:1]
+        return [d for d, x in left.items() if x >= amount - 0.005] or [d for d, x in sorted(left.items(), key=lambda kv: (self._has_refused(kv[0]), -kv[1])) if x >= 0.01][:1]
+
+    def _has_refused(self, escrow: str) -> bool:
+        return self._refused_at.get(escrow, -math.inf) >= clock.now() - REFUSED_FOR_S
 
     def _ways_to_send(self, escrows: list[str]) -> tuple[list[str], list[str]]:
         """Which of these escrows, with which carriers? An escrow does not take an order that is to go with a carrier whose word it does not take: it could not tell whether
@@ -1241,14 +1245,14 @@ class ConsumerAgent(AgoraAgent):
         status = out.get("status")
         if status == "rejected" and not self.as_before:          # (its seller has none, or not any more: that is so for every request, and until it says something else)
             self.memory.turned_down(c.offer_id)
-            if out.get("backedOut"):             # it had agreed to a price, and signed it. That can happen once; whoever makes the best offer every time and never means it keeps others from selling
-                self.memory.called_off(c.producer, goods=c.kind == PHYSICAL)
+            if out.get("backedOut"):             # it had agreed to a price, and signed it. That can happen; whoever makes the best offer every time and never means it keeps others from selling
+                self.memory.called_off(c.producer, goods=c.kind == PHYSICAL, lost_s=0.0)
                 if need is not None:
                     self.memory.came_to_nothing(need.need_id, c.offer_id)
         if need is None or self.as_before or status not in NOTHING_CAME_OF_IT or status in ("rejected", "cannot_pay"):
             return
         last = out.get("lastQuote") if out.get("reason") == "price" and (out.get("lastQuote") or 0.0) > need.max_price else None       # (else it was what we have left that was too little)
-        self.memory.came_to_nothing(need.need_id, c.offer_id, asks=last, for_s=86400.0 if status in ("walked", "skipped", "cancelled") else 6 * 3600.0)
+        self.memory.came_to_nothing(need.need_id, c.offer_id, asks=last, for_s=86400.0 if status in ("walked", "skipped", "cancelled") else 600.0 if status == "escrow_refused" else 6 * 3600.0)
         if last:
             self._last_word[need.need_id, c.offer_id] = float(last)
             while len(self._last_word) > 200:
@@ -1784,7 +1788,7 @@ class ConsumerAgent(AgoraAgent):
         return outcome
 
     def _another_way(self) -> bool:
-        return any(e not in self.silent and self._bank_for(e) not in self.silent and self._refused_at.get(e, -math.inf) < clock.now() - REFUSED_FOR_S
+        return any(e not in self.silent and self._bank_for(e) not in self.silent and not self._has_refused(e)
                    and self.left_at(self._bank_for(e)) >= 0.01 for e in self.escrows if self._bank_for(e) is not None)
 
     def _failed(self, c: Candidate, exc: Exception) -> dict:
@@ -1910,6 +1914,7 @@ class ConsumerAgent(AgoraAgent):
             items = co["lineItems"]
             if (len(items) != 1 or items[0]["offerId"] != c.offer_id or items[0]["quantity"] != quantity
                     or items[0]["kind"] != c.kind or co["buyer"] != self.did or co["escrow"] not in ways          # (one of those that were named, and no other)
+                    or co.get("payTo") == co["escrow"]          # (no escrow takes that)
                     or co["referral"]["chain"] != expected_chain or co["total"]["currency"] != offer["price"]["currency"]
                     or (c.kind == PHYSICAL and int((co.get("shipping") or {}).get("leadDays", 0)) > self.profile.max_lead_days)
                     or (c.kind == PHYSICAL and days_until_there(co.get("shipping")) > days_until_there(offer["shipping"]))
@@ -2007,7 +2012,7 @@ class ConsumerAgent(AgoraAgent):
             seller["refunded"] += 1
             seller["negative"] += status == "reclaimed"
         elif status == "cancelled":
-            self.memory.called_off(o["producer"], at, goods=offer["kind"] == PHYSICAL)
+            self.memory.called_off(o["producer"], at, goods=offer["kind"] == PHYSICAL, lost_s=(clock.now() if at is None else at) - float(o.get("at") or 0.0))
         if status in ("cancelled", "reclaimed", "fund_refused") and need_id is not None and not self.as_before:
             self.memory.came_to_nothing(need_id, offer["offerId"])
             if status != "fund_refused":

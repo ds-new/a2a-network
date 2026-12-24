@@ -172,7 +172,7 @@ def test_who_gives_an_order_back_in_the_same_second_rules_nobody_else_out():
             await alice.ingest([t for t, _ in s.active_offer_tokens()])
             await alice.step()
             clock.get_clock().advance(2.0)
-        assert all(alice.memory.producers[s.did]["called_off"] == 1 for s in cheats) and need.is_open()
+        assert all(alice.memory.producers[s.did]["off_at_once"] == 1 for s in cheats) and need.is_open()
         assert alice.memory.times_let_down(need.need_id) == 0
         clock.get_clock().advance(600.0)
         await honest.dress_the_window()
@@ -224,7 +224,7 @@ def test_sold_out_once_is_counted_once(how):
         need = alice.profile.add_need(text="coffee item", kind=PHYSICAL, category="coffee", max_price=40.0)
         it, out = await alice.buy_best([(cand(first), 1.0), (cand(second), 0.6)], 40.0, need=need)
         assert out["status"] == "completed" and it.producer == other.did
-        assert alice.memory.producers[shop.did]["called_off"] == 1 and not alice.memory.done_with(cand(first).offer)
+        assert alice.memory.producers[shop.did]["off_at_once"] == 1 and not alice.memory.done_with(cand(first).offer)
     run(scenario)
 
 
@@ -369,4 +369,98 @@ def test_who_has_been_bought_from_for_years_is_no_stranger_after_the_update():
         again.store = alice.store
         st.goods_kept_before(again)
         assert again.memory.producers[shop.did]["goods_kept"] == round(kept, 2) > 0
+    run(scenario)
+
+
+def test_a_shop_of_single_pieces_is_not_barred_for_who_came_second():
+    """One piece a day, and three customers who are after it in the same second: for two of them the shop was one that goes back on its word, for up to forty-eight days."""
+    async def scenario(w):
+        shop, alice = shop_of(w, inventory=1), buyer(w, budget=5000.0, funds=5000.0)
+        alice.profile.browse = False
+        await w.up()
+        accept, quick = shop.handlers["agora.accept"], []
+
+        async def somebody_was_quicker(ctx, data, handle):
+            if len(quick) < 6:
+                quick.append(1)
+                for lst in shop.listings.values():
+                    lst.inventory = 0
+            return await accept(ctx, data, handle)
+        shop.handlers["agora.accept"] = somebody_was_quicker
+        need = alice.profile.add_need(text="coffee item", kind=PHYSICAL, category="coffee", max_price=40.0, ttl_s=20 * DAY)
+        for _ in range(7):
+            assert need.is_open()
+            tok = await shop.produce("coffee")
+            await alice.ingest([tok])
+            assert not alice.memory.done_with(cand(tok).offer)
+            await alice.step()
+            await shop.keep_offers_true()                       # (it says that there are none left of this one)
+            await alice.ingest([t for t, _ in shop.offer_of_sku.values()])
+            clock.get_clock().advance(DAY)
+        assert len(quick) == 6 and need.status == "satisfied"
+        # but whoever does nothing else is not asked for ever
+        for _ in range(10):
+            alice.memory.called_off("did:key:zNever", lost_s=0.0)
+        assert alice.memory.done_with({**cand(shop.offer_of_sku[next(iter(shop.offer_of_sku))][0]).offer, "producer": "did:key:zNever"})
+    run(scenario)
+
+
+@pytest.mark.parametrize("what", ["a stranger", "its disk"])
+def test_an_escrow_that_turned_an_order_down_comes_last_and_is_not_left_out(what):
+    """A quote that names the escrow as payee is one that no escrow takes. A stranger with a better price had one turned down every hour, and the shop that works with that
+    escrow and no other was told for two days that they had none in common."""
+    async def scenario(w):
+        two = two_of_each(w)
+        shop, alice = everybody(w, *two)
+        shop.escrows, shop.carriers = {w.escrow.did: shop.escrows[w.escrow.did]}, {w.carrier.did: shop.carriers[w.carrier.did]}
+        alice.profile.browse = False
+        bad = w.seller("stranger", {"coffee": {"kind": PHYSICAL, "unit_cost": 1.0, "base_price": 20.0}}, goods("coffee", cost=1.0))
+        quote = bad._quote
+
+        def names_the_escrow(neg, price, **k):
+            bad.payout = neg["escrow"].did
+            return quote(neg, price, **k)
+        bad._quote = names_the_escrow
+        await w.up()
+        await alice.learn_terms()
+        need = alice.profile.add_need(text="coffee item", kind=PHYSICAL, category="coffee", max_price=40.0, ttl_s=2 * DAY)
+        if what == "a stranger":
+            await alice.ingest([await bad.produce("coffee"), await shop.produce("coffee")])
+            await alice.step()
+            assert need.status == "satisfied" and not alice._refused_at           # (it is not the escrow's fault, and it is not even asked)
+            return
+        await alice.ingest([await shop.produce("coffee")])
+        with no_room_on_the_disk(w.escrow):
+            await alice.step()
+        assert need.is_open() and w.escrow.did in alice._refused_at
+        assert alice._ways_to_pay(30.0) == [two[2].did, w.escrow.did]
+        clock.get_clock().advance(601.0)
+        await alice.step()
+        assert need.status == "satisfied" and len(w.escrow.contracts) == 1
+    run(scenario)
+
+
+def test_what_is_on_trial_is_not_asked_about_every_other_second():
+    async def scenario(w):
+        shop, alice = shop_of(w), person(w)
+        await w.up()
+        asks(alice)
+        await alice.ingest([await shop.produce("coffee")])
+        (first,) = (await alice.step())["purchases"]
+        asked, on = [], w.escrow.handlers["agora.escrow.status"]
+
+        async def counted(ctx, data, handle):
+            asked.append(clock.now())
+            return await on(ctx, data, handle)
+        w.escrow.handlers["agora.escrow.status"] = counted
+        for _ in range(1800):
+            await shop.follow_up_orders()
+            clock.get_clock().advance(2.0)
+        assert len(asked) <= 20                            # an hour (there were 1800)
+        # when it can be claimed it is, in that very round
+        c = w.escrow.contracts[first["escrowId"]]
+        while (left := w.escrow._claimable_at(c) - clock.now()) > 0:
+            assert await shop.follow_up_orders() == 0
+            clock.get_clock().advance(min(HOUR, left))
+        assert await shop.follow_up_orders() == 1 and c["status"] == "released"
     run(scenario)

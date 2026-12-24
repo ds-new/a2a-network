@@ -2052,8 +2052,14 @@ class MerchantAgent(AgoraAgent):
                 await self._close_order(eid, known)
             elif u["escrow"] in self.escrows:
                 ask[u["escrow"]].append(eid)
+        now = clock.now()
         for did, eids in ask.items():
             escrow = self.escrows[did]
+            # (at once when there is another order to ask about, when one can be claimed from now on, or when the escrow is back; and else less and less often, down to
+            # once in ten minutes: what is on trial for two days and a half was asked about every other second)
+            due = [t for e in eids if (t := self.unsettled[e]["claimableAt"]) is not None and t <= now]
+            if not self.its_turn("unsettled", did, hash(tuple(eids)), most=600.0, news=max([self.back_at.get(did, -math.inf), *due])):
+                continue
             for i in range(0, len(eids), 200):
                 try:
                     res = await self.ask(escrow, {"type": "agora.escrow.status", "escrowIds": eids[i:i + 200]})
