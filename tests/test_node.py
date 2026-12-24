@@ -589,7 +589,9 @@ def test_a_network_in_which_claude_reads_for_you(tmp_path, monkeypatch, capsys):
         server.should_exit = True
         thread.join(10)
     said = capsys.readouterr().out
-    assert said.startswith("claude-sonnet-5-5 answers.\n") and "bank and escrow agree on every one" in said and f'base_url = "http://127.0.0.1:{port}"' in (d / "me.toml").read_text()
+    # the first line names the model and where it answers: a stand-in on this machine answers under any name (the fifteenth verification)
+    assert said.startswith(f"claude-sonnet-5-5 answers at http://127.0.0.1:{port}.\n") and "bank and escrow agree on every one" in said
+    assert f'base_url = "http://127.0.0.1:{port}"' in (d / "me.toml").read_text()
     assert api.asked and api.turned_down == [] and all(a.model == "claude-sonnet-5-5" for a in api.asked)
     assert "sk-ant" not in "".join(p.read_text(errors="replace") for p in tmp_path.rglob("*") if p.is_file())
 
@@ -682,6 +684,10 @@ def test_settings_that_could_not_work_are_refused():
     with pytest.raises(ConfigError, match=r"sell\.product\[0\]\.ttl_hours"):
         parse_config(d)
     d["sell"]["product"][0].pop("ttl_hours")
+    d["sell"]["ttl_hours"] = 91 * 24                         # the shop's own, which every information offer falls back on (fifteenth verification)
+    with pytest.raises(ConfigError, match=r"sell\.ttl_hours"):
+        parse_config(d)
+    d["sell"].pop("ttl_hours")
     for n in (1, 2, 3):
         d["model"]["calls_per_day"] = n
         with pytest.raises(ConfigError, match=r"model\.calls_per_day"):

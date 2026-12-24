@@ -509,7 +509,7 @@ def _sell(t: _Table, base_dir: Path, files: bool) -> SellConfig:
                                                            + (", and not both" if ln.parts else ""))
     s = SellConfig(
         capabilities=caps, products=products, lines=lines, referral_bps=t.num("referral_bps", 300, lo=0, hi=10_000, integer=True),
-        regions=t.strlist("regions"), min_margin=t.num("min_margin", 0.15, lo=0), ttl_hours=t.num("ttl_hours", 48.0, lo=0.1),
+        regions=t.strlist("regions"), min_margin=t.num("min_margin", 0.15, lo=0), ttl_hours=t.num("ttl_hours", 48.0, lo=0.1, hi=MOST_HOURS),
         min_batch=t.num("min_batch", 5, lo=1, integer=True), open_with_stock=t.bool("open_with_stock", True))
     if any(c.kind == PHYSICAL for c in caps) and not s.regions:
         raise ConfigError(f"{t.path}.regions", "physical goods need at least one region to ship to")

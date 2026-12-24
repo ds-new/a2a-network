@@ -74,7 +74,7 @@ Information proposals that buyers' agents let through (most information is free 
 - makers_units_sold: 88
 - makers_units_unsold: 138
 - makers_unsold_at_cost: 3387.6
-- makers_inputs_left: 154
+- makers_inputs_left: 155
 - makers_markdowns: 281
 
 ## Reviewers and evidence

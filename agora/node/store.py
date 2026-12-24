@@ -581,7 +581,7 @@ def snapshot_seller(m) -> dict:
         "listings": {sku: lst.written() for sku, lst in m.listings.items()}, "least": {sku: lst.least for sku, lst in m.listings.items() if lst.least is not None},
         # made to order: how many could be ordered and how many days it takes. (``written()`` says the shelf holds none of it, which is true, so a version
         # that does not know these fields finds nothing to sell rather than goods that were never made.)
-        "to_order": {sku: [lst.lead_days, lst.inventory] for sku, lst in m.listings.items() if lst.to_order},
+        "to_order": {sku: [lst.lead_days, lst.inventory, lst.made_already] for sku, lst in m.listings.items() if lst.to_order},
         "consumer_stats": [[*k, _counter_dict(v)] for k, v in m.consumer_stats.items()],
         "crowded": {d: list(x) for d, x in m.crowded.items()}, "tick_no": m.tick_no,
         "feedback_from": sorted([list(x) for x in m._feedback_from]), "last_markdown": dict(m.last_markdown),
@@ -619,7 +619,8 @@ def restore_seller(m, s: dict) -> None:
     for sku, d in s.get("listings", {}).items():
         made = s.get("to_order", {})
         m.listings[sku] = _made(Listing, {**d, "least": s.get("least", {}).get(sku),
-                                         **({"to_order": True, "lead_days": int(made[sku][0]), "inventory": int(made[sku][1])} if sku in made else {})})
+                                         **({"to_order": True, "lead_days": int(made[sku][0]), "inventory": int(made[sku][1]),
+                                             "made_already": int(made[sku][2]) if len(made[sku]) > 2 else 0} if sku in made else {})})
         tok = offers.get(sku)
         if tok:   # our own signature: its payload is what we signed (ObjectStore re-verified it at replay)
             payload = jws_decode_unverified(tok)[1]

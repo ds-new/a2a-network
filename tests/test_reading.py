@@ -197,6 +197,26 @@ def test_a_day_has_so_many_questions_and_they_last_all_day():
     run(scenario)
 
 
+def test_a_small_budget_still_leaves_a_maker_one_question_a_day_about_what_to_make():
+    """The fifteenth verification: the quarter of the day's questions that is for "what shall I make for them" is at least one question. With four to seven
+    a day, a quarter of them rounded down is none, and a shop with lines passed every check and silently never made anything to order."""
+    async def scenario(w):
+        for budget, when in ((4, 8), (4, 23), (7, 4), (200, 0)):
+            reader = Reader(Model(verdicts()), calls_per_day=budget)
+            clock.get_clock().advance(86400 - clock.now() % 86400 + when * 3600)
+            assert reader._may_call(for_others=True, making=True), (budget, when)   # before this, a quarter of four rounded down to none
+            assert reader.there and reader.reads
+        reader = Reader(Model(verdicts()), calls_per_day=16)                # the quarter still bounds it: one at midnight, and no more
+        clock.get_clock().advance(86400 - clock.now() % 86400)
+        reader._calls = (int(clock.now() // 86400), 1)
+        reader._for_others = reader._for_making = 1
+        assert not reader._may_call(for_others=True, making=True)
+        reader = Reader(Model(verdicts()), calls_per_day=0)                 # nought is still "never asked"
+        assert not reader._may_call(for_others=True, making=True)
+        await asyncio.sleep(0)
+    run(scenario)
+
+
 def test_nobody_can_get_to_the_top_of_a_question():
     async def scenario(w):
         alice = w["alice"]

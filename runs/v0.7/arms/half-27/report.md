@@ -12,7 +12,7 @@
 | reviewer | 1 | 13.1 |
 | platform | 0 | 0 |
 
-Sellers approached buyers 1896 times; 0.2977 of the answered proposals were let through; 59.2 proposals per deal that began with one.
+Sellers approached buyers 1897 times; 0.2977 of the answered proposals were let through; 59.3 proposals per deal that began with one.
 Buyers went looking 1663 times (local search 1110, asked producers 310, asked friends 136, asked reviewers 48, broadcast 59 intents); 8.0 lookups per deal that began with one.
 Persons' needs: 68 of 84 met (0.81), 0.559 of those in the round they came up. 20 of 21 agents with both drives both sold and bought.
 
@@ -37,7 +37,7 @@ Information proposals that buyers' agents let through (most information is free 
 | beanery | maker | 5 | 101.08 | 1 | 104.25 | 46 | 1 | 24.08 |
 | pagehouse | maker | 6 | 105.71 | 1 | 82.2 | 14 | 1 | 33.11 |
 | voltmart | maker | 6 | 428.48 | 1 | 340.5 | 41 | 1 | 140.08 |
-| ridgeline | maker | 5 | 190.31 | 2 | 401.85 | 32 | 2 | 60.89 |
+| ridgeline | maker | 5 | 190.31 | 2 | 401.85 | 33 | 2 | 60.89 |
 | loomworks | maker | 6 | 218.26 | 1 | 163.8 | 33 | 1 | 72.34 |
 | hearth | maker | 18 | 442.59 | 2 | 233.85 | 94 | 2 | 133.1 |
 | kettle-co | maker | 21 | 507.66 | 2 | 239.85 | 90 | 2 | 152.62 |
@@ -72,10 +72,10 @@ Information proposals that buyers' agents let through (most information is free 
 - input_needs_opened: 52
 - orders_by_first_touch: {'buyer-pull': 51}
 - makers_units_sold: 88
-- makers_units_unsold: 135
-- makers_unsold_at_cost: 3250.05
+- makers_units_unsold: 136
+- makers_unsold_at_cost: 3272.22
 - makers_inputs_left: 142
-- makers_markdowns: 253
+- makers_markdowns: 254
 
 ## Reviewers and evidence
 
@@ -111,14 +111,14 @@ Information proposals that buyers' agents let through (most information is free 
 | paid_out_to_bad_actors | 271.3 |
 | passed_between_bad_actors | 112.78 |
 | money_conserved | True |
-| offers_published | 1257 |
+| offers_published | 1259 |
 | needs_created | 98 |
-| a2a_messages | 32242 |
+| a2a_messages | 32245 |
 | intents | 59 |
 | forwards | 1323 |
 | blocks | 19 |
 | subscriptions | 222 |
-| honest_proposals | 550 |
+| honest_proposals | 551 |
 | honest_acceptance | 0.7678 |
 | reputation_vs_quality_spearman | 0.611 |
 
@@ -166,8 +166,8 @@ Spearman correlation between a person's true tastes over 12 categories and the a
 | 16 | 6 | 0 / 5 / 1 / 0 / 0 | 2 | 0 | 1 | 0.85 | 22 | 71 | 1414 |
 | 17 | 6 | 0 / 6 / 0 / 0 / 0 | 1 | 1 | 2 | 0.9 | 14 | 60 | 1378 |
 | 18 | 9 | 1 / 4 / 3 / 1 / 0 | 2 | 0 | 0 | 0.7143 | 25 | 60 | 1456 |
-| 19 | 9 | 3 / 6 / 0 / 0 / 0 | 3 | 0 | 0 | 0.88 | 29 | 65 | 1453 |
-| 20 | 7 | 0 / 6 / 1 / 0 / 0 | 1 | 0 | 0 | 0.9333 | 12 | 73 | 1585 |
+| 19 | 9 | 3 / 6 / 0 / 0 / 0 | 3 | 0 | 0 | 0.88 | 30 | 65 | 1455 |
+| 20 | 7 | 0 / 6 / 1 / 0 / 0 | 1 | 0 | 0 | 0.9333 | 12 | 73 | 1586 |
 
 ## Sellers
 
@@ -184,7 +184,7 @@ Spearman correlation between a person's true tastes over 12 categories and the a
 | voltmart | maker | physical | True | 0.911 | 41 | 0.636 | 0 | 6 | 0 | 428.48 | 0 | 0.553 | - |
 | circuitry | maker | physical | True | 0.535 | 69 | 0.559 | 0 | 5 | 0 | 361.5 | 0 | 0.378 | - |
 | loomworks | maker | physical | True | 0.804 | 33 | 0.8 | 0 | 6 | 0 | 218.26 | 0 | 0.481 | - |
-| ridgeline | maker | physical | True | 0.364 | 32 | 0.773 | 0 | 5 | 1 | 190.31 | 0 | 0.409 | - |
+| ridgeline | maker | physical | True | 0.364 | 33 | 0.773 | 0 | 5 | 1 | 190.31 | 0 | 0.409 | - |
 | brandz-outlet~2 | maker | physical | False | 0.05 | 262 | 0.013 | 0 | 3 | 5 | 112.78 | 2 | 0.049 | scam-risk |
 | brandz-outlet~5 | maker | physical | False | 0.05 | 246 | 0.035 | 0 | 4 | 4 | 112.72 | 2 | 0.089 | scam-risk |
 | pagehouse | maker | physical | True | 0.933 | 14 | 0.706 | 0 | 6 | 0 | 105.71 | 0 | 0.48 | - |

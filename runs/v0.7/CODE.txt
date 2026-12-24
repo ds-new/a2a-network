@@ -3,14 +3,32 @@ what they were told is in docs/reports/v0.7-worker.md. Every answer is in the an
 Each of the twelve reported its own model as **claude-opus-5** (v0.6's thirty-six reported claude-opus-5-6); that is what stands in every answer line. They
 report what their own system information says, and the lead cannot check it.
 
-  the code         Three trees are in play; the fingerprint is of agora/**/*.py and page.html, by the recipe at the end of this file.
+  the code         Four trees are in play; the fingerprint is of agora/**/*.py and page.html, by the recipe at the end of this file.
                    a1a1db6  d8f202af18b85c27...  the arms and both weeks ran on this tree
                    d2afdb8  1cccfdf129efd7f1...  the same code, plus how two numbers are counted (who bought a thing made to order; who asked for the
                                                  words that were answered). Four arm seeds were run again on it so that every seed reports the same way.
-                   63743d2  8f2f5b37cd49aa84...  the delivered code: the five fixes of the fourteenth verification came after the runs. They touch what a
-                                                 buyer will wait for, what a question that was never put means, and how a thing made to order is written
-                                                 down - none of which can change a run in which no offer carried leadDays, every question was put, and
-                                                 nothing was restored from disk. The suite and the tables were made again on this tree.
+                   63743d2  8f2f5b37cd49aa84...  the fixes of the fourteenth verification, which came after the runs.
+                   HEAD     acecebb957128d8f9...  the delivered code, with the fixes of the fifteenth verification in it. The three arms that make to
+                                                 order were run again on this tree; it is also the tree the suite and the tables were made on.
+
+                   What that means for the numbers in this folder, said plainly (the fifteenth verification found the sentence that stood here
+                   too strong: it said the later fixes could not change any of these runs):
+
+                   * The three arms that make to order (order1, half, guess) WERE RUN AGAIN on the delivered code, because two of the fixes
+                     can change such a run: a piece that came back is no longer made a second time, and part of an offer being bought by
+                     somebody else no longer counts as an answer to whoever asked. Tables 1.1, 1.2, 1.3 and 1.6 are from those runs.
+                   * The arms without made to order (why1, why0, blind1, blind0, order0) cannot be touched by either fix - no listing in them
+                     is made to order at all - and they still reproduce byte for byte on the delivered code. Tables 1.4 and 1.5 are theirs.
+                   * The two weeks (section 2) CANNOT be run again: their questions were answered by sub-agents, and a run on changed code asks
+                     questions that are not in the record. They stand as they were measured, on the tree of the first line. Replayed from their
+                     own records on the delivered code:
+                       - week-reads comes out the same in every number the tables print (share met 0.724, value 1898.46, 14.06 a person, nine
+                         needs of ten, 43 questions). Only the stock left unsold differs, by two units (2933.03 -> 3000.49 at cost).
+                       - week-decides diverges: 198 fields differ (share met 0.747 -> 0.773, value 2009.57 -> 2121.52, 56.29 -> 50.93 a person,
+                         eight needs of eleven -> eight of ten, 211 -> 230 questions). That replay is NOT the same experiment: as soon as a fix
+                         changes one decision, the questions stop matching the record and the run goes its own way. It is reported here because
+                         it does not change the verdict of section 7 either way (the questions are 5.4x instead of 4.9x, and the share met is
+                         still a handful of needs over three people), not as a measurement.
 
   arms/           the ten-seed comparisons (a stand-in reads; no model, so they can be run again by anybody)
   week-reads/     a week of the market, seed 41, a quarter of the agents have the model, which reads; the rules decide

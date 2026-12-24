@@ -855,9 +855,14 @@ class EscrowAgent(AgoraAgent):
 
     def _reclaimable_at(self, c: dict) -> float:
         """From then on a buyer to whom nothing has come can have its money back. (What is made when it is ordered may take as long as its seller has said before, and the
-        buyer has agreed to.)"""
+        buyer has agreed to.)
+
+        The days the seller said are counted once, from the funding: the thing is being made in those days. A lock that comes later still adds one waiting
+        time, as ``on_lock`` says, but never a second lead: else a seller who locks a minute before the buyer could reclaim would hold a thirty-day order
+        for sixty days (the fifteenth verification). So the hold is at most the days agreed plus two waiting times, whatever the seller does."""
         lead = float((c["co"].get("shipping") or {}).get("leadDays", 0)) * 86400.0
-        return self._silent_until(max(c["funded_at"], c.get("locked_at") or 0.0), self.reclaim_after_s + lead)
+        return max(self._silent_until(c["funded_at"], self.reclaim_after_s + lead),
+                   self._silent_until(max(c["funded_at"], c.get("locked_at") or 0.0), self.reclaim_after_s))
 
     def _claimable_at(self, c: dict) -> float:
         back = c.get("disputed_at")

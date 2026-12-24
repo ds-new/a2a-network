@@ -17,6 +17,7 @@ from agora import clock
 from agora.agents.merchant import Listing
 from agora.crypto import KeyPair, jws_decode_unverified
 from agora.mind.reading import Reader
+from agora.protocol.records import NOT_WANTED
 from agora.protocol.schema import (PHYSICAL, make_intent, make_offer, verify_capability_card, verify_checkout, verify_offer,
                                    wording)
 
@@ -93,6 +94,34 @@ def test_an_order_that_comes_to_nothing_leaves_the_maker_what_it_had():
     run(scenario)
 
 
+def test_a_thing_that_came_back_is_not_made_a_second_time():
+    """The fifteenth verification: one made to order, sold and sent back is on the shelf like any other, and whoever buys it next does not have it made
+    again. Before this its inputs were drawn a second time for the same piece (two batches, one jacket), and once they were gone the piece that physically
+    existed could not be sold at all."""
+    async def scenario(w):
+        shop, alice = w["shop"], w["alice"]
+        to_order(shop)
+        shop.capabilities["apparel"].update(inputs={RAW: 2}, input_price={RAW: 8.0})
+        shop.stock[RAW], shop.text_reader = 2, Reads()                      # enough to make exactly one
+        await shop.ingest([ask(stranger("a"))])
+        assert await shop.make_to_order() == 1
+        lst = one_made(shop)
+        alice.principal.inspect = lambda offer: (False, 2)                   # she sends it back, and says it is no fault of the shop
+        alice.principal.why_back = lambda offer: NOT_WANTED
+        done = await buys(alice, shop.offer_of_sku[lst.sku][0])
+        assert done["status"] == "refunded" and shop.stock[RAW] == 0 and shop.batches["apparel"] == 1
+        await shop.follow_up_orders()
+        # the piece exists: on the shelf, made, and to be had although nothing is left to make another from
+        assert (lst.inventory, lst.made_already, lst.made_yet()) == (1, 1, 1) and shop.can_be_had(lst) == 1
+        assert lst.written()["inventory"] == 1 and shop.unsold_units("apparel") == 1
+        del alice.principal.inspect, alice.principal.why_back                 # the next one keeps it
+        assert (await buys(alice, shop.offer_of_sku[lst.sku][0]))["status"] == "completed"
+        assert shop.stock[RAW] == 0 and shop.batches["apparel"] == 1          # one piece, one batch, its inputs drawn once
+        assert shop.metrics.counters["made_against_an_order"] == 1 and shop.metrics.counters["sold_again_after_it_came_back"] == 1
+        assert (lst.inventory, lst.made_already, shop.can_be_had(lst)) == (0, 0, 0)
+    run(scenario)
+
+
 def test_a_request_that_is_over_costs_its_maker_nothing():
     """And one that runs out while the model is thinking is not answered with anything."""
     async def scenario(w):
@@ -154,6 +183,25 @@ def test_sold_to_somebody_else_first_is_made_again_for_whoever_asked():
         assert done["status"] == "completed" and shop.can_be_had(lst) == 0
         assert shop.answer_to(shop.open_requests()[0]) is None and rid not in shop.made_for
         assert await shop.make_to_order() == 1 and len(made) == 2 and shop.metrics.counters["made_to_order_and_gone"] == 1
+    run(scenario)
+
+
+def test_part_of_it_sold_to_somebody_else_is_made_again_for_whoever_asked():
+    """The fifteenth verification: two of three left is no answer to a request for three. Before this the request counted as answered as long as the offer
+    was still there at all, and whoever asked for three was never served."""
+    async def scenario(w):
+        shop, bob = w["shop"], w["bob"]
+        made = to_order(shop)
+        shop.capabilities["apparel"].update(inputs={RAW: 1}, input_price={RAW: 8.0})
+        shop.stock[RAW], shop.text_reader = 8, Reads()
+        await shop.ingest([ask(stranger("asker"), quantity=3)])
+        assert await shop.make_to_order() == 1
+        lst = one_made(shop)
+        rid = shop.open_requests()[0]["intentId"]
+        assert (lst.inventory, shop.can_be_had(lst)) == (3, 3) and shop.made_for[rid] == lst.sku
+        assert (await buys(bob, shop.offer_of_sku[lst.sku][0]))["status"] == "completed"      # somebody buys one of the three
+        assert shop.can_be_had(lst) == 2 and shop.answer_to(shop.open_requests()[0]) is None   # two left is no answer to a request for three
+        assert rid not in shop.made_for and await shop.make_to_order() == 1 and len(made) == 2
     run(scenario)
 
 
@@ -239,7 +287,8 @@ def test_a_line_named_in_a_way_that_is_no_number_does_not_end_the_round():
         await shop.ingest([ask(stranger("one"), "a winter jacket: with a hood, in L, one"),
                            ask(stranger("two"), "a winter jacket: with a hood, in L, two")])
         assert await shop.make_to_order() == 1 and len(made) == 1          # the one whose line is a number is made, the other is not
-        assert [m["requests"][0].get("line") for m in client.asked if "lines" in m] == ["L²"] or True
+        making = [m for m in client.asked if "lines" in m]                 # what the model was asked: both requests at once, and our lines
+        assert len(making) == 1 and [r["asks"][:16] for r in making[0]["requests"]] == ["a winter jacket:"] * 2 and making[0]["lines"]
     run(scenario)
 
 
@@ -288,6 +337,12 @@ def test_the_escrow_waits_as_long_as_making_the_thing_takes():
         waits = escrow._reclaimable_at({"funded_at": now, "locked_at": None, "co": co})
         assert waits == now + escrow.reclaim_after_s + 3 * 86400          # the buyer's money waits for the days it takes to make it
         assert escrow._reclaimable_at({"funded_at": now, "locked_at": None, "co": {**co, "shipping": {}}}) == now + escrow.reclaim_after_s
+        # a lock that comes late still adds one waiting time (see on_lock), but never a second three days (fifteenth verification)
+        late = now + escrow.reclaim_after_s + 3 * 86400 - 60
+        assert escrow._reclaimable_at({"funded_at": now, "locked_at": late, "co": co}) == late + escrow.reclaim_after_s
+        assert escrow._reclaimable_at({"funded_at": now, "locked_at": late, "co": co}) < now + 3 * 86400 + 2 * escrow.reclaim_after_s
+        at_once = escrow._reclaimable_at({"funded_at": now, "locked_at": now, "co": co})    # as this repo's own seller locks
+        assert at_once == now + escrow.reclaim_after_s + 3 * 86400
     run(scenario)
 
 
@@ -366,7 +421,7 @@ def test_a_version_that_does_not_know_what_is_made_to_order_finds_nothing_to_sel
         assert (made.inventory, made.written()["inventory"]) == (2, 0)
         from agora.node import store as st  # noqa: PLC0415
         snap = json.loads(json.dumps(st.snapshot_seller(shop)))
-        assert snap["listings"][made.sku]["inventory"] == 0 and snap["to_order"][made.sku] == [made.lead_days, 2]
+        assert snap["listings"][made.sku]["inventory"] == 0 and snap["to_order"][made.sku] == [made.lead_days, 2, 0]
         # this version reads its own state back whole
         again = w["shop"].__class__("again", port=39999, escrows=list(shop.escrows.values()), logistics=shop.logistics,
                                     capabilities=dict(shop.capabilities), http=shop.client.http)

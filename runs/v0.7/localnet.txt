@@ -43,3 +43,16 @@ escrow contracts: {'released': 9}
 14 processes, 14 ticks each, 33.6s wall; exit codes: bank=0, carrier=0, escrow=0, greenfarm=0, roaster=0, teahouse=0, beanwire=0, alice=0, bob=0, carol=0, tailor=0, guidewright=0, dave=0, erin=0
 books: 9 orders (released 9), 6500.00 in the bank, 0.00 held in escrow, 2.74 earned by it; bank and escrow agree on every one
 configs, state and logs: /tmp/v7/localnet
+
+-- added after the fifteenth verification read this record (nothing above is changed) --
+
+Two things this record does not say for itself:
+
+* The first line names the model of the configuration, not what answered. The answers came from the stand-in on this machine
+  (agora/sim/mock_llm.py), which answers under whatever name the configuration gives. From v0.7 the line says where it answers as well, so a
+  stand-in on loopback can be seen for what it is.
+* The one information good made to order is for the wrong place and was sold and paid out all the same. The request was "a travel guide: we
+  go to Hokkaido in January, our son is six"; the stand-in picked Kyoto, with "for December to February" and "with children under ten" right
+  and the city wrong, although Sapporo (the largest city of Hokkaido) was on the writer's list of choices. Nobody sent it back, because the
+  buyer in this demo cannot read either. What the demo shows is that fourteen processes, nine escrows and the books work; what the stand-in
+  chooses is no evidence about a real model, and a wrong choice here would be a real model's loss: the thing comes back.

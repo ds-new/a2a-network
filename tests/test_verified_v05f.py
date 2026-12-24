@@ -219,7 +219,7 @@ def test_the_version_before_can_read_what_this_one_writes(tmp_path):
             state = json.loads((n.state_dir / st.STATE).read_text())
             assert all(set(x) == V04_LISTING for x in state["sell"]["listings"].values()) and all(set(x) == V04_NEED for x in state["buy"]["needs"])
     asyncio.run(scenario())
-    assert V04_NEED | {"found"} == {f.name for f in dataclasses.fields(Need)} and V04_LISTING | {"least", "spec", "to_order", "lead_days"} == {f.name for f in dataclasses.fields(Listing)}
+    assert V04_NEED | {"found"} == {f.name for f in dataclasses.fields(Need)} and V04_LISTING | {"least", "spec", "to_order", "lead_days", "made_already"} == {f.name for f in dataclasses.fields(Listing)}
 
 
 @pytest.mark.parametrize("damage", ["a line in the middle", "the last line, which was finished", "a line is missing", "the snapshot is gone"])

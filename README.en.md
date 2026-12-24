@@ -99,31 +99,44 @@ all five: a request withdrawn, expired or never meant costs its maker nothing. T
 takes to make the thing — days that stand in the offer, that the buyer signs for, and that the escrow waits before allowing a refund.
 
 **2. The one who checked the claims overturned four of them.** The most important: "the share of requests met goes from 81% to 90%" left
-out a condition — that is where every maker can make everything; where each maker has half of the choices, ten seeds give 4 points more,
-which cannot be told from none. The other three: "it had not wronged anybody" is not so (101 of 190 "low-trust" refusals hit honest
+out a condition — that is where every maker can make everything; where each maker has half of the choices, **on v0.6's code** ten seeds give 3.5 points
+more, which cannot be told from none (on v0.7's code it is +3.6 points at p = 0.012, see point 3: the two sentences are about two different
+trees, which the fifteenth verification found run together in two documents). The other three: "it had not wronged anybody" is not so (101 of 190 "low-trust" refusals hit honest
 sellers); "deciding comes back between the rules and reading" contradicts its own table (it is below both); and half of the 86% on seed 28
 came from reading, not from making to order. All four are corrected in the documents.
 
-**3. Refunds now say why, and in a market where nobody can read that is worth 9 points.** A buyer who sends something back can say whether
-it was not as described (which counts against the seller) or simply not wanted after all (which **does not**). Over ten seeds where no
-buyer can read, and good things are therefore sent back: the share of requests met goes from 64.1% to 73.1% (+9.1 points, p = 0.002),
-**the honest sellers that the labelers warn about go from 9 a week to none**, the value created is 233 higher (p = 0.002) and 353 less is
-left unsold. Where everybody reads it makes no measurable difference — there, few honest goods come back in the first place.
+**3. Refunds now say why, and in a market where nobody can read that saves 9 wronged sellers and meets 4.4 more requests a week.** A buyer
+who sends something back can say whether it was not as described (which counts against the seller) or simply not wanted after all (which
+**does not**). Over ten seeds where no buyer can read, and good things are therefore sent back: **the honest sellers that the labelers warn
+about go from 9 a week to none** (p = 0.002), the value created is 233 higher (p = 0.002), 353 less is left unsold, and 4.4 more requests a
+week are met (p = 0.016).
+
+Two things here are stated differently after the fifteenth verification. **Half of the "+9.1 points" on the share met is the denominator
+shrinking** - somebody who gets what they wanted raises no further request that week (requests made: −6.0, p = 0.008); with the denominator
+held at the control arm the share is 4.6 points higher (p = 0.008). And **the mechanism does not stop one good thing coming back**: more of
+them come back than before (40.7 to 61.3 a week, p = 0.006). It stops those returns being counted against the seller, which is a different
+thing. Where everybody reads it makes no measurable difference — there, few honest goods come back in the first place.
 
 **4. Made to order moved onto a demo network of real processes, and on to information.** Fourteen separate processes, one agent each,
 nothing between them but HTTP and signatures: a tailor made a jacket against one person's request and sold it; a writer put a travel guide
 together out of its own files and sold it. The books balance, all 9 escrows paid out, every exit code 0 (`runs/v0.7/localnet.txt`; the same
 again from a clean clone). **This shows the processes work, not what a model would do** - the "model" in the demo is a local stand-in
-(`agora/sim/mock_llm.py`).
+(`agora/sim/mock_llm.py`). The fifteenth verification also found that the travel guide is **for the wrong place**: the request said "we go
+to Hokkaido in January, our son is six" and the stand-in picked Kyoto - season and child right, city wrong, with Sapporo on its own list of
+choices - and it sold and cleared all the same, because the buyer in this demo cannot read either. That is exactly what a wrong choice costs
+a real model: the thing comes back.
 
-**5. Whether "it decides" stays: the criterion is not met, so it stays off by default - but v0.6's "its principal is clearly worse off"
-does not hold either.** The criterion was written down and sent to the owner before the results were seen: the persons' benefit and the share
-of requests met both at least as good as reading, and no more than twice the questions. Measured on seed 41, which had not been used, with a
-quarter of the agents on the model: **the share met went 0.90 to 0.73 and the questions 43 to 211 (4.9x)**, so the criterion fails. But in
-that same week **the three persons' benefit went up, 14.06 to 56.29**, and the market's value with it - v0.6's "clearly worse off" does not
-hold here. Three or four persons over one week cannot settle it either way (the verifier of the claims worked out that two near-identical
-runs of the code differed by 79 on the same four persons). Two things do stand: **the questions are always four to five times as many**, and
-**no week has shown the share of requests met improving**. So it stays in the code and the documents, off by default, not recommended.
+**5. Whether "it decides" stays: the criterion is not met, so it stays off by default - but only one of its three parts was really
+decided.** The criterion was written down and sent to the owner before the results were seen: the persons' benefit and the share of requests
+met both at least as good as reading, and no more than twice the questions. Measured on seed 41, which had not been used, with a quarter of
+the agents on the model: **the questions went 43 to 211, 4.9x**, and that part fails outright. The other two cannot be decided at all. The
+share met falls from 0.90 to 0.73 in the table, but that is **nine of ten requests met against eight of eleven** (three persons in one week
+raise no more than that): Fisher's exact test gives p = 0.59, and in the same week the whole market's share met went up, 0.724 to 0.747. The
+persons' benefit went up too (14.06 to 56.29 for the three), so v0.6's "its principal is clearly worse off" is withdrawn - and "clearly
+better off" has no evidence either. One more thing must be said plainly: v0.6's run and v0.7's are not the same experiment (the model number
+reported differs, the code differs, and this week had two mechanisms the other did not), so the reversal on the money has three candidate
+explanations and none of them is ruled out. The conclusion: **off by default and not recommended; the one thing that holds is that it asks
+four to five times as many questions, and no week has measured the share met improving because of it.**
 `docs/DESIGN-v0.7.md` section 7 (Chinese).
 
 **6. Calling the API with the owner's own key is one command, and only the owner can run it.**
@@ -151,9 +164,9 @@ week, 18 were for things nobody in the market had; three fifths of what makers m
 on a condition.** In 144 cases Opus got all right: 90 things made as asked, 54 times rightly "cannot be made here" (answering
 nothing at all would score 54, so the 90 are what it earned). Without a model, making whatever comes off the line next, 24 were
 what was asked for. Over ten seeds of the market (a stand-in reads; the baseline is always "reads, nothing made to order"):
-**where every maker can make everything**, the share of requests met goes from 78.6% to 86.1% (+7.5 points, 95%: +4.5 to +10.5,
-p = 0.004); **where each maker has half of the choices**, 82.3% (+3.7 points, p = 0.014). No difference was found in the value
-created either way; of the 27.7 things made to order, 19.8 were bought by somebody and 11.1 by the agent that had asked. What v0.6
+**where every maker can make everything**, the share of requests met goes from 78.6% to 86.4% (+7.8 points, 95%: +4.8 to +10.7,
+p = 0.004); **where each maker has half of the choices**, 82.2% (+3.6 points, p = 0.012). No difference was found in the value
+created either way; of the 27.6 things made to order, 20.0 were bought by somebody and 12.3 by the agent that had asked. What v0.6
 wrote here ("from 81% to 90%, which holds") left the condition out, and half of the 86% on seed 28 came from reading, not from
 making to order — found by the thirteenth verification, `docs/DESIGN-v0.7.md` section 4.
 
@@ -524,10 +537,20 @@ How to put a node on the public Internet (HTTPS, limits, nothing inside your net
 
 ## What these results do not show
 
-- **This is a research prototype. Do not put real money into it.** Agents that took no part in the development have verified it twelve times, and found something every time: 95
-  problems in the four rounds of v0.4, and 99 in the eight since, 15 of them severe. The last one still found two severe ones, and nobody
-  independent has looked at what was repaired and changed after it.
-- **The real models that were tested are Sonnet 5.6 (v0.5) and Opus 5.6 (v0.6)**, and their answers were brought in batches by sub-agents, not over the API.
+- **This is a research prototype. Do not put real money into it.** Agents that took no part in the development have verified it fifteen times,
+  and found something every time: 95 problems in the four rounds of v0.4, 99 in the eight of v0.5 (15 of them severe), 22 in the code of v0.6
+  plus four claims that did not hold, and in v0.7 two more rounds of two agents each, which found four serious faults in the code and three
+  claims that would not stand. **The last of them ran after the version was already frozen, and still found money and goods wrong**: a thing
+  made to order that came back was made a second time, and a seller that locked late could have the escrow hold the buyer's money for a
+  second lead time on top of the days agreed (sixty days on a thirty-day order). Both are fixed here; nobody independent has looked at the
+  fixes themselves.
+- **The real models that were tested are Sonnet 5.6 (v0.5), Opus 5.6 (v0.6) and v0.7's batch (which reported itself as `claude-opus-5`)**, and their answers were brought in batches by sub-agents, not over the API.
+- **v0.7's two weeks have three persons with a model between them**, who raised ten and eleven requests in the week, so the share met in those
+  two columns tells good from bad in neither direction (Fisher's exact test: p = 0.59). The ten-seed arms are all read by a stand-in whose
+  error rates were measured on v0.6's batch, not on v0.7's.
+- **How small a difference ten seeds can see is bounded.** For the value created, the spread over ten seeds makes the 95% interval about ±135
+  wide, and at 80% power the smallest difference it could call significant is about 170, some 9% of the total. So "no difference was measured" means "this
+  design cannot see a difference smaller than that", not "there is none".
   The requests and offers are put together from templates and are tidier than what real shops write. In v0.6 each kind of market was run for a
   week or two, and the weeks in which the model decides have a handful of persons in them; the ten seeds that have statistics behind them were
   read by a stand-in. Two independent agents verified v0.6 afterwards (`docs/reports/v0.6-verification-13a.md`, `-13b.md`); what they

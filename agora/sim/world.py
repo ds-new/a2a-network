@@ -1448,7 +1448,9 @@ class World:
                     "purchases_per_person": round(total["purchases"] / n, 2), "shown_per_person": round(total["shown"] / n, 1),
                     "liked_of_shown": round(total["liked"] / max(1, total["shown"]), 4),
                     "mean_relevance": round(total["relevance"] / max(1, total["shown"]), 4),
-                    "needs_met": round(sum("satisfied" in x for x in needs) / len(needs), 3) if needs else None}
+                    "needs_met": round(sum("satisfied" in x for x in needs) / len(needs), 3) if needs else None,
+                    # of how many: a ratio over three people says nothing without it (the fifteenth verification read 0.9 as nine of ten by its own probe)
+                    "needs_met_of": [sum("satisfied" in x for x in needs), len(needs)]}
 
         def makers(which: list) -> dict:
             acc, rej = (sum(m.metrics.counters.get(k, 0) for m in which) for k in ("feedback_accept", "feedback_reject"))

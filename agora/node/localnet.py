@@ -821,7 +821,7 @@ def main(argv: list[str] | None = None) -> int:
         if (why := asyncio.run(why_silent(claude))):
             print(f"{claude['model']} does not answer: {why}\nNothing was started. Without it: --with-me", file=sys.stderr)
             return 2
-        print(f"{claude['model']} answers.", flush=True)
+        print(f"{claude['model']} answers at {claude['base_url']}.", flush=True)   # where, too: a stand-in on this machine answers under any name
     t0 = time.monotonic()
     try:
         nodes = write_configs(base, small=args.small, tick_seconds=args.tick_seconds, agents=args.agents, with_me=args.with_me,

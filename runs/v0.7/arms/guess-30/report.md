@@ -72,8 +72,8 @@ Information proposals that buyers' agents let through (most information is free 
 - input_needs_opened: 56
 - orders_by_first_touch: {'buyer-pull': 52}
 - makers_units_sold: 90
-- makers_units_unsold: 143
-- makers_unsold_at_cost: 3577.09
+- makers_units_unsold: 144
+- makers_unsold_at_cost: 3621.36
 - makers_inputs_left: 147
 - makers_markdowns: 388
 

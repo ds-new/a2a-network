@@ -94,12 +94,20 @@ def what_it_says(kind: str, text: str) -> dict | None:
     return {r["id"]: {"line": r["line"], "choose": sorted(r["choose"])} for r in said["requests"]}
 
 
-def cost(qs: list[dict]) -> tuple[float, int, int]:
-    """What it would cost to ask them all once, by the price list and by how long the questions and the answers were. (The system prompt is
-    the same in every question of a kind and is cached after the first, which this does not count: so it is the upper bound.)"""
+def cost(qs: list[dict]) -> tuple[float, int, int, float]:
+    """What it would cost to ask them all once, by the price list and by how long the questions and the answers were, and what it could come to at
+    most. Two things the lengths of the record cannot tell (the fifteenth verification):
+
+    * the system prompt is the same in every question of a kind and is cached after the first, which this does not count: that makes the figure too high,
+      by at most the caching discount on the prompt;
+    * a model that thinks before it answers is billed for the thinking, and no recorded answer holds any of it (only the text blocks were kept). At
+      ``max_tokens`` and the price of output that is far more than the answers themselves, so the figure can be much too low. The second number is that
+      bound: every answer as long as the model is allowed to make it."""
     in_chars = sum(c[0] + c[1] for q in qs for c in [q["chars"]])
     out_chars = sum(q["chars"][2] for q in qs)
-    return (in_chars / PER_TOKEN * PRICE["in"] + out_chars / PER_TOKEN * PRICE["out"]) / 1e6, in_chars, out_chars
+    dollars = (in_chars / PER_TOKEN * PRICE["in"] + out_chars / PER_TOKEN * PRICE["out"]) / 1e6
+    most = (in_chars / PER_TOKEN * PRICE["in"] + len(qs) * CLAUDE["max_tokens"] * PRICE["out"]) / 1e6
+    return dollars, in_chars, out_chars, most
 
 
 async def ask_them(qs: list[dict], out: Path, cfg: dict, at_once: int, timeout: float) -> list[dict]:
@@ -181,11 +189,13 @@ def main(argv: list[str] | None = None) -> int:
     if not args.model:         # the same model that answered before, so that the two answers can be held side by side
         args.model = Counter(q["by"] for q in qs if q["by"]).most_common(1)[0][0] if any(q["by"] for q in qs) else CLAUDE["model"]
     qs = sorted(qs, key=lambda q: q["key"])[: args.most]
-    dollars, in_chars, out_chars = cost(qs)
+    dollars, in_chars, out_chars, most = cost(qs)
     kinds = Counter(q["kind"] for q in qs)
     print(f"{len(qs)} questions ({', '.join(f'{n} {k}' for k, n in sorted(kinds.items()))}) from {record}")
     print(f"about {in_chars / PER_TOKEN / 1000:.0f}k tokens in and {out_chars / PER_TOKEN / 1000:.0f}k out: "
           f"some ${dollars:.2f} at {PRICE['in']:.0f}/{PRICE['out']:.0f} per million ({args.model}, and the price may have changed)")
+    print(f"the answers of the record carry no thinking, which is billed as output: with every answer as long as it is allowed to be "
+          f"({CLAUDE['max_tokens']} tokens) it would be ${most:.2f}. What it comes to lies between the two, nearer the first where the model thinks little.")
     if not args.yes:
         print("Nothing was sent. Run it again with --yes to ask, and set the key in " + args.key_env + ".")
         return 0

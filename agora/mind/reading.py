@@ -139,7 +139,8 @@ class Reader:
         the other can have them used up by noon; what has come in until the next one is read together. ``for_others``: to read what strangers
         ask for. That can take half of them at most, or somebody who invents requests could have them all, and nothing is read for our own principal.
         ``making``: to ask what is to be made for them, which has a quarter of its own inside that half (before v0.7 the two shared it, and reading what
-        strangers asked for came first: with a stream of odd requests, nothing was made for hours)."""
+        strangers asked for came first: with a stream of odd requests, nothing was made for hours). That quarter is at least one question a day, else a shop
+        that is allowed four to seven questions a day passes every check and silently never makes anything to order (the fifteenth verification)."""
         if self.calls_per_day is None:
             return True
         day, hours = divmod(clock.now(), 86400.0)
@@ -147,7 +148,8 @@ class Reader:
             self._calls, self._for_others, self._for_making = (day, 0), 0, 0
         now = self.calls_per_day * (0.25 + 0.75 * hours / 86400.0)
         mine = self._for_making if making else self._for_others - self._for_making
-        return self._calls[1] < now and (not for_others or (self._for_others < int(now / 2) and mine < int(now / 4)))
+        most = max(1, int(now / 4)) if making else int(now / 4)
+        return self._calls[1] < now and (not for_others or (self._for_others < int(now / 2) and mine < most))
 
     def unread(self, agent, needs: list, items: list) -> tuple[list, list]:
         """The requests and the offers there is something to find out about: of several that say the same, one, and if there are more than are read at a time, the

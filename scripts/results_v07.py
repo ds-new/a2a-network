@@ -1,6 +1,7 @@
 """The tables of runs/v0.7/RESULTS.md and RESULTS.en.md, from the runs in that folder.
 
-    python scripts/results_v07.py runs/v0.7            # writes both files
+    python scripts/results_v07.py runs/v0.7 zh         # writes RESULTS.md
+    python scripts/results_v07.py runs/v0.7 en         # writes RESULTS.en.md (one language a run)
 
 Nothing in them is typed by hand: a number that is not in the runs is not in the tables. Every "difference" is paired by seed; the interval
 is Student's t at 95%, and p comes from an exact permutation test over the signs of the paired differences (2^10 = 1024 ways for ten seeds).
@@ -70,7 +71,7 @@ KEYS = [
     ("requests", "words", "requests", L("提出的需求（条）", "requests made"), 1),
     ("wrong", "words", "sent_back_not_what_was_asked_for", L("买错了退回去（次）", "sent back: not what was asked for"), 1),
     ("read_wrong", "words", "read_and_paid_for_not_what_was_asked_for", L("买错的文章（篇）", "paid for, and not what was asked for"), 1),
-    ("not_wanted", "merchants", "as_described_and_not_wanted", L("买家自己不要了（次）", "sent back though as described"), 1),
+    ("not_wanted", "merchants", "as_described_and_not_wanted", L("　其中说了「东西没问题，我不要了」", "  of them called as described and not wanted"), 1),
     ("honest_sent_back", "safety", "honest_goods_sent_back", L("好货被退回去（件）", "honest goods sent back"), 1),
     ("honest_labelled", "safety", "honest_sellers_labelled", L("被标注方警告的老实卖家", "honest sellers labelled"), 1),
     ("bad_labelled", "safety", "bad_sellers_labelled", L("被警告的骗子", "bad sellers labelled"), 1),
@@ -128,6 +129,13 @@ def weeks(root: Path) -> list[str]:
            L("答题的十二个子智能体都把自己的模型号报为 `claude-opus-5`（v0.6 那一批报的是 `claude-opus-5-6`），每条回答旁边都记着报的是什么。",
              "Each of the twelve sub-agents that answered reported its own model as `claude-opus-5` (v0.6's reported `claude-opus-5-6`); "
              "every answer line carries what was reported."), ""]
+    out += [L("这两周跑在把这两个数写下来之前（`needs_met_of`，这一版加的）。第十五次验收用自己的探针把两周都重放了一遍，量出来的是："
+              "**只读 9/10，自己决定 8/11**（有模型的三个人），其余 21 人是 69/92 和 68/88。所以「0.9 → 0.727」是**少满足一条、多提出一条**："
+              "按这两个数做 Fisher 精确检验，p = 0.59。",
+              "These two weeks were run before the version that writes those two numbers down (`needs_met_of`, added here). The fifteenth verification "
+              "replayed both weeks with a probe of its own and measured: **9/10 reading and 8/11 deciding** for the three persons with the model, and "
+              "69/92 and 68/88 for the other 21. So \"0.9 to 0.727\" is **one need fewer met and one need more raised**: Fisher's exact test on those "
+              "two gives p = 0.59."), ""]
     cols = [L("只读，规则决定", "reads, the rules decide")] + ([L("它自己决定", "it decides")] if decides else [])
     out += head("", *cols)
     arms = [reads] + ([decides] if decides else [])
@@ -135,6 +143,13 @@ def weeks(root: Path) -> list[str]:
     def persons(w: dict, key: str, who: str = "model") -> str:
         p = ((w["report"].get("models") or {}).get("persons") or {}).get(who) or {}
         return f"{p.get(key)}" if key in p else "-"
+
+    def how_many(w: dict, who: str = "model") -> str:
+        """Of how many. A ratio over three people says nothing without it (the fifteenth verification). Runs made before this version wrote the two
+        numbers down do not have them; what they are for these two weeks is said under the table."""
+        got = ((w["report"].get("models") or {}).get("persons") or {}).get(who) or {}
+        of = got.get("needs_met_of")
+        return f"{of[0]} / {of[1]}" if of else "-"
     rows = [(L("整个市场：提出的需求", "the whole market: requests made"), lambda w: w["report"]["words"]["requests"]),
             (L("整个市场：满足的", "the whole market: met"), lambda w: w["report"]["words"]["met"]),
             (L("整个市场：满足率", "the whole market: share met"), lambda w: w["report"]["words"]["share_met"]),
@@ -142,8 +157,10 @@ def weeks(root: Path) -> list[str]:
             (L("归个人", "to persons"), lambda w: w["report"]["welfare"]["to_persons"]),
             (L("有模型的人：每人获益", "persons with the model: surplus each"), lambda w: persons(w, "surplus_per_person")),
             (L("有模型的人：需求满足率", "persons with the model: needs met"), lambda w: persons(w, "needs_met")),
+            (L("　（满足的／提出的）", "  (met / raised)"), lambda w: how_many(w)),
             (L("其余的人：每人获益", "the others: surplus each"), lambda w: persons(w, "surplus_per_person", "rules")),
             (L("其余的人：需求满足率", "the others: needs met"), lambda w: persons(w, "needs_met", "rules")),
+            (L("　（满足的／提出的）", "  (met / raised)"), lambda w: how_many(w, "rules")),
             (L("按需定制（件）／其中有人买的", "made to order / of them bought"),
              lambda w: f'{w["report"]["words"].get("made_as_asked", 0)} / {w["report"]["words"].get("of_them_bought", 0)}'),
             (L("问模型的次数", "questions to the model"), lambda w: (w["report"].get("models") or {}).get("calls")),
@@ -159,6 +176,9 @@ def main() -> int:
     out = [L("# v0.7 的结果", "# v0.7: the numbers"), "",
            L("由 `python scripts/results_v07.py runs/v0.7` 从这个文件夹里的运行记录生成。每个「差」按种子配对，95% 是 Student t 区间，p 是对配对差的符号做的精确置换检验。",
              "Made by `python scripts/results_v07.py runs/v0.7` from the runs in this folder. Every difference is paired by seed; 95% is a Student t interval, and p comes from an exact permutation test over the signs of the paired differences."),
+           "",
+           L("两件事在读表之前要知道（第十五次验收指出的）：**区间和 p 来自两种检验**——区间是正态的近似，p 是精确的；少数几行里区间不含 0 而 p 却大于 0.05（计数这种离散的数上更容易这样），这时候以 p 为准。**十个种子的 p 最小只能是 0.002**（1024 种符号里算上原样和镜像那两种），所以「p = 0.002」读作「十个种子一边倒」，不是更精确的东西。",
+             "Two things to know before reading the tables (the fifteenth verification): **the interval and the p come from two different tests** - the interval is the normal approximation, the p is exact. In a few rows the interval excludes zero while p is above 0.05 (counts, being discrete, do this more easily); there the p is the one to believe. **Over ten seeds the smallest p the test can give is 0.002** (the identity and its mirror are always counted among the 1024 sign patterns), so \"p = 0.002\" reads as \"all ten seeds went the same way\", not as anything finer."),
            "", L("## 1. 十个种子的对照（一周的市场，56 个智能体）", "## 1. Ten seeds (a week of the market, 56 agents)")]
     out += table(root, "order1", "order0", L("按需定制", "made to order"), L("不定制", "nothing to order"),
                  L("### 1.1 按需定制，每个厂商什么都能做（替身来读）", "### 1.1 Made to order, every maker can make everything (a stand-in reads)"))
@@ -170,6 +190,9 @@ def main() -> int:
                  L("### 1.4 退货说原因，在一个谁都不会读的市场里", "### 1.4 Returns that say why, in a market where nobody reads"))
     out += table(root, "why1", "why0", L("说原因", "says why"), L("不说", "says nothing"),
                  L("### 1.5 ……在一个人人都会读的市场里（替身）", "### 1.5 ... in a market where everybody reads (a stand-in)"))
+    out += table(root, "order1", "guess", L("按需定制", "made to order"), L("定制之外还碰运气", "and batches at a guess too"),
+                 L("### 1.6 定制之外还让厂商碰运气做（第十五次验收：这一组一直在记录里，没进过表）",
+                   "### 1.6 ... with makers also making batches at a guess (the fifteenth verification: recorded all along, in no table until now)"))
     out += weeks(root)
     name = "RESULTS.md" if ZH else "RESULTS.en.md"
     (root / name).write_text("\n".join(out) + "\n", encoding="utf-8")
