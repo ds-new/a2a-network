@@ -160,6 +160,7 @@ async def run_world(cfg: SimConfig, out_dir: Path, verbose: bool = True) -> dict
             stats = await world.run_round(r)
             if verbose:
                 print(_fmt_round(stats), flush=True)
+        await world.wind_up()
         report = world.report()
     finally:
         await world.close()
@@ -260,6 +261,8 @@ def main() -> int:
     ap.add_argument("--as-before", choices=("all", "makers"), nargs="?", const="all", default="",
                     help="as before v0.8, in the economy as it is now: makers show nothing that they could make, and what is sold out stays on offer; and (all) buyers do not know what they "
                          "may still spend, broadcast a request once, and bargain over the same thing again")
+    ap.add_argument("--trial", type=float, default=60.0, metavar="HOURS", help="what a person gets from a seller of whom they have never kept anything is paid out so long after "
+                                                                               "it came, though it looks right: found out in that time, it goes back (0: at once, as before v0.8)")
     ap.add_argument("--banks", type=int, default=1, help="with an account at each for everybody, and an equal part of their money")
     ap.add_argument("--carriers", type=int, default=1)
     ap.add_argument("--down", action="append", default=[], metavar="NAME:FROM-TO", help="a service that is away from that hour to that: escrow-a:168-216, bank:168-216, swiftship:168-216")
@@ -330,7 +333,7 @@ def main() -> int:
                   scammers=not args.no_scammers, llm=args.llm, llm_looks_on=args.llm_looks_on, llm_decides=args.llm_decides, words=args.words, exact_words=args.exact_words,
                   stand_in=None if args.stand_in is None else dict(zip(("takes_wrong", "overlooks", "asks"), args.stand_in)), trajectories=args.trajectories,
                   to_order=args.to_order, on_the_spot=args.at_a_guess_too, needs_are_needs=args.needs_keep_their_worth, say_why=args.say_why,
-                  lead_days=args.lead_days, one_off=args.one_off, hurry=args.hurry, waiting=args.waiting,
+                  trial=args.trial, lead_days=args.lead_days, one_off=args.one_off, hurry=args.hurry, waiting=args.waiting,
                   shelf=args.shelf, shelf_days=args.shelf_days, shows=args.shows, as_before=args.as_before, banks=args.banks, carriers=args.carriers, failover=not args.no_failover,
                   down=tuple((name, *map(float, when.split("-"))) for name, when in (x.rsplit(":", 1) for x in args.down)),
                   producer_learning=not args.no_producer_learning, seller_push=not args.no_seller_push, news_only=not args.old_doors, private_prices=not args.no_private_prices, publish=not args.no_publishing,

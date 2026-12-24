@@ -199,6 +199,7 @@ class SimConfig:
     opening_stock: bool = False   # makers open with full shelves and inputs that never run out
     budgets: bool = True          # persons have a week's budget, and want less of what they just bought
     detect: float = 0.7           # chance that a counterfeit is recognized on arrival
+    trial: float = 60.0           # hours: what a person gets from a seller of whom they have never kept anything is not paid out before that, though it looks right
     find_out: float = 0.85        # ... and if not, that its owner finds out within a few days
     defects: float = 0.08         # chance that honest goods arrive broken, for the worst maker (none for a perfect one)
     say_why: float = 1.0          # share of persons who say, when they send something back, whether it was not as described or not what they wanted after all
@@ -327,7 +328,7 @@ class Principal:
         """What has been paid for and has not come yet (kind, category, how much). They know of it: who has ordered a jacket does not order another one the next day
         because the first is still being made, and has less to spend. (Until v0.8 everything came at once, and there was nothing to know.)"""
         orders = self.agent.open_orders.values() if self.agent is not None and self.world.cfg.budgets else ()
-        return [(o["kind"], jws_decode_unverified(o["offer"])[1]["category"], float(o["amount"])) for o in orders if not o.get("returning")]
+        return [(o["kind"], jws_decode_unverified(o["offer"])[1]["category"], float(o["amount"])) for o in orders if not o.get("returning") and not o.get("kept")]
 
     def left(self) -> float:
         """What is left of the week's budget."""
@@ -353,6 +354,19 @@ class Principal:
         self.worth[offer["offerId"]].append(self.valuation(offer) * self.after_waiting(self.picked_at.pop(offer["offerId"], None)))
         self.owned.append((clock.now(), offer["kind"], offer["category"]))
         self.spent.append((clock.now(), amount))
+
+    def gave_back(self, offer: dict, amount: float) -> None:
+        """It was theirs for a day or two, and was not what it seemed to be."""
+        if self.worth.get(offer["offerId"]):
+            self.worth[offer["offerId"]].pop()
+        for i in reversed(range(len(self.owned))):
+            if tuple(self.owned[i][1:]) == (offer["kind"], offer["category"]):
+                del self.owned[i]
+                break
+        for i in reversed(range(len(self.spent))):
+            if abs(self.spent[i][1] - amount) < 1e-9:
+                del self.spent[i]
+                break
 
     def after_waiting(self, since: float | None) -> float:
         """What is left of the worth of a thing that comes so long after it was asked for or picked out."""
@@ -588,8 +602,12 @@ class World:
         self._a2a_prev = 0.0
         self._seq = 0
         self.bad: set[str] = set()                    # every identity and account of a bad actor
-        self.discoveries: list[tuple[float, ConsumerAgent, str, str]] = []   # (when, who, settlement, seller): fakes not recognized
-        self.found_out = 0
+        self.discoveries: list[tuple[float, ConsumerAgent, str, dict, str]] = []   # (when, who, order, offer, seller): fakes not recognized
+        self._may_find_out: set[str] = set()          # orders for which that has been decided
+        self._settled: dict[str, str] = {}            # orders that were completed -> their settlement
+        self.found_out = 0                            # ... too late to have the money back
+        self.sent_back_later = 0                      # ... and in time
+        self._began = self.vclock.now()               # when the first round was
         self.scam_shops = 0
         self.on_offer: list[tuple[float, float, dict, dict]] = []    # (when, price, offer, properties), where words matter
         self.answered: Counter = Counter()         # ... what sellers answered requests with: the right thing, or something else
@@ -931,6 +949,8 @@ class World:
         self.buy_faces = persons + self.buy_faces + [n.buyer for n in self.labs]
         for face in self.buy_faces if cfg.as_before == "all" else ():
             face.as_before = True
+        for c in persons if cfg.as_before != "all" else ():
+            c.trial_s = cfg.trial * HOUR
         for face in (*self.buy_faces, *self.sellers) if not cfg.failover else ():
             face.there = list                      # type: ignore[method-assign]
             face._another_way = lambda: False      # type: ignore[attr-defined]
@@ -1021,7 +1041,7 @@ class World:
             meta = self.meta[m.did]
             if meta["honest"] or meta["role"] != "maker" or meta.get("gone") or r - meta["since"] < 4:
                 continue
-            lately = sum(1 for d in self.deals if d["seller"] == m.did and d["round"] >= r - 3)
+            lately = sum(o.get("at", 0.0) >= clock.now() - 3 * self.cfg.round_hours * HOUR for o in m._orders.values())
             known = bool(self.labelers[0].store.labels_by_subject.get(m.did)) or len(m.blocked_by) >= 3
             if lately and not known:
                 continue
@@ -1168,14 +1188,25 @@ class World:
 
     # ------------------------------------------------------------------ rounds
     async def _find_out(self) -> None:
-        """Some who took a counterfeit for the real thing learn better, days after they paid for it."""
+        """Some who took a counterfeit for the real thing learn better, a day or three after it came. If its money is still with the escrow it goes back
+        (``trial``); if not, there is only the complaint."""
         now = clock.now()
         due = [d for d in self.discoveries if d[0] <= now]
         self.discoveries = [d for d in self.discoveries if d[0] > now]
-        for _, face, settlement, seller in due:
-            self.principals[face.did].found_out(seller)   # type: ignore[attr-defined]
-            await face.complain(settlement)
-            self.found_out += 1
+        for _, face, eid, offer, seller in due:
+            p = self.principals[face.did]
+            p.found_out(seller)                           # type: ignore[attr-defined]
+            if eid in face.open_orders:
+                p.sent_back.add(offer["offerId"])         # type: ignore[attr-defined]
+                need = (face.open_orders[eid].get("ctx") or {}).get("need")
+                for _, outcome in await face.judge(eid, False, 1, p.why_back(offer)):         # type: ignore[attr-defined]
+                    self._log_deal(face, outcome)
+                if need in self.need_log:                 # (they do not have it after all)
+                    self.need_log[need].pop("satisfied", None)
+                self.sent_back_later += 1
+            elif eid in self._settled:
+                await face.complain(self._settled[eid])
+                self.found_out += 1
 
     def _payday(self, r: int) -> None:
         """A new week, a new week's money, and their agents may spend it. (Before v0.8 nobody was paid after the first week: whoever ran the market for longer
@@ -1186,7 +1217,35 @@ class World:
             p = self.principals[c.did]
             self._fund(p.key.did, p.week)          # type: ignore[attr-defined]
 
+    async def wind_up(self, days: float = 6.0) -> None:
+        """After the last round: nobody asks for anything new, looks around or makes anything for the shelf, but what is on order is made and sent, what has arrived is
+        tried out, and every order comes to its end. (Before v0.8 a run stopped in the middle of all this. That was no matter while everything was over in the
+        moment it was paid for; now the last days of a run would look worse the longer its orders take.)"""
+        for _ in range(round(days * 24 / self.cfg.round_hours)):
+            if not any(face.open_orders for face in self.buy_faces) and not self.discoveries:
+                break
+            self._who_is_away()
+            await self._find_out()
+            for m in self.sellers:
+                await m.follow_up_orders()
+            for a in (*self.banks, *self.carriers, *self.escrows):
+                if a.did not in self._away:
+                    await a.upkeep()
+            for face in self.buy_faces:
+                for _, o in await face.settle_waiting():
+                    self._log_deal(face, o)
+                    if o["status"] == "completed" and self.buyer_role[face.did] == "person":
+                        self.by_person[face.did].update(purchases=1, surplus=o["worth"] - o["amount"], spent=o["amount"])
+                for n in face.profile.needs:              # (what came after the last round came all the same)
+                    if n.need_id in self.need_log and n.status == "satisfied" and "satisfied" not in self.need_log[n.need_id]:
+                        self.need_log[n.need_id].update(satisfied=clock.now(), satisfied_round=len(self.rounds))
+            for a in self.agents:
+                await a.idle()
+            self.vclock.advance(self.cfg.round_hours * HOUR)
+
     async def run_round(self, r: int) -> dict:
+        if not self.rounds:
+            self._began = clock.now()
         self._who_is_away()
         self._payday(r)
         await self._find_out()
@@ -1268,25 +1327,36 @@ class World:
     def _log_deals(self, r: int, reports: list[dict]) -> None:
         for face, rep in zip(self.buy_faces, reports):
             for o in rep["purchases"]:
-                if o["status"] not in ("completed", "refunded"):
-                    continue
-                lst = self.truth.get(o["offerId"])
-                if (o["status"] == "completed" and lst is not None and not lst.honest and self.buyer_role[face.did] == "person"
-                        and self.rng.random() < self.cfg.find_out):
-                    self.discoveries.append((clock.now() + self.rng.uniform(24, 72) * HOUR, face, o["settlement"], o["producer"]))
-                worth = None
-                if o["status"] == "completed" and self.buyer_role[face.did] == "person":
-                    worth = o["worth"] = self.principals[face.did].worth_of(o["offer"])   # type: ignore[attr-defined]
-                self.deals.append({
-                    "worth": worth, "round": r, "status": o["status"], "buyer": face.did, "buyer_role": self.buyer_role[face.did],
-                    "seller": o["producer"], "seller_role": self.meta.get(o["producer"], {}).get("role", "?"),
-                    "kind": o["kind"], "category": o["category"], "amount": o["amount"], "quantity": o.get("quantity", 1),
-                    "unit_price": o.get("unitPrice"), "list_price": o.get("listPrice"),
-                    "first": TOUCH.get(o.get("firstSeen") or o.get("via"), "other"),
-                    "last": TOUCH.get(o.get("via"), "other"), "why": o.get("why"),
-                    "honest": lst is None or lst.honest, "purpose": o.get("purpose", "use"), "quotes": o.get("quotes", 1), "tested": bool(o.get("tested")),
-                    "quality": None if lst is None else (lst.quality if lst.honest else 0.0),
-                    "cost": None if lst is None else self._cost_of(o, lst)})
+                self._log_deal(face, o)
+
+    def _log_deal(self, face: ConsumerAgent, o: dict) -> None:
+        """``round``: in which it was ordered, whenever it comes to a close (``closed``). What is ordered in the last week belongs to that week, though some of it
+        is made and tried out after the end of it (see ``wind_up``)."""
+        if o["status"] not in ("completed", "refunded", "delivered"):
+            return
+        lst, person, eid, now = self.truth.get(o["offerId"]), self.buyer_role[face.did] == "person", o.get("escrowId"), len(self.rounds)
+        if o["status"] != "refunded" and lst is not None and not lst.honest and person and eid not in self._may_find_out:
+            self._may_find_out.add(eid)
+            if self.rng.random() < self.cfg.find_out:
+                self.discoveries.append((clock.now() + self.rng.uniform(24, 72) * HOUR, face, eid, o["offer"], o["producer"]))
+        if o["status"] == "delivered":
+            return
+        worth = None
+        if o["status"] == "completed":
+            self._settled[eid] = o["settlement"]
+            if person:
+                worth = o["worth"] = self.principals[face.did].worth_of(o["offer"])   # type: ignore[attr-defined]
+        self.deals.append({
+            "worth": worth, "round": min(now, int((o.get("orderedAt", clock.now()) - self._began) / (self.cfg.round_hours * HOUR) + 1e-6)), "closed": now,
+            "status": o["status"], "buyer": face.did, "buyer_role": self.buyer_role[face.did],
+            "seller": o["producer"], "seller_role": self.meta.get(o["producer"], {}).get("role", "?"),
+            "kind": o["kind"], "category": o["category"], "amount": o["amount"], "quantity": o.get("quantity", 1),
+            "unit_price": o.get("unitPrice"), "list_price": o.get("listPrice"),
+            "first": TOUCH.get(o.get("firstSeen") or o.get("via"), "other"),
+            "last": TOUCH.get(o.get("via"), "other"), "why": o.get("why"),
+            "honest": lst is None or lst.honest, "purpose": o.get("purpose", "use"), "quotes": o.get("quotes", 1), "tested": bool(o.get("tested")),
+            "quality": None if lst is None else (lst.quality if lst.honest else 0.0),
+            "cost": None if lst is None else self._cost_of(o, lst)})
 
     def _cost_of(self, outcome: dict, lst: Listing) -> float:
         """What a unit cost its maker: that is written down with the order (a thing can be made in a batch today, and by the piece next week)."""
@@ -1318,9 +1388,8 @@ class World:
                     grp[g]["need_buys" if o.get("why") == "need" else "principal_buys"].append(1)
                 grp[g]["deal_" + o["status"]].append(1)
             for nid in rep["needs_satisfied"]:
-                if nid in self.need_log:
-                    self.need_log[nid]["satisfied"] = clock.now()
-                    self.need_log[nid]["satisfied_round"] = r
+                if nid in self.need_log and "satisfied" not in self.need_log[nid]:
+                    self.need_log[nid].update(satisfied=clock.now(), satisfied_round=r)
             grp[g]["received"].append(rep["received"])
             reasons[g].update(rep["reasons"])
         out: dict = {"round": r, "groups": {}, "labels_issued": n_labels}
@@ -1353,7 +1422,7 @@ class World:
         out["x_train_loss"] = round(statistics.fmean(trained), 4) if trained else None
         out["produced"] = sum(p["produced"] for p in prod)
         out["production_blocked"] = sum(p.get("blocked", 0) for p in prod)
-        mine = [d for d in self.deals if d["round"] == r and d["status"] == "completed"]
+        mine = [d for d in self.deals if d["closed"] == r and d["status"] == "completed"]
         out["deals"] = len(mine)
         out["deals_by_first_touch"] = dict(Counter(d["first"] for d in mine))
         out["input_orders"] = sum(1 for d in mine if d["purpose"] == "input")
@@ -1507,8 +1576,8 @@ class World:
         returned = [d for d in mine if d["honest"] and d["status"] == "refunded"]
         labelled = {p["subject"] for lb in self.labelers for _, p in lb.store.labels.values()}
         return {
-            "counterfeits_ordered": len(fakes), "recognized_on_arrival": len(fakes) - len(kept),
-            "paid_for": len(kept), "found_out_later": self.found_out,
+            "counterfeits_ordered": len(fakes), "recognized_on_arrival": len(fakes) - len(kept) - self.sent_back_later,
+            "paid_for": len(kept), "found_out_later": self.found_out, "found_out_in_time": self.sent_back_later,
             "paid_to_bad_actors": round(paid, 2), "share_of_persons_spending": round(paid / spent, 4) if spent else 0.0,
             "persons_hurt": len({d["buyer"] for d in kept}),
             "names_the_counterfeit_seller_used": self.scam_shops,

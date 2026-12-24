@@ -110,6 +110,13 @@ class WordedPrincipal(Principal):
             self.spent.append((clock.now(), amount))
 
 
+    def gave_back(self, offer: dict, amount: float) -> None:
+        super().gave_back(offer, amount)
+        for a in self.asked:
+            if a.get("got") == offer["offerId"]:
+                a["met"], a["got"] = None, None
+
+
 lines = words.lines
 
 

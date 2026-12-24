@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import clock
+from ..crypto import jws_decode_unverified
 from ..mind.profile import Need
 from ..protocol.store import parse
 
@@ -588,7 +589,10 @@ def catch_up(agent, entries: list[dict], on_end=None) -> None:
 def needs_wait_for_their_orders(b) -> None:
     """After a restart: a need whose order is paid and not closed is not ordered a second time."""
     waiting = {(o.get("ctx") or {}).get("need") for o in b.open_orders.values() if not o.get("returning")}
+    here = {(o.get("ctx") or {}).get("need"): jws_decode_unverified(o["offer"])[1]["offerId"] for o in b.open_orders.values() if o.get("kept")}
     for n in b.profile.needs:
+        if n.need_id in here and n.status in ("open", "pending"):       # they have it, and its money is still with the escrow
+            n.status, n.satisfied_by = "satisfied", here[n.need_id]
         if n.status in ("open", "pending"):
             n.status = "pending" if n.need_id in waiting else "open"
 
