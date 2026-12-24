@@ -1,8 +1,19 @@
-The runs in this folder were made on 2026-12-24. Claude Opus 5.6 answered through a queue (agora/sim/relay.py): who brought the answers, and what they
-were told, is in docs/reports/v0.7-worker.md. Every answer is in the answers.jsonl of its folder, with who gave it and under which prompt.
+The runs in this folder were made on 2026-12-24. The weeks' questions were answered through a queue (agora/sim/relay.py) by twelve sub-agents of the lead;
+what they were told is in docs/reports/v0.7-worker.md. Every answer is in the answers.jsonl of its folder, with who gave it and under which prompt.
+Each of the twelve reported its own model as **claude-opus-5** (v0.6's thirty-six reported claude-opus-5-6); that is what stands in every answer line. They
+report what their own system information says, and the lead cannot check it.
+
+  the code         Three trees are in play; the fingerprint is of agora/**/*.py and page.html, by the recipe at the end of this file.
+                   a1a1db6  d8f202af18b85c27...  the arms and both weeks ran on this tree
+                   d2afdb8  1cccfdf129efd7f1...  the same code, plus how two numbers are counted (who bought a thing made to order; who asked for the
+                                                 words that were answered). Four arm seeds were run again on it so that every seed reports the same way.
+                   63743d2  8f2f5b37cd49aa84...  the delivered code: the five fixes of the fourteenth verification came after the runs. They touch what a
+                                                 buyer will wait for, what a question that was never put means, and how a thing made to order is written
+                                                 down - none of which can change a run in which no offer carried leadDays, every question was put, and
+                                                 nothing was restored from disk. The suite and the tables were made again on this tree.
 
   arms/           the ten-seed comparisons (a stand-in reads; no model, so they can be run again by anybody)
-  week-reads/     a week of the market, seed 41, a quarter of the agents have Opus 5.6, which reads; the rules decide
+  week-reads/     a week of the market, seed 41, a quarter of the agents have the model, which reads; the rules decide
   week-decides/   the same week, the same quarter, and the model decides as well
   localnet.txt    one run of the demo network of real processes with makers that make to order (the model is stood in for by
                   agora/sim/mock_llm.py: what it decides is no evidence of what a real model would do; the point is that the processes work)

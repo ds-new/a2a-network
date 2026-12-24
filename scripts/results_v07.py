@@ -123,8 +123,11 @@ def weeks(root: Path) -> list[str]:
     reads, decides = week(root, "week-reads"), week(root, "week-decides")
     if reads is None:
         return []
-    out = ["", L("## 2. Opus 5.6 的一周（没见过的种子 41，四分之一的智能体有模型）",
-                 "## 2. A week with Opus 5.6 (seed 41, not used before; a quarter of the agents have the model)"), ""]
+    out = ["", L("## 2. Opus 的一周（没见过的种子 41，四分之一的智能体有模型）",
+                 "## 2. A week with Opus (seed 41, not used before; a quarter of the agents have the model)"), "",
+           L("答题的十二个子智能体都把自己的模型号报为 `claude-opus-5`（v0.6 那一批报的是 `claude-opus-5-6`），每条回答旁边都记着报的是什么。",
+             "Each of the twelve sub-agents that answered reported its own model as `claude-opus-5` (v0.6's reported `claude-opus-5-6`); "
+             "every answer line carries what was reported."), ""]
     cols = [L("只读，规则决定", "reads, the rules decide")] + ([L("它自己决定", "it decides")] if decides else [])
     out += head("", *cols)
     arms = [reads] + ([decides] if decides else [])

@@ -63,6 +63,27 @@ are (`[[sell.line]]`). When somebody asks for something that is not on your shel
 the one thing that is asked for, makes as many as were asked for, and goes to their door with it; if it cannot be put together
 from your choices, nothing is made. For Opus, write `name = "claude-opus-5-6"`.
 
+### The one command for the owner: check it with your own key (v0.7)
+
+Every "real model" result in this repository was answered by sub-agents in batches, not over the API. To check it yourself, with your own key:
+
+```bash
+export ANTHROPIC_API_KEY=your-key
+python -m agora.ask_again runs/v0.6/final/week-reads-to-order/seed28
+```
+
+Without `--yes` it **sends nothing at all**: it prints how many cases there are and what they would cost. Then:
+
+```bash
+python -m agora.ask_again runs/v0.6/final/week-reads-to-order/seed28 --yes --model claude-opus-5-6
+```
+
+It sends the recorded cases to the API as they were and compares the answer of the time with the answer now: how many agree, how many do
+not, and each one that does not. Answers are kept in the file given by `--out`, so a stopped run goes on from where it was. The records that
+can be checked: `runs/v0.6/final/*/seed*` (v0.6's two weeks and the made-to-order cases), `runs/v0.7/week-reads`, `runs/v0.7/week-decides`.
+Cases that go on from another are left out (their answer depends on the one before, so asking them alone means nothing); the command says how
+many it skipped.
+
 ## v0.7: verified first, then changed accordingly
 
 What the owner asked for was "carry out the suggestions". The first thing done in this version was to have two independent agents,
@@ -89,7 +110,28 @@ buyer can read, and good things are therefore sent back: the share of requests m
 **the honest sellers that the labelers warn about go from 9 a week to none**, the value created is 233 higher (p = 0.002) and 353 less is
 left unsold. Where everybody reads it makes no measurable difference — there, few honest goods come back in the first place.
 
-**4. One lesson.** The most expensive fault (things made that nobody bought) had been through dozens of ten-seed runs and nobody saw it,
+**4. Made to order moved onto a demo network of real processes, and on to information.** Fourteen separate processes, one agent each,
+nothing between them but HTTP and signatures: a tailor made a jacket against one person's request and sold it; a writer put a travel guide
+together out of its own files and sold it. The books balance, all 9 escrows paid out, every exit code 0 (`runs/v0.7/localnet.txt`; the same
+again from a clean clone). **This shows the processes work, not what a model would do** - the "model" in the demo is a local stand-in
+(`agora/sim/mock_llm.py`).
+
+**5. Whether "it decides" stays: the criterion is not met, so it stays off by default - but v0.6's "its principal is clearly worse off"
+does not hold either.** The criterion was written down and sent to the owner before the results were seen: the persons' benefit and the share
+of requests met both at least as good as reading, and no more than twice the questions. Measured on seed 41, which had not been used, with a
+quarter of the agents on the model: **the share met went 0.90 to 0.73 and the questions 43 to 211 (4.9x)**, so the criterion fails. But in
+that same week **the three persons' benefit went up, 14.06 to 56.29**, and the market's value with it - v0.6's "clearly worse off" does not
+hold here. Three or four persons over one week cannot settle it either way (the verifier of the claims worked out that two near-identical
+runs of the code differed by 79 on the same four persons). Two things do stand: **the questions are always four to five times as many**, and
+**no week has shown the share of requests met improving**. So it stays in the code and the documents, off by default, not recommended.
+`docs/DESIGN-v0.7.md` section 7 (Chinese).
+
+**6. Calling the API with the owner's own key is one command, and only the owner can run it.**
+`python -m agora.ask_again runs/v0.6/final/week-reads-to-order/seed28` sends the recorded cases to the real API as they were and compares
+each answer with the one given at the time; without `--yes` it only estimates what it would cost and sends nothing; answers are kept, so it
+can be stopped and resumed. There is no key on this machine, and there should be none.
+
+**7. One lesson.** The most expensive fault (things made that nobody bought) had been through dozens of ten-seed runs and nobody saw it,
 because those runs counted "requests met" and "value created" and never "who ended up buying the thing that was made for one request".
 **What you do not count will not surface, however many times you run it.**
 
@@ -512,7 +554,7 @@ The longer list is in section 17 of the [architecture](docs/ARCHITECTURE.md), wh
 | [Node](docs/NODE.md) | running your own agent: configuration, files, the public Internet, the page, connecting a model (Chinese) |
 | [Scale](docs/SCALE.md) | 56 to 1000 agents (Chinese) |
 | [Design and record of v0.7](docs/DESIGN-v0.7.md) | What the two independent verifications found, two things the lead got wrong, what changed (Chinese) |
-| [The numbers of v0.7](runs/v0.7/RESULTS.en.md) | Five comparisons over ten seeds, and two weeks with Opus 5.6 |
+| [The numbers of v0.7](runs/v0.7/RESULTS.en.md) | Five comparisons over ten seeds, and two weeks with Opus |
 | [Design and record of v0.6](docs/DESIGN-v0.6.md) | Opus 5.6 as the agents: baseline, diagnosis, what was changed and what was withdrawn (Chinese) |
 | [Results of v0.6](runs/v0.6/RESULTS.en.md) | all tables, made from the records |
 | [Design and record of v0.5](docs/DESIGN-v0.5.md) | why it is the way it is, what was tried and dropped (Chinese) |

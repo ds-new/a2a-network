@@ -120,20 +120,22 @@ Made by `python scripts/results_v07.py runs/v0.7` from the runs in this folder. 
 | questions, buyers | 163.3 | 163.2 | +0.1 | -5.3 … +5.5 | 1.000 |
 | questions, sellers | 73.1 | 75.1 | -2.0 | -6.4 … +2.4 | 0.438 |
 
-## 2. A week with Opus 5.6 (seed 41, not used before; a quarter of the agents have the model)
+## 2. A week with Opus (seed 41, not used before; a quarter of the agents have the model)
 
-|  | reads, the rules decide |
-|---|---|
-| the whole market: requests made | 98 |
-| the whole market: met | 71 |
-| the whole market: share met | 0.724 |
-| value created | 1898.46 |
-| to persons | 623.97 |
-| persons with the model: surplus each | 14.06 |
-| persons with the model: needs met | 0.9 |
-| the others: surplus each | 27.71 |
-| the others: needs met | 0.75 |
-| made to order / of them bought | 11 / 4 |
-| questions to the model | 43 |
-| decisions the code stopped | 0 |
-| made and not sold, at cost | 2933.03 |
+Each of the twelve sub-agents that answered reported its own model as `claude-opus-5` (v0.6's reported `claude-opus-5-6`); every answer line carries what was reported.
+
+|  | reads, the rules decide | it decides |
+|---|---|---|
+| the whole market: requests made | 98 | 95 |
+| the whole market: met | 71 | 71 |
+| the whole market: share met | 0.724 | 0.747 |
+| value created | 1898.46 | 2009.57 |
+| to persons | 623.97 | 898.34 |
+| persons with the model: surplus each | 14.06 | 56.29 |
+| persons with the model: needs met | 0.9 | 0.727 |
+| the others: surplus each | 27.71 | 34.74 |
+| the others: needs met | 0.75 | 0.773 |
+| made to order / of them bought | 11 / 4 | 13 / 9 |
+| questions to the model | 43 | 211 |
+| decisions the code stopped | 0 | 2 |
+| made and not sold, at cost | 2933.03 | 3074.36 |
