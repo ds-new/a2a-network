@@ -613,3 +613,30 @@ def test_the_only_escrow_is_asked_for_its_terms_again_when_it_turns_an_order_dow
             clock.get_clock().advance(601.0)
         assert need.status == "satisfied"
     run(scenario)
+
+
+def test_a_free_request_for_forty_does_not_leave_the_house_without_wool():
+    """Somebody asked for forty jackets, from an address where nobody is. The maker's agent looked for forty pieces of wool, twice of what it may order at a time; its only supplier
+    said no, that was held against the supplier, and no other wool was ordered as long as the request was open."""
+    async def scenario(w):
+        farm = w.seller("farm", {RAW: {"kind": PHYSICAL, "unit_cost": 4.0, "base_price": 8.0, "min_quantity": 5, "trade": True}}, goods(RAW, inventory=3000, min_quantity=5, cost=4.0))
+        roaster = w.maker("roaster", stock=0)
+        roaster.inputs_cfg[RAW].update(lot=10)
+        buy = roaster.buyer
+        most = buy.most_at_once(PHYSICAL, RAW)
+        await w.up()
+        need = roaster.request_input(RAW, 500)
+        assert need.quantity == most == 60
+        # there is not so much to be had: by tonight the usual lot will do
+        assert roaster.request_input(RAW, 500) is need and need.quantity == 60
+        clock.get_clock().advance(7 * HOUR)
+        assert roaster.request_input(RAW) is need and need.quantity == 10
+        await buy.ingest([await farm.produce(RAW)])
+        for _ in range(3):
+            await buy.step()
+            clock.get_clock().advance(HOUR)
+        assert need.status == "satisfied" and roaster.seller.stock[RAW] == 10
+        # and what our principal has not signed for is not even asked for: a "no" would be held against whoever says it
+        out = await buy.buy(cand(farm.offer_of_sku[next(iter(farm.offer_of_sku))][0]), reservation=20.0, quantity=most + 1)
+        assert out["status"] == "skipped" and farm.did not in buy.memory.no_at_once
+    run(scenario)

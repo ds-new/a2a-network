@@ -1877,7 +1877,7 @@ class ConsumerAgent(AgoraAgent):
         def stop(status: str, **extra) -> dict:
             return {"status": status, "outcome": {**base, "status": status, **extra}}
 
-        if c.producer == self.did:
+        if c.producer == self.did or quantity > self.most_at_once(c.kind, offer["category"]):          # (no seller takes an order for more than our principal has signed for)
             return stop("skipped")
         if list_price <= 0:
             return stop("free")  # free information is read, not bought

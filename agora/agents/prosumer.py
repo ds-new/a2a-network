@@ -35,6 +35,7 @@ import random
 import asyncio
 from typing import Awaitable, Callable
 
+from .. import clock
 from ..a2a.card import skill
 from ..mind.profile import Need
 from ..protocol.records import verify_instruction
@@ -204,17 +205,24 @@ class ProsumerAgent(AgoraAgent):
         """Turn an input the sell drive lacks (or is about to lack) into a need on the buy drive.
 
         One open need per input: a shortage reported twice, or a shortage on top of a routine reorder,
-        does not order twice."""
+        does not order twice.
+
+        Never more at a time than our principal has signed for: no seller takes such an order, and as long as it was looked for nothing else was ordered. (Somebody asked for
+        forty jackets, which costs nothing. The agent looked for forty pieces of wool, twice of what it may order; its only supplier said no, had that held against it, and the
+        house was without wool for twelve days out of twenty: the eighteenth verification.) And if more than the usual lot is not to be had by tonight, the usual lot will do."""
         if self.buyer is None or input_cat not in self.inputs_cfg:
             return None
-        cfg = self.inputs_cfg[input_cat]
+        cfg, now = self.inputs_cfg[input_cat], clock.now()
+        kind, lot = cfg.get("kind", PHYSICAL), int(cfg.get("lot", 1))
         for n in self.buyer.profile.needs:   # open, or waiting for an order that is paid and not settled yet
             if n.purpose == "input" and n.category == input_cat and (n.status == "pending" or n.is_open()):
+                if n.status != "pending" and n.quantity > max(1, lot) and now - n.created_at > 6 * 3600.0:
+                    n.quantity, n.intent_token = max(1, lot), None
+                    self.buyer.fresh_start(n.need_id)
                 if n.status == "pending" or n.text == cfg.get("text", input_cat):
                     return n
                 n.status = "expired"         # the settings say something else now. What was found and read for the old words is no answer to the new ones
-        kind = cfg.get("kind", PHYSICAL)
-        qty = 1 if kind == INFORMATION else max(int(cfg.get("lot", 1)), int(units))
+        qty = 1 if kind == INFORMATION else max(1, min(max(lot, int(units)), self.buyer.most_at_once(kind, input_cat)))
         need = self.buyer.profile.add_need(
             text=cfg.get("text", input_cat), kind=kind, category=input_cat, max_price=self._input_price_limit(input_cat),
             quantity=qty, purpose="input", ttl_s=cfg.get("ttl_s", 48 * 3600))
