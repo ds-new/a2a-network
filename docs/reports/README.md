@@ -29,7 +29,9 @@
 | `v0.8-verification-16a.md` | 第十六次验收：查 v0.8 的前半，8 个严重、10 个中等、3 个轻微 | `docs/DESIGN-v0.8.md` 第 9 节 |
 | `v0.8-verification-17a.md` | 第十七次验收：查第十六次的修复和 v0.8 的后半，4 个严重、10 个中等、10 个轻微 | `docs/DESIGN-v0.8.md` 第 9 节 |
 | `v0.8-verification-18a.md` | 第十八次验收：查第十七次的修复，2 个严重、8 个中等、13 个轻微 | `docs/DESIGN-v0.8.md` 第 9 节 |
+| `v0.8-verification-19a.md` | 第十九次验收：查第十八次的修复，1 个严重、2 个中等、3 个轻微 | `docs/DESIGN-v0.8.md` 第 9 节 |
 | `v0.6-worker.md` | v0.6 里答题的 Opus 5.6 子智能体看到的全部文字 | — |
 | `v0.7-worker.md` | v0.7 的同一份（端口、名字和上限不同） | — |
+| `v0.8-worker.md` | v0.8 的同一份 | — |
 
 第四轮报告里有一处笔误：它写种子 7 的 `passed_between_bad_actors` 为 0，实际是 67.67（串通的评测方买下假货商的两件货）；`paid_out_to_bad_actors` 为 0 是对的。
