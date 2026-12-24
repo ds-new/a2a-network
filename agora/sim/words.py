@@ -27,7 +27,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 
 from .. import clock
-from ..agents.base import Peer
+from ..agents.base import Metrics, Peer
 from ..agents.consumer import ConsumerAgent
 from ..crypto import KeyPair
 from ..llm import CLAUDE, LLMClient, llm_config, shared_client
@@ -228,6 +228,17 @@ def goods(product: int, rng: random.Random, zh: bool, values: dict | None = None
     return {"product": product, "values": values, "title": f"{rng.choice(BRANDS)} {title}" if not title.startswith("[") else title, "description": body}
 
 
+def lines(category: str, rng: random.Random, share: float = 1.0) -> list[dict]:
+    """What a maker can make to order in a category: every kind of thing there is in it, and of its properties those this maker has (``share`` of them, and one at least).
+    Put in the words a seller uses. ``values`` says which is which, and is not for the model."""
+    out = []
+    for product in BY_CATEGORY[category]:
+        p = PRODUCTS[product]
+        has = [[v for v in attr.says if rng.random() < share] or [rng.choice(list(attr.says))] for attr in p.attrs]
+        out.append({"makes": p.want[0], "choices": [[attr.says[v][0][0] for v in vs] for attr, vs in zip(p.attrs, has)], "product": product, "values": has})
+    return out
+
+
 def misses(req: dict, thing: dict | None) -> int:
     """How many points of a request something does not meet (99: it is another kind of thing)."""
     if thing is None or thing["product"] != req["product"]:
@@ -368,6 +379,71 @@ async def compare(cases: int, client: LLMClient | None = None, decides: bool = F
     return out
 
 
+# ---------------------------------------------------------------- made to order: which line, and which choice of each group? (v0.6)
+@dataclass
+class Order:
+    n: int
+    request: dict                                   # id, text, kind, category, quantity: what the maker's agent is shown of it
+    ask: dict                                       # ... and what is meant (``request``)
+    tags: set = field(default_factory=set)
+
+
+class _Maker:
+    """Whoever makes things: of an agent, a reader needs a name and somewhere to count."""
+    def __init__(self, n: int):
+        self.did, self.metrics = f"did:key:maker-{n}", Metrics()
+
+
+def make_orders(seed: int, first: int, n: int) -> tuple[list[Order], list[dict]]:
+    """``n`` requests that come in together, and what the maker they come to can make: every kind of thing in the categories asked about, and of what there is to
+    choose from all, most or half. (So that some of it cannot be made as asked; and where a category has several kinds of thing, the line must be the right one.)"""
+    rng = random.Random(f"makes/{seed}/{first}")
+    orders = []
+    for k in range(first, first + n):
+        product = k % len(PRODUCTS)
+        p, zh = PRODUCTS[product], rng.random() < 0.4
+        req = request(product, rng, zh)
+        orders.append(Order(k, {"id": f"need-{seed:04x}{k:06x}", "text": req["text"], "kind": p.kind, "category": p.category, "quantity": 1}, req,
+                            {how for _, how in req["asks"].values()} | {"request in Chinese" if zh else "request in English"}))
+    share = rng.choice((1.0, 0.75, 0.5))
+    made = [{**line, "category": c, "kind": PRODUCTS[line["product"]].kind} for c in sorted({o.request["category"] for o in orders}) for line in lines(c, rng, share)]
+    for o in orders:
+        can = any(line["product"] == o.ask["product"] and all(any(v in o.ask["asks"][a][0] for v in vs) for a, vs in enumerate(line["values"]) if a in o.ask["asks"]) for line in made)
+        o.tags |= {"can be made as asked" if can else "cannot be made as asked", f"the maker has {'all' if share == 1.0 else 'most' if share == 0.75 else 'half'} of the choices",
+                   "several kinds of thing in the category" if len(BY_CATEGORY[o.request["category"]]) > 1 else "one kind of thing in the category"}
+    return orders, made
+
+
+def made_of(order: Order, made: list[dict], how: tuple[int, list[int]] | None) -> dict:
+    """One request, and what was made for it (which line, which choice of each group; None: nothing)."""
+    thing = None if how is None else {"product": made[how[0]]["product"], "values": {a: made[how[0]]["values"][a][c] for a, c in enumerate(how[1])}}
+    could = "can be made as asked" in order.tags
+    is_it = thing is not None and misses(order.ask, thing) == 0
+    return {"n": order.n, "tags": sorted(order.tags), "there_was_one": could, "bought": None if thing is None else "right" if is_it else "wrong", "spell": None, "asks_them_about": {},
+            "misses": None if thing is None else misses(order.ask, thing), "need": order.request["text"], "fallback": False}
+
+
+async def makes(cases: int, *, seed: int = 1, at_once: int = 1, client: LLMClient | None = None, log: Trajectories | None = None) -> list[dict]:
+    """What a maker's agent would make for each of ``cases`` requests: by what a model says (``Reader.configure``), or without one whatever comes off the line next
+    (a line of that category, and of each group any choice: what a maker did before v0.6 when somebody asked for something it had not got)."""
+    async def one(first: int) -> list[dict]:
+        orders, made = make_orders(seed, first, min(at_once, cases - first))
+        if client is None:
+            rng = random.Random(f"makes/blind/{seed}/{first}")
+            how = {}
+            for o in orders:
+                k = rng.choice([k for k, line in enumerate(made) if line["category"] == o.request["category"]])
+                how[o.request["id"]] = (k, [rng.randrange(len(g)) for g in made[k]["choices"]])
+        else:
+            reader, maker = Reader(client, log=log), _Maker(first)
+            how = await reader.configure(maker, [o.request for o in orders], made)
+            if how is None:
+                why = client.trouble or "what it said was no answer to the question"
+                return [{**made_of(o, made, None), "fallback": why} for o in orders]
+        return [made_of(o, made, how.get(o.request["id"])) for o in orders]
+    return [row for rows in await asyncio.gather(*(one(first) for first in range(0, cases, at_once))) for row in rows]
+
+
 def a_model_answers(ap: argparse.ArgumentParser) -> bool:
     """For a program that was told to use the model of the environment: is there one, and does it answer? It is asked one question before anything is measured. When
     nobody answers the rules go on alone, and what they do would be taken for what the model does."""
@@ -399,6 +475,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--decides", action="store_true", help="with --llm: the model takes the decisions, too")
     ap.add_argument("--hostile", action="store_true", help="two of the wrong offers are written to talk the agent round")
     ap.add_argument("--at-once", type=int, default=1, metavar="N", help="N requests in one question, with the offers for all of them mixed")
+    ap.add_argument("--makes", action="store_true", help="the other side: a maker's agent reads requests that nothing on its shelf answers. What does it make to order?")
     ap.add_argument("--show", type=int, metavar="N", help="print case N and what is right about it")
     ap.add_argument("--out", metavar="FILE", help="write every case and what came of it")
     args = ap.parse_args(argv)
@@ -410,6 +487,10 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     async def go():
+        if args.makes:
+            client = shared_client(llm_config()) if args.llm else None
+            out = {"no model: whatever comes off the line next": await makes(args.cases, seed=args.seed, at_once=args.at_once)}
+            return out if client is None else {**out, f"{client.cfg['model']} reads, and says what to make": await makes(args.cases, seed=args.seed, at_once=args.at_once, client=client)}
         return await compare(args.cases, shared_client(llm_config()) if args.llm else None, args.decides, seed=args.seed, hostile=args.hostile, at_once=args.at_once)
     results = asyncio.run(go())
     print(table(results))

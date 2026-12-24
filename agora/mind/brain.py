@@ -164,6 +164,8 @@ class LLMBrain:
         # the legwork is done by the rules in any case (search for what is needed, count what is in demand): what
         # the model is for is the decision
         early = await self.fallback.gather(agent, obs) if hasattr(self.fallback, "gather") else []
+        if hasattr(agent, "llm_prepare"):
+            await agent.llm_prepare(obs)       # (what the model is to see and takes a question to somebody else first)
         if not agent.llm_worth_asking(obs):
             return early + await self.fallback.decide(agent, obs)
         if self.shadow:

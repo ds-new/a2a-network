@@ -266,6 +266,9 @@ def main() -> int:
     ap.add_argument("--exact-words", action="store_true", help="with --words: agents buy only what is called just what was asked for, and ask about what comes closest")
     ap.add_argument("--stand-in", type=float, nargs="*", metavar="P", help="with --words: agents have a stand-in for a model that reads. It takes a "
                     "wrong thing for the right one, overlooks the right one, asks about it with these probabilities (default: none of the three)")
+    ap.add_argument("--to-order", type=float, nargs="?", const=1.0, default=None, metavar="SHARE",
+                    help="with --words and readers: makers make what a request asks for if nothing they have is it. Of all there is to choose from in a line of products, "
+                         "each maker has this share (default 1.0)")
     ap.add_argument("--no-producer-learning", action="store_true", help="comparison: producers ignore feedback")
     ap.add_argument("--old-doors", action="store_true", help="comparison: sellers come with what everybody can have, and with nothing else (as before v0.5)")
     ap.add_argument("--no-private-prices", action="store_true", help="comparison: no price for one agent alone; everybody is told the same")
@@ -292,8 +295,8 @@ def main() -> int:
         ap.error("--platform-bargain and --platform-commission are about the --platform baseline")
     if (args.trajectories or args.llm_looks_on or args.llm_decides) and not args.llm:
         ap.error("--trajectories, --llm-looks-on and --llm-decides are about models: they need --llm")
-    if (args.exact_words or args.stand_in is not None) and not args.words:
-        ap.error("--exact-words and --stand-in are about what the words say: they need --words")
+    if (args.exact_words or args.stand_in is not None or args.to_order is not None) and not args.words:
+        ap.error("--exact-words, --stand-in and --to-order are about what the words say: they need --words")
     if args.llm and not a_model_answers(ap):
         return 2
     reports = []
@@ -302,6 +305,7 @@ def main() -> int:
                   platform_bargain=args.platform_bargain, platform_commission_bps=round(100 * args.platform_commission),
                   scammers=not args.no_scammers, llm=args.llm, llm_looks_on=args.llm_looks_on, llm_decides=args.llm_decides, words=args.words, exact_words=args.exact_words,
                   stand_in=None if args.stand_in is None else dict(zip(("takes_wrong", "overlooks", "asks"), args.stand_in)), trajectories=args.trajectories,
+                  to_order=args.to_order,
                   producer_learning=not args.no_producer_learning, seller_push=not args.no_seller_push, news_only=not args.old_doors, private_prices=not args.no_private_prices, publish=not args.no_publishing,
                   buyer_pull=not args.no_buyer_pull, evidence=not args.no_evidence,
                   compare_quotes=not args.no_compare, browse=not args.no_browse, x_fraction=args.x_share,

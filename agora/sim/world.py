@@ -208,6 +208,11 @@ class SimConfig:
     words: bool = False           # what people ask for and what is made has properties, said in words (agora/sim/worded.py) ...
     exact_words: bool = False     # ... and their agents have nothing that reads: they buy what is called just what was asked for, and bring them what comes closest else
     stand_in: dict | None = None  # ... or have a reader, or rather a stand-in for one that errs so often: see worded.StandIn
+    to_order: float | None = None  # ... and makers whose agent reads make what a request asks for, if nothing they have is it: of all there is to choose from in a line
+    #                                of products, each maker has this share (None: nobody makes anything for a request by what it says)
+    needs_are_needs: bool = False  # ... and what somebody asked for is worth to them, when it comes, what it was worth when they asked. (Else, as with everything: less,
+    #                                if they have bought something else of that category in the meantime. Which of the two is true of people, no simulation knows:
+    #                                with this, nothing takes the place of what was asked for; without it, anything of the category does.)
     platform: bool = False        # persons and sellers meet on a central platform instead (the baseline) ...
     platform_bargain: bool = False           # ... that lets agents ask several sellers and bargain, as the network does
     platform_commission_bps: int = 1500      # ... and takes this much of every sale: what large marketplaces charge
@@ -595,6 +600,9 @@ class World:
                     face.text_reader = Reader(self._client(), log=self._log(), looks_on=self.cfg.llm_looks_on)
                 elif self.cfg.stand_in is not None:
                     face.text_reader = self.worded.StandInSeller(self, seed=self.cfg.seed * 1000 + 500 + len(self.sellers), **self.cfg.stand_in)
+                if self.cfg.to_order is not None and meta["role"] != "reviewer":       # (its own draws: the rest of the world stays as it is without)
+                    some = random.Random(f"{self.cfg.seed}/lines/{meta['name']}")
+                    face.lines = {c: self.worded.lines(c, some, self.cfg.to_order) for c in sorted(face.capabilities) if c in self.worded.words.BY_CATEGORY}
         self.sellers.append(face)
         self.sell_steps.append(agent.sell_step if isinstance(agent, ProsumerAgent) else face.step)
         if agent not in self.agents:
@@ -996,7 +1004,7 @@ class World:
                                description=f"{base} dataset behind {topic}", category=category, tags=[base, "dataset"],
                                list_price=price, content=body, teaser=f"{base} dataset: {topic}", quality=q, honest=True)
             if self.cfg.words:
-                return self.worded.listing(self, meta, category, paid, price, sku=sku, cost=m.unit_cost(category), quality=q, look=look)
+                return self.worded.listing(self, meta, category, paid, price, sku=sku, cost=m.unit_cost(category), quality=q, look=look, wish=m.wish)
             if meta["kind"] == PHYSICAL:
                 _, items, tags = PHYSICAL_CATS[category]
                 item = rng.choice(items)

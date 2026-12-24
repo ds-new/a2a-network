@@ -387,6 +387,11 @@ async def evidence(agent, items: list[Candidate]) -> dict[str, dict]:
     not choose and whose scores it has never been able to compare with a purchase of its own. Identities
     are free and a staged purchase costs an escrow fee, so ten unknown reviewers must not weigh ten times
     what one does."""
+    return tested(agent, items)
+
+
+def tested(agent, items: list[Candidate]) -> dict[str, dict]:
+    """(``evidence``, for whoever cannot wait: it only reads what the agent has.)"""
     view = evidence_view(agent)
     trusted = getattr(agent, "reviewers", set())
     out = {}

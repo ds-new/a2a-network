@@ -44,7 +44,8 @@ class WordedPrincipal(Principal):
         rng = random.Random(f"{self.world.cfg.seed}/{self.name}/words/{self.rounds_lived}")
         zh = "en" not in self.languages or ("zh" in self.languages and rng.random() < 0.5)
         req = words.request(rng.choice(words.BY_CATEGORY[need["category"]]), rng, zh, points=(1, 2))
-        self.asked.append({**req, "kind": need["kind"], "category": need["category"], "max_price": need["max_price"], "round": self.rounds_lived, "at": clock.now(), "met": None})
+        self.asked.append({**req, "kind": need["kind"], "category": need["category"], "max_price": need["max_price"], "round": self.rounds_lived, "at": clock.now(), "met": None,
+                           "want": self.appetite(need["kind"], need["category"])})
         return {**need, "text": req["text"]}
 
     # ------------------------------------------------------------ is this it?
@@ -88,16 +89,29 @@ class WordedPrincipal(Principal):
 
     def kept(self, offer: dict, amount: float) -> None:
         if self.suits(offer):
+            ask = self._asked_for(offer) if self.world.cfg.needs_are_needs and offer["offerId"] not in self.picked else None
+            now = self.appetite(offer["kind"], offer["category"])
             super().kept(offer, amount)
+            if ask is not None and ask.get("got") is None and 0 < now < ask["want"]:      # (the first thing that is what they asked for: it is worth what it was worth then)
+                ask["got"] = offer["offerId"]
+                self.worth[offer["offerId"]][-1] *= ask["want"] / now
         else:
             self.worth[offer["offerId"]].append(OF_NO_USE * self.valuation(offer))
             self.spent.append((clock.now(), amount))
 
 
-def listing(world, meta: dict, category: str, paid: bool, price: float, *, sku: str, cost: float, quality: float, look: float) -> Listing:
-    """What a maker or an author has to offer: something with properties, described in words."""
+lines = words.lines
+
+
+def listing(world, meta: dict, category: str, paid: bool, price: float, *, sku: str, cost: float, quality: float, look: float, wish: dict | None = None) -> Listing:
+    """What a maker or an author has to offer: something with properties, described in words. ``wish``: which one (a line of ``lines`` and a choice in each of its
+    groups), if it is made for somebody who asked; else whatever comes."""
     rng, honest = world.rng, meta["honest"]
-    g = words.goods(rng.choice(words.BY_CATEGORY[category]), rng, rng.random() < 0.3)
+    if wish is not None and "line" in wish:
+        line = wish["line"]
+        g = words.goods(line["product"], rng, rng.random() < 0.3, {a: line["values"][a][c] for a, c in enumerate(wish["choice"])})
+    else:
+        g = words.goods(rng.choice(words.BY_CATEGORY[category]), rng, rng.random() < 0.3)
     common = dict(sku=sku, title=g["title"], description=g["description"], category=category, tags=[category], quality=quality, look=look, honest=honest, spec=g)
     if meta["kind"] == PHYSICAL:
         return Listing(kind=PHYSICAL, list_price=price, cost=cost, inventory=rng.randint(4, 10), ship_regions=meta["regions"], **common)
@@ -151,6 +165,31 @@ class StandInSeller(Reader):
         if asked:
             agent.metrics.inc("llm_calls")
             agent.metrics.inc("texts_read", len({w for _, w in asked}))
+
+    async def configure(self, agent, requests: list[dict], lines: list[dict]) -> dict:
+        """What can be made here for whom, by what is true: the line of that kind of thing, and of each group a choice that is what they ask for (where they ask for
+        nothing, the first). It errs as a model was measured to: says that something cannot be made that can (``overlooks``), and makes what misses one point,
+        instead of that, or of saying that it cannot be made (``takes_wrong``)."""
+        out = {}
+        for r in requests:           # (whoever asks in the same words asks for the same)
+            ask = next((a for p in self.world.principals.values() for a in reversed(getattr(p, "asked", ())) if a["text"] == r["text"]), None)
+            for k, line in enumerate(lines) if ask is not None else ():
+                if line["product"] != ask["product"] or (line["kind"], line["category"]) != (r["kind"], r["category"]):
+                    continue
+                fine = [[c for c, v in enumerate(vs) if a not in ask["asks"] or v in ask["asks"][a][0]] for a, vs in enumerate(line["values"])]
+                wrong = [[c for c in range(len(vs)) if c not in ok] for vs, ok in zip(line["values"], fine)]
+                u, can = self.rng.random(), all(fine)
+                if (can and u < self.overlooks) or (not can and u >= self.takes_wrong):
+                    continue
+                choice = [ok[0] if ok else 0 for ok in fine]
+                if can and u < self.overlooks + self.takes_wrong and any(wrong):
+                    a = self.rng.choice([a for a, w in enumerate(wrong) if w])
+                    choice[a] = wrong[a][0]
+                out[r["id"]] = (k, choice)
+        if requests:
+            agent.metrics.inc("llm_calls")
+            agent.metrics.inc("asked_what_to_make", len(requests))
+        return out
 
 
 def note_answer(world, seller, to: str, offer: dict, request: str | None) -> None:

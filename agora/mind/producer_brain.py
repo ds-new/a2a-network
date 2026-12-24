@@ -109,9 +109,38 @@ class ProducerRuleBrain:
             return []
         demand = agent.last_demand or await agent.skills.call(agent, "demand_scan")
         boost = await agent.skills.call(agent, "x_audience") if agent.skills.has("x_audience") else {}
+        scored = []
+        for did, a, offer, price in await self.openings(agent, offers, demand):
+            st = agent.consumer_stats[(did, offer["category"])] if self.learn else {"accept": 0, "reject": 0}
+            w = float(a["weight"])
+            p = self.rng.betavariate(1 + 2 * w + st["accept"], 1 + 2 * (1 - w) + st["reject"])
+            ceiling = (a.get("priceMax") or {}).get(offer["kind"])
+            if ceiling is not None and price > 1.1 * ceiling:
+                p *= 0.3
+            if a["source"] == "intent":
+                p += 0.5 - 0.6 * agent.was_not_there(a["intentId"])        # (whoever is there comes before those who were not when they were told last)
+            p += 0.2 * boost.get(did, 0.0)
+            scored.append((p, did, a, offer, price))
+        scored.sort(key=lambda x: -x[0])
+        out, this_tick = [], set()
+        for p, did, a, offer, price in scored:
+            if len(out) >= self.send_budget or p < self.min_p:
+                break
+            if did in this_tick:
+                continue
+            this_tick.add(did)
+            less = {"price": price} if price < offer["price"]["amount"] else {}
+            out.append(Decision("propose", offer["offerId"], {"to": did, "url": a["url"], "intentId": a.get("intentId"), **less},
+                                reason=f"est. P(accept) {p:.2f} (card weight {a['weight']}, source {a['source']})"))
+        return out
+
+
+    async def openings(self, agent, offers: list[tuple[str, dict]], demand: dict) -> list[tuple[str, dict, dict, float]]:
+        """Every door that may be knocked on, and with what: (whose, why they can be approached, the offer, its price for them). Which of them are knocked on
+        is another question (``_target`` asks the rules; a model that decides is shown this list and nothing else, see ``MerchantAgent.llm_observation``)."""
         await agent.read_requests()
         answer = {it["intentId"]: found[1]["offerId"] for d in demand.values() for it in d["intents"] if (found := agent.answer_to(it)) is not None} if self.news_only else None
-        scored = []
+        out = []
         for _, offer in offers:
             cat = offer["category"]
             for did, a in ((did, a) for did, first in demand.get(cat, {}).get("audience", {}).items() for a in (first, *first.get("more", ()))):
@@ -133,27 +162,7 @@ class ProducerRuleBrain:
                     continue           # their agent has it from the network, or can look it up: that is no reason to ring the bell. (Unless it does not look: then it is news)
                 if a["source"] != "intent" and (agent.leave_alone(did) or agent.sent_lately(did, offer) or agent.too_much_for(did, offer, price)):
                     continue
-                st = agent.consumer_stats[(did, cat)] if self.learn else {"accept": 0, "reject": 0}
-                w = float(a["weight"])
-                p = self.rng.betavariate(1 + 2 * w + st["accept"], 1 + 2 * (1 - w) + st["reject"])
-                ceiling = (a.get("priceMax") or {}).get(offer["kind"])
-                if ceiling is not None and price > 1.1 * ceiling:
-                    p *= 0.3
-                if a["source"] == "intent":
-                    p += 0.5 - 0.6 * agent.was_not_there(a["intentId"])        # (whoever is there comes before those who were not when they were told last)
-                p += 0.2 * boost.get(did, 0.0)
-                scored.append((p, did, a, offer, price))
-        scored.sort(key=lambda x: -x[0])
-        out, this_tick = [], set()
-        for p, did, a, offer, price in scored:
-            if len(out) >= self.send_budget or p < self.min_p:
-                break
-            if did in this_tick:
-                continue
-            this_tick.add(did)
-            less = {"price": price} if price < offer["price"]["amount"] else {}
-            out.append(Decision("propose", offer["offerId"], {"to": did, "url": a["url"], "intentId": a.get("intentId"), **less},
-                                reason=f"est. P(accept) {p:.2f} (card weight {a['weight']}, source {a['source']})"))
+                out.append((did, a, offer, price))
         return out
 
 

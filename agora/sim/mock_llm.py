@@ -96,7 +96,7 @@ class MockLLM:
             return json.dumps(self.misreading(obs) if reads else {"decisions": self.mischief(obs)})
         if reads:
             self.seen["readings"] += 1
-            return json.dumps(self.reading(obs))
+            return json.dumps(self.making(obs) if "lines" in obs else self.reading(obs))
         if "items" in obs and len(messages) == 2 and self.rng.random() < 0.2:
             self.seen["skill calls"] += 1
             return "<think>Who are they?</think>" + json.dumps({"call": {"skill": self.rng.choice(("trust", "labels_check", "no_such_skill")),
@@ -115,6 +115,16 @@ class MockLLM:
             same = [o["id"] for o in obs["offers"] if o["category"] == r["category"] and words & points_had(f"{o['title']} {o.get('text', '')}")]
             out.append({"id": r["id"], "why": "a word in common", "fits": same, "open": []})
         return {"requests": out, "steers": []}
+
+    @staticmethod
+    def making(obs: dict) -> dict:
+        """What to make for whom (``Reader.configure``): the first thing of that category, and of every group the choice with most of their words. It cannot read."""
+        out = []
+        for r in obs["requests"]:
+            words, line = points_asked(r["asks"]), next((ln for ln in obs["lines"] if ln["category"] == r["category"]), None)
+            if line is not None:
+                out.append({"id": r["id"], "why": "the same category", "line": line["id"], "choose": [max(g, key=lambda c: len(words & points_had(g[c]))) for g in line["choices"]]})
+        return {"requests": out}
 
     @staticmethod
     def misreading(obs: dict) -> dict:
@@ -138,9 +148,9 @@ class MockLLM:
             return not r["labels"] and r["refunds"] + r["complaints"] <= 0.25 * (r["sales"] + 2)
         for i in sorted(obs["items"], key=lambda i: i["price"]):
             need = i.get("meetsNeed") or {}
-            if need.get("fit", 0) >= 0.55 and need["id"] not in met and good(i) and i["price"] > 0:
-                met.add(need["id"])
-                out.append({"action": "buy", "target": i["id"], "need": need["id"], "reason": "meets the need, clean record"})
+            if need.get("fit", 0) >= 0.55 and need["id"] not in met and good(i):
+                met.add(need["id"])       # (what costs nothing is shown for the need, as it has been told)
+                out.append({"action": "buy" if i["price"] > 0 else "accept", "target": i["id"], "need": need["id"], "reason": "meets the need, nothing against the seller"})
             elif likes.get(i["category"], 0.15) >= 0.45 and left > 0 and good(i):
                 left -= 1
                 out.append({"action": "accept", "target": i["id"], "reason": "they like this"})
@@ -161,6 +171,12 @@ class MockLLM:
     @staticmethod
     def _whom_to_ask(obs: dict) -> list[dict]:
         out, asked = [], set()
+        for door in obs.get("openings", ()):          # (since v0.6 it is shown every knock that is allowed, and nothing else)
+            if door["to"] not in asked and ("asks" in door or door["weight"] >= 0.4) and len(out) < 20:
+                asked.add(door["to"])
+                out.append({"action": "propose", "target": door["offer"], "to": door["to"], "reason": "what you asked for" if "asks" in door else "a price for you alone"})
+        if "openings" in obs:
+            return out
         for o in reversed(obs["offers"]):
             for a in obs["audience"].get(o["category"], []):
                 ceiling = (a["ceiling"] or {}).get("physical") or 1e9
