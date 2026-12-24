@@ -230,7 +230,7 @@ class SimConfig:
     shelf: str = "pieces"         # what it keeps on its shelf all the same: "pieces", one each of several things; "batches" of one thing; "none";
                                   # or "full": as before v0.8, batches of whatever comes next, and more of them the more is asked for (and a few things on show as well)
     shelf_days: float = 7.0       # ... and how long that is to last, at the rate at which things were taken from it lately
-    shelf_least: int = 2          # ... but so many different things of each category at the least
+    shelf_least: int = 3          # ... but so many different things of each category at the least
     says_gone: bool = True        # who sells the last piece of a thing says so (False: it stays on offer until somebody asks for it, as before v0.8)
     banks: int = 1                # everybody has an account at each, with an equal part of their money; the escrows keep theirs at one each, in turn
     carriers: int = 1

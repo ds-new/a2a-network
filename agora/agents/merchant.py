@@ -213,7 +213,7 @@ class MerchantAgent(AgoraAgent):
         self.by_the_piece = True                   # ... one of each of several things, and not a batch of one
         self.follows_sales = True                  # (False: a shelf for a day and a half, a batch on top of that, and what is asked for, as makers that do not make to order have it)
         self.shelf_days, self.stock_days = 7.0, 14.0     # how long the shelf is to last, at the rate at which things were taken from it in so many days ...
-        self.shelf_least = 2                       # ... and at the least so many things: that is how it finds out when there is somebody who wants them
+        self.shelf_least = 3                       # ... and at the least so many things: that is how it finds out when there is somebody who wants them
         self.not_again_days = 30.0                 # what our principal has said cannot be made is not offered to anybody for so long
         # ... and making it takes time, also for the shelf (v0.8; before, a batch was there in the moment in which it was decided on, and who needed something by tomorrow got what
         # nobody could have made by then). category -> days; not said: as long as to order for what is made from lines, else none (what is listed in the settings is taken to be there)
@@ -825,7 +825,7 @@ class MerchantAgent(AgoraAgent):
         something the moment an agent asks for it (``answer_query``), so a full shelf earns it nothing: every
         unit on it was paid for and may never sell. (A maker that makes to order what a request says has no use for more on its shelf when more is asked for. It opens
         with a few things, and from then on the shelf is as long as people take from it in ``shelf_days``: one that empties faster is made longer, one that gathers dust
-        shorter, down to two pieces, by which it finds out when that changes. Before v0.8 it filled it with batches of whatever came next, and more of them the more was
+        shorter, down to three pieces, by which it finds out when that changes. Before v0.8 it filled it with batches of whatever came next, and more of them the more was
         asked for: two thirds of what was made in the first week of a simulated month was still there at the end of it.)"""
         if self._goes_by_orders(category):
             if category not in self.selling_since or not self.keeps_a_shelf:

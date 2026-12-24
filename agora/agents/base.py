@@ -351,13 +351,17 @@ class AgoraAgent:
         try:
             res = await self.send(peer.rpc_url, data)
         except A2AError:
-            self.silent.pop(peer.did, None)
+            self._is_back(peer.did)
             raise
         except Exception:
             self.silent.setdefault(peer.did, clock.now())
             raise
-        self.silent.pop(peer.did, None)
+        self._is_back(peer.did)
         return res
+
+    def _is_back(self, did: str) -> None:
+        if self.silent.pop(did, None) is not None:
+            self.fresh_start(did)
 
     def its_turn(self, *key, most: float = 3600.0) -> bool:
         """May this be asked (again) now? What was asked a moment ago has the same answer still. A node has a round every two seconds, and in every one of them it asked the same
@@ -398,8 +402,8 @@ class AgoraAgent:
         return True
 
     async def look_in(self, peers) -> None:
-        """Once per tick: are the ones that did not answer back again?"""
-        away = [p for p in peers if p.did in self.silent]
+        """Once per tick, and after a while once a minute: are the ones that did not answer back again?"""
+        away = [p for p in peers if p.did in self.silent and self.its_turn("look in", p.did, most=60.0)]
         if away:
             await asyncio.gather(*(self.is_there(p) for p in away))
 

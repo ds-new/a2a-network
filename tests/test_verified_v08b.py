@@ -133,7 +133,7 @@ def test_what_was_put_on_offer_by_hand_and_sold_is_no_reason_to_make_something_e
         shop, alice = jackets(w, shelf=True, wool=200), buyer(w, budget=300.0)
         await w.up()
         shop.selling_since["apparel"] = clock.now()
-        assert shop.wanted_units("apparel") == 2
+        assert shop.wanted_units("apparel") == 3
         lst = Listing(sku="old", kind=PHYSICAL, title="an old coat", description="worn once", category="apparel", tags=["apparel"], list_price=20.0, cost=0.0, inventory=9,
                       ship_regions=["SG"], least=15.0)
         await shop.put_on_offer(lst)
@@ -141,7 +141,7 @@ def test_what_was_put_on_offer_by_hand_and_sold_is_no_reason_to_make_something_e
             tok = shop.offer_of_sku["old"][0]
             out = await alice.buy(cand(tok), quantity=2, reservation=40)
             assert out["status"] == "completed", out
-        assert shop._sold_from_the_shelf("apparel") == 0 and shop.sales_per_day("apparel") == 0 and shop.wanted_units("apparel") == 2
+        assert shop._sold_from_the_shelf("apparel") == 0 and shop.sales_per_day("apparel") == 0 and shop.wanted_units("apparel") == 3
     run(scenario)
 
 

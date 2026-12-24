@@ -177,11 +177,11 @@ def test_the_shelf_holds_one_each_of_several_things_and_is_as_long_as_it_sells()
         # (one line, made in one go: a batch, and what a piece of a batch costs)
         assert len(shelf) == 5 == len({x.description for x in shelf}) and all(x.inventory == 1 and x.cost == shop.unit_cost("apparel") for x in shelf)
         assert all(x.list_price == shop.price_for("apparel") for x in shelf) and shop.metrics.counters["units_made"] == 5 and shop.stock[RAW] == 35
-        assert shop.unsold_units("apparel") == 5 and shop.wanted_units("apparel") == 2         # (as many as it finds out by that nobody wants them)
+        assert shop.unsold_units("apparel") == 5 and shop.wanted_units("apparel") == 3         # (as many as it finds out by that nobody wants them)
         # requests alone are no reason for more
         await shop.ingest([ask(stranger(f"s{i}"), text=f"a winter jacket: with a hood, in L, number {i}") for i in range(4)])
         await shop.skills.call(shop, "demand_scan")
-        assert shop.wanted_units("apparel") == 2
+        assert shop.wanted_units("apparel") == 3
         for lst in shelf[:2]:
             assert (await buys(alice, shop.offer_of_sku[lst.sku][0]))["status"] == "completed"
         assert shop._sold_from_the_shelf("apparel") == 2 and shop.wanted_units("apparel") == 6 > shop.unsold_units("apparel") == 3       # two in a week: six in three
@@ -197,7 +197,7 @@ def test_the_shelf_holds_one_each_of_several_things_and_is_as_long_as_it_sells()
         jacket = one_made(shop)
         assert (await alice.buy(cand(shop.offer_of_sku[jacket.sku][0]), reservation=60.0))["status"] == "being_made" and shop._sold_from_the_shelf("apparel") == 2
         clock.get_clock().advance(15 * DAY)
-        assert shop.wanted_units("apparel") == 2                                               # nothing sold for two weeks: the shelf is made shorter
+        assert shop.wanted_units("apparel") == 3                                               # nothing sold for two weeks: the shelf is made shorter
     run(scenario)
 
 
