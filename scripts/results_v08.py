@@ -2,7 +2,7 @@
 
     python scripts/results_v08.py runs/v0.8 zh         # writes RESULTS.md
     python scripts/results_v08.py runs/v0.8 en         # writes RESULTS.en.md (one language a run)
-    python scripts/results_v08.py runs/v0.8 zh --into README.md      # ... and puts three short tables between the lines <!-- table: v08-... --> and <!-- /table --> of that file
+    python scripts/results_v08.py runs/v0.8 zh --into README.md      # ... and puts four short tables between the lines <!-- table: v08-... --> and <!-- /table --> of that file
     python scripts/results_v08.py slim FROM TO         # copies the reports of runs, without what no table uses (a month's report is 180 KB)
 
 Nothing in them is typed by hand: a number that is not in the runs is not in the tables. Every "difference" is paired by seed; the interval
@@ -140,6 +140,29 @@ def side_by_side(root: Path, arms: list[tuple[str, str]], title: str, rows, note
     return out
 
 
+def without(root: Path, base: tuple[str, str], others: list[tuple[str, str]], title: str, rows) -> list[str]:
+    """What is lost without something: the mean of the arm that has everything, and next to it, for every other arm, its mean and the paired difference."""
+    whole, got = Arm(root, base[0]).reports, [(name, Arm(root, arm).reports) for arm, name in others]
+    got = [(name, r) for name, r in got if r]
+    seeds = sorted(set(whole).intersection(*(set(r) for _, r in got))) if got else []
+    if len(seeds) < 2:
+        return []
+    out = ["", title, "", L(f"（{len(seeds)} 个种子：{', '.join(map(str, seeds))}；括号里是和第一列的差，按种子配对，和它的 95% 区间）",
+                            f"({len(seeds)} seeds: {', '.join(map(str, seeds))}; in brackets the difference from the first column, paired by seed, and its 95% interval)"), "",
+           *head("", base[1], *(name for name, _ in got))]
+    for label, get, places in rows:
+        x = [get(whole[s]) for s in seeds]
+        ys = [[get(r[s]) for s in seeds] for _, r in got]
+        if any(v is None for v in itertools.chain(x, *ys)):
+            continue
+        f, cells = f"{{:.{places}f}}", []
+        for y in ys:
+            m, lo, hi, _ = paired(y, x)
+            cells.append(f"{f.format(st.fmean(y))} ({'+' if m >= 0 else ''}{f.format(m)}; {'+' if lo >= 0 else ''}{f.format(lo)} … {'+' if hi >= 0 else ''}{f.format(hi)})")
+        out.append(row(label, f.format(st.fmean(x)), *cells))
+    return out
+
+
 AWAY = [(L("托管方不在（第 8、9 天）", "an escrow away (days 8 and 9)"), 21, 27), (L("银行不在（第 10、11 天）", "a bank away (days 10 and 11)"), 27, 33),
         (L("承运方不在（第 12、13 天）", "a carrier away (days 12 and 13)"), 33, 39), (L("第一周（都在）", "the first week (nobody away)"), 0, 21)]
 
@@ -232,6 +255,10 @@ def main() -> int:
     out += table(root, "net", "platform", L("网络", "the network"), L("平台", "a platform"),
                  L("### 1.4 和一个中心化平台比（同样的人、货和骗子，平台抽 15%；需求只说品类，不用读，也没有按单做）",
                    "### 1.4 Against a platform (the same people, goods and cheats; it takes 15%; requests name a category, nobody has to read and nothing is made to order)"), PLATFORM)
+    waits = [("sellers-wait", L("卖方不主动，有人问才答", "sellers wait to be asked")), ("buyers-wait", L("买方不主动，只看送来的", "buyers wait for what is brought"))]
+    both = ("net", L("两边都主动", "both take the initiative"))
+    out += without(root, both, waits, L("### 1.5 第一原则：拿走一方的主动（和 1.4 同样的市场，四周）", "### 1.5 The first principle: without the initiative of one side (the market of 1.4, four weeks)"),
+                   [ROWS[j] for j in (0, 1, 4, 7, 9, 10, 11)])
     away = [("up", L("都在", "all there")), ("down", L("停过三家，会换路", "three were away; others are used")), ("downnf", L("停过三家，只等它们回来（v0.7 的做法）", "three were away; they are waited for (as in v0.7)"))]
     out += outage(root, away, L("## 2. 一家停了（两周，每一种两家）", "## 2. One is away (two weeks, two of each kind)"))
     guesses = [("atonce", L("什么都不用等", "nobody waits for anything")), ("lead7", L("做一件、一批都要 7 天", "making takes 7 days")), ("mixed", L("一批里各不相同的，每件按单独做算钱", "each piece of a mixed batch costs as much as one made alone"))]
@@ -247,7 +274,7 @@ def main() -> int:
     if "--into" in sys.argv:
         short = {"v08-main": table(root, "now", "all", now, before, rows=[ROWS[j] for j in (0, 1, 4, 5, 7, 9, 10, 11, 16, 17)]),
                  "v08-platform": table(root, "net", "platform", L("网络", "the network"), L("平台，抽 15%", "a platform that takes 15%"), rows=[PLATFORM[j] for j in (0, 6, 8, 10, 9, 13, 14)]),
-                 "v08-away": outage(root, away, "")}
+                 "v08-both": without(root, both, waits, "", [ROWS[j] for j in (0, 7, 9, 10)]), "v08-away": outage(root, away, "")}
         for name in sys.argv[sys.argv.index("--into") + 1:]:
             into(Path(name), short)
     print("written")
