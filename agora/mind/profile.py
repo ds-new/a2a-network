@@ -45,7 +45,7 @@ class Need:
 
     def is_open(self, now: float | None = None) -> bool:
         now = clock.now() if now is None else now
-        if self.status == "open" and self.deadline is not None and now > self.deadline:
+        if self.status == "open" and (self.deadline is not None and now > self.deadline or self.by is not None and now > self.by + 60.0):      # (what came now would come too late)
             self.status = "expired"
         return self.status == "open"
 

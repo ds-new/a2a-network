@@ -460,7 +460,7 @@ def snapshot_buyer(b) -> dict:
         # orders paid into escrow and not settled yet: without these a restart would forget money that is owed back
         "open_orders": {eid: {k: v for k, v in o.items() if k != "busy"} for eid, o in b.open_orders.items()},
         "invites": dict(b.invites), "joined": dict(b.joined), "decoys": list(b.decoys), "unseen": list(b.unseen.items()),
-        "shown_at": list(b.shown_at), "strangers_at": list(b.strangers_at),
+        "shown_at": list(b.shown_at), "strangers_at": list(b.strangers_at), "shown_dear": [[*k, x] for k, x in b._shown_dear.items()],
         "social": b.social.state() if b.social is not None else None,
     }
 
@@ -516,6 +516,7 @@ def restore_buyer(b, s: dict) -> None:
     b.unseen.update((oid, w) for oid, w in s.get("unseen") or [])
     b.shown_at.extend(s.get("shown_at") or [])
     b.strangers_at.extend(s.get("strangers_at") or [])
+    b._shown_dear.update({(need, what): float(x) for need, what, x in s.get("shown_dear") or []})
     b.decoys = list(s.get("decoys") or [])
     if b.social is not None and s.get("social"):
         b.social.restore(s["social"])

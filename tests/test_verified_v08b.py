@@ -10,7 +10,7 @@ from test_made_when_it_is_paid import ask, stranger
 from test_prosumer import RAW
 from test_tried_out_first import HOUR, asks, person
 from test_verified_v08a import jackets, on_disk
-from test_what_can_be_paid import DAY, away, buyer, run
+from test_what_can_be_paid import DAY, away, buyer, everybody, run, two_of_each
 from test_workshop import on_the_shelf
 
 from agora import clock
@@ -262,4 +262,137 @@ def test_after_a_crash_in_the_middle_of_sending_it_back_the_request_is_open_and_
         (n,) = again.profile.needs
         assert n.status == "satisfied" and n.satisfied_by in {p["offerId"] for _, p in other.active_offer_tokens()} | set(other.sku_of_offer)
         assert w.escrow.contracts[first["escrowId"]]["status"] == "refunded"
+    run(scenario)
+
+
+@pytest.mark.parametrize("away_until", [70, 75, 90])
+def test_the_escrow_hears_that_it_goes_back_though_the_carrier_is_away(away_until):
+    """She said at hour 58 that it was not what it seemed. Her agent asked the carrier first, which was away, and told the escrow nothing; at hour 75 the seller had its money."""
+    async def scenario(w):
+        shop, alice = shop_of(w), person(w)
+        await w.up()
+        asks(alice)
+        await alice.ingest([await shop.produce("coffee")])
+        (first,) = (await alice.step())["purchases"]
+        for hour in range(100):
+            w.net.away = {f"127.0.0.1:{w.carrier.port}"} if 57 <= hour < away_until else set()
+            if hour == 58:
+                await alice.judge(first["escrowId"], False, 1, NOT_AS_DESCRIBED)
+            for a in (shop, alice):                       # (the seller comes first, and claims what it can)
+                await a.step()
+            clock.get_clock().advance(HOUR)
+        assert w.escrow.contracts[first["escrowId"]]["status"] == "refunded" and w.bank.balances[alice.principal_did] == 300.0
+    run(scenario)
+
+
+# --------------------------------------------------------------------------- an escrow that is there and says no
+
+
+@pytest.mark.parametrize("why", ["its disk is full", "it has other carriers now"])
+def test_an_escrow_that_does_not_take_the_order_is_passed_over(why):
+    """Three requests in three days, forty-five orders turned down, and the second escrow was never asked."""
+    async def scenario(w):
+        bank2, carrier2, escrow2 = two = two_of_each(w)
+        shop, alice = everybody(w, *two)
+        await w.up()
+        await alice.learn_terms()
+        if why == "its disk is full":
+            def full(op, data):
+                raise OSError(28, "No space left on device")
+            w.escrow.note = full
+        else:
+            w.escrow.carriers = {"did:key:somebody-new"}
+        for best in (False, True):
+            tok = await shop.produce("coffee")
+            it = cand(tok)
+            out = (await alice.buy_best([(it, 1.0)], 40.0))[1] if best else await alice.buy(it, reservation=40)
+            assert out["status"] == "completed", out
+        assert len(escrow2.contracts) == 2 and not w.escrow.contracts and w.bank.balances[alice.principal_did] == 300.0
+        # it is asked again after an hour, and what it says about itself then is what counts
+        assert w.escrow.did not in alice.goes_by and w.escrow.did not in alice.silent
+        if why != "its disk is full":
+            clock.get_clock().advance(3700.0)
+            await alice.learn_terms()
+            assert alice.goes_by[w.escrow.did] == {"did:key:somebody-new"}
+            assert (await alice.buy(cand(await shop.produce("coffee")), reservation=40))["status"] == "completed" and len(escrow2.contracts) == 3
+    run(scenario)
+
+
+# --------------------------------------------------------------------------- small things
+
+
+def test_what_was_shown_once_at_a_higher_price_is_not_shown_again_after_a_restart():
+    async def scenario(w):
+        alice = buyer(w)
+        alice._shown_dear["need-1", "article"] = 47.5
+        again = ConsumerAgent("alice", **w._buy(alice.principal, UserProfile(region="SG")), **{**w._base(), "port": alice.port})
+        st.restore_buyer(again, on_disk(st.snapshot_buyer(alice)))
+        assert again._shown_dear == {("need-1", "article"): 47.5}
+    run(scenario)
+
+
+def test_what_had_to_be_there_yesterday_is_not_looked_for_any_more():
+    """It was broadcast on day 3.9 that something was needed by day 3.2."""
+    async def scenario(w):
+        alice = buyer(w)
+        await w.up()
+        need = alice.profile.add_need(text="a jacket", kind=PHYSICAL, category="apparel", max_price=60.0, ttl_s=9 * DAY, by=clock.now() + 2 * DAY)
+        clock.get_clock().advance(2 * DAY)
+        assert need.is_open()
+        clock.get_clock().advance(120.0)
+        await alice.step()
+        assert need.status == "expired" and need.intent_token is None
+    run(scenario)
+
+
+# --------------------------------------------------------------------------- how loud an agent is
+
+
+async def in_ten_minutes(*agents):
+    """Messages an hour from each of them, at the pace of a node: a round every two seconds."""
+    before = [a.metrics.counters["a2a_sent"] for a in agents]
+    for _ in range(300):
+        for a in agents:
+            await a.step()
+        clock.get_clock().advance(2.0)
+    return [6 * (a.metrics.counters["a2a_sent"] - n) for a, n in zip(agents, before)]
+
+
+def test_what_nobody_has_is_not_asked_for_every_other_second_and_everybody_is_asked():
+    """Seven thousand messages an hour, to the same four sellers; the fifth and the sixth were never asked."""
+    async def scenario(w):
+        shops = [shop_of(w, f"s{i}") for i in range(6)]
+        alice = buyer(w)
+        alice.profile.browse = False
+        await w.up()
+        for s in shops:
+            await alice.ingest([await s.publish_capabilities()])
+        alice.profile.add_need(text="coffee item", kind=PHYSICAL, category="coffee", max_price=5.0, ttl_s=9 * DAY)          # (nobody sells it for that)
+        for _ in range(2):
+            await alice.step()
+            clock.get_clock().advance(2.0)
+        assert all(alice.times_asked("seller", alice.profile.needs[0].need_id, s.did) for s in shops)
+        first, later = (await in_ten_minutes(alice))[0], (await in_ten_minutes(alice))[0]
+        assert first <= 600 and later <= 60, (first, later)
+    run(scenario)
+
+
+def test_what_cannot_be_made_is_settled_in_peace_while_the_carrier_is_away():
+    async def scenario(w):
+        shop, alice = jackets(w, shows=1), buyer(w)
+        alice.profile.browse = False
+        await w.up()
+        await shop.dress_the_window()
+        ((tok, _),) = shop.active_offer_tokens()
+        eid = (await alice.buy(cand(tok), reservation=60))["escrowId"]
+        away(w, w.carrier)
+        await shop.cannot_make(eid)
+        hers, theirs = await in_ten_minutes(alice, shop)
+        assert hers <= 60 and theirs <= 400, (hers, theirs)
+        hers, theirs = await in_ten_minutes(alice, shop)
+        assert hers <= 60 and theirs <= 60, (hers, theirs)
+        w.net.away = set()
+        clock.get_clock().advance(700.0)
+        await shop.step()
+        assert w.bank.balances[alice.principal_did] == 300.0 and w.escrow.contracts[eid]["status"] == "cancelled"
     run(scenario)

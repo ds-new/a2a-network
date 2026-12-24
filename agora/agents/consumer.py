@@ -99,6 +99,7 @@ PAY_WITHIN_S = 3600.0  # how long an order to pay is good for
 BANK_SAID_NO_S = 12 * 3600.0       # a bank has turned a payment down: so long as much is not tried again there (or until money comes back, or a new mandate)
 CAME_BACK = frozenset({"payment_refused", "never_paid", "fund_refused", "cancelled", "reclaimed", "refunded"})      # ends of an order after which the money is where it was
 # ... and ends of an attempt to buy after which nothing is ordered, and there is no use in trying the same again at once: the next best has its turn
+REFUSED_FOR_S = 3600.0       # an escrow that did not take an order is not the first choice for so long
 NOTHING_CAME_OF_IT = frozenset({"rejected", "walked", "skipped", "failed", "escrow_refused", "payment_refused", "fund_refused", "cancelled", "cannot_pay"})
 SAID_BY_MODEL = tuple(r for r in REASONS if r not in ("need-match", "relevant", "rate-limit", "blocked"))   # what a model may hold against an offer (the rest is praise, or the code's to say)
 READ_AS = {FITS: "it is what the words ask for", OPEN: "it does not say all that is asked"}
@@ -203,6 +204,7 @@ class ConsumerAgent(AgoraAgent):
         self.as_before = False                    # (to compare with: what v0.8 has taught it about its means, and about requests that get stuck, is left out)
         self._last_word: dict[tuple[str, str], float] = {}      # (need, offer) -> how far its seller came down, where that was not far enough
         self._shown_dear: dict[tuple[str, str], float] = {}     # (need, offer) -> at what price the principal was shown it all the same: once
+        self._refused_at: dict[str, float] = {}      # an escrow that was there and did not take an order -> when
         self.max_queue = 400                      # undecided items kept between two ticks
         self.inbox: deque[Received] = deque(maxlen=300)    # what was received lately (read by the x_for_you skill)
         self._strikes: dict[str, int] = {}        # sender -> proposals it made without grounds (oldest forgotten first)
@@ -439,6 +441,7 @@ class ConsumerAgent(AgoraAgent):
         have their account at, and we may pay as much from there. If there is none, those with which something can be paid."""
         ours = [e for e in self.escrows.values() if self._bank_for(e.did) is not None]
         up = [e for e in self.there(ours) if self._bank_for(e.did) not in self.silent] or self.there(ours)
+        up = [e for e in up if self._refused_at.get(e.did, -math.inf) < clock.now() - REFUSED_FOR_S] or up
         left = {e.did: amount if self.as_before else self.left_at(self._bank_for(e.did)) for e in up}
         return [d for d, x in left.items() if x >= amount - 0.005] or [d for d, x in sorted(left.items(), key=lambda kv: -kv[1]) if x >= 0.01][:1]
 
@@ -1731,14 +1734,15 @@ class ConsumerAgent(AgoraAgent):
                 if neg:   # agreed, and it went no further: do not leave the seller waiting for us
                     await self._walk(neg)
                 outcome = self._failed(c, exc)
-            if outcome["status"] != "service_away" or not self._another_way():
+            if outcome["status"] not in ("service_away", "escrow_refused") or not self._another_way():
                 break
             self.metrics.inc("paid_another_way")
         self._came_to_nothing(c, need, outcome)
         return outcome
 
     def _another_way(self) -> bool:
-        return any(e not in self.silent and self._bank_for(e) not in self.silent and self.left_at(self._bank_for(e)) >= 0.01 for e in self.escrows)
+        return any(e not in self.silent and self._bank_for(e) not in self.silent and self._refused_at.get(e, -math.inf) < clock.now() - REFUSED_FOR_S
+                   and self.left_at(self._bank_for(e)) >= 0.01 for e in self.escrows if self._bank_for(e) is not None)
 
     def _failed(self, c: Candidate, exc: Exception) -> dict:
         self.metrics.inc("deal_errors")
@@ -1773,7 +1777,7 @@ class ConsumerAgent(AgoraAgent):
                 await self._walk(n)
         try:
             outcome = await self._settle(negs[win], need)
-            if outcome["status"] == "service_away" and self._another_way():
+            if outcome["status"] in ("service_away", "escrow_refused") and self._another_way():
                 self.metrics.inc("paid_another_way")
                 outcome = await self.buy(options[win][0], reservation, quantity, need=need)
         except Exception as exc:  # noqa: BLE001
@@ -2034,14 +2038,18 @@ class ConsumerAgent(AgoraAgent):
             opened = self.status_data(await self.ask(escrow, {
                 "type": "agora.escrow.open", "checkout": checkout_token, "checkoutMandate": closed,
                 "openCheckoutMandate": self.open_checkout}), "agora.escrow.opened")
-        except A2AError:
-            raise
+        except A2AError:                 # it is there, and does not take it (its disk is full, or it does not take the word of this carrier any more)
+            opened = None
         except Exception:  # noqa: BLE001  it is not there. Nothing has been paid
             await self._walk(neg)
             self.metrics.inc("service_away")
             return {**base, "status": "service_away", "service": escrow.did}
         if opened is None:
             await self._walk(neg)
+            if not self.as_before and len(self.escrows) > 1:       # another one is asked for the next hour, and this one what its terms are now
+                self._refused_at[escrow.did] = clock.now()
+                self.goes_by.pop(escrow.did, None)
+                self._asked_terms.pop(escrow.did, None)
             return {**base, "status": "escrow_refused"}
         # what is paid is the total the seller signed, whatever figure the escrow repeats back
         eid, amount, currency = opened["escrowId"], co["total"]["amount"], co["total"]["currency"]
