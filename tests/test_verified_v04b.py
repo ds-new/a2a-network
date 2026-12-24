@@ -266,7 +266,7 @@ def test_what_people_make_of_a_listing_does_not_depend_on_what_they_cannot_see()
     def reactions(oid, kind, price):
         p = Principal(W, "p", random.Random(1))
         p.affinity.update(electronics=0.8, ai=0.8)
-        offer = {"offerId": oid, "kind": kind, "category": "electronics" if kind == PHYSICAL else "ai", "price": {"amount": price}, "producer": "x"}
+        offer = {"offerId": oid, "kind": kind, "category": "electronics" if kind == PHYSICAL else "ai", "price": {"amount": price}, "producer": "x", "shipping": {"days": 0}}
         return [(sorted(r.actions), r.wants_buy) for r in (p.react(offer, "ALLOW") for _ in range(400))]
     assert reactions("good", PHYSICAL, 90.0) == reactions("poor", PHYSICAL, 90.0) == reactions("fake", PHYSICAL, 90.0)
     liked = {oid: sum("favorite" in a for a, _ in reactions(oid, INFORMATION, 0.0)) for oid in ("essay", "waffle")}

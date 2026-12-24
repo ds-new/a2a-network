@@ -316,7 +316,7 @@ def buyers_view(b: ConsumerAgent, node) -> dict:
     def why(o: dict, w: dict) -> list[str]:
         """Why the agent let it in, for a person: a word the page translates, and what it is about."""
         if w.get("need") in needs:
-            return ["near" if w.get("near") else "need", needs[w["need"]]]
+            return ["dear" if w.get("asks") else "near" if w.get("near") else "need", needs[w["need"]]]
         if w["source"] == "friend":
             return ["friend", names.get(w.get("from"), "")]
         if w["source"] == "intent":
@@ -332,6 +332,7 @@ def buyers_view(b: ConsumerAgent, node) -> dict:
                "producer": o["producer"], "producerName": names.get(o["producer"], ""), "source": w["source"], "pitch": w["pitch"],
                "from": w.get("from"), "why": why(o, w), "caution": w["visibility"] != "ALLOW", "at": w["at"],
                "quantity": wanted.get(w.get("need"), 1),             # how many the button buys
+               **({"asks": w["asks"]} if w.get("asks") else {}),      # (as far as its seller came down: more than they said they would pay)
                **({"forYouAlone": True, "othersPay": (b.store.on_sale(o.get("insteadOf", "")) or (None, {"price": {"amount": None}}))[1]["price"]["amount"]} if o.get("for") else {}),
                "expired": o["expiresAt"] < now, "trust": b.trust_view(o["producer"])}
         if o["kind"] == INFORMATION and not o["price"]["amount"]:

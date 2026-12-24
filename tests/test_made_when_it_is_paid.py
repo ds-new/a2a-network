@@ -93,7 +93,7 @@ def test_an_order_that_comes_to_nothing_leaves_the_maker_what_it_had():
         w["carrier"].confirm_delivery = lambda co: False      # no parcel is handed over: the order is called off
         done = await buys(alice, shop.offer_of_sku[lst.sku][0])
         assert done["status"] in ("cancelled", "rejected", "undelivered", "unsettled") and shop.stock[RAW] == 6
-        assert shop.batches["apparel"] == 0 and lst.inventory == 1 and shop.can_be_had(lst) == 1
+        assert shop.batches["apparel"] == 0 and lst.to_order and not lst.made_yet() and shop.can_be_had(lst) == 3        # (inputs for three; it is on offer again since v0.8)
     run(scenario)
 
 
@@ -115,7 +115,7 @@ def test_a_thing_that_came_back_is_not_made_a_second_time():
         assert done["status"] == "refunded" and shop.stock[RAW] == 0 and shop.batches["apparel"] == 1
         await shop.follow_up_orders()
         # the piece exists: on the shelf, made, and to be had although nothing is left to make another from
-        assert (lst.inventory, lst.made_already, lst.made_yet()) == (1, 1, 1) and shop.can_be_had(lst) == 1
+        assert (lst.made_already, lst.made_yet()) == (1, 1) and shop.can_be_had(lst) == 1
         assert lst.written()["inventory"] == 1 and shop.unsold_units("apparel") == 1
         del alice.principal.inspect, alice.principal.why_back                 # the next one keeps it
         assert (await buys(alice, shop.offer_of_sku[lst.sku][0]))["status"] == "completed"
@@ -172,18 +172,24 @@ def test_one_stranger_cannot_have_a_maker_make_a_hundred_things():
     run(scenario)
 
 
-def test_sold_to_somebody_else_first_is_made_again_for_whoever_asked():
+@pytest.mark.parametrize("said", [True, False])
+def test_sold_to_somebody_else_first_is_made_again_for_whoever_asked(said):
+    """(``said``: since v0.8 the seller says at once that another one can be made, and that very offer is the answer to whoever asked.)"""
     async def scenario(w):
         shop, bob = w["shop"], w["bob"]
         made = to_order(shop)
-        shop.text_reader = Reads()
+        shop.text_reader, shop.says_what_is_gone = Reads(), said
         await shop.ingest([ask(stranger("asker"))])
         assert await shop.make_to_order() == 1
         lst = one_made(shop)
         rid = shop.open_requests()[0]["intentId"]
         assert shop.made_for[rid] == lst.sku and shop.done_about(shop.open_requests()[0]) == "made to order for it"
         done = await bob.buy(cand(shop.offer_of_sku[lst.sku][0]), reservation=60.0)      # another buys the one piece
-        assert done["status"] == "being_made" and shop.can_be_had(lst) == 0
+        assert done["status"] == "being_made" and (shop.can_be_had(lst) == 0) is not said
+        if said:
+            assert shop.answer_to(shop.open_requests()[0])[1]["offerId"] == shop.offer_of_sku[lst.sku][1]["offerId"] and shop.made_for[rid] == lst.sku
+            assert await shop.make_to_order() == 0 and len(made) == 1
+            return
         assert shop.answer_to(shop.open_requests()[0]) is None and rid not in shop.made_for
         assert await shop.make_to_order() == 1 and len(made) == 2 and shop.metrics.counters["made_to_order_and_gone"] == 1
     run(scenario)

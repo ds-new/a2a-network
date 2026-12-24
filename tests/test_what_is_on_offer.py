@@ -150,7 +150,7 @@ def test_what_was_asked_for_sooner_than_it_can_be_made_is_what_is_made_next():
         late = make_intent(stranger("b"), consumer_url="http://127.0.0.1:9/a2a", text="a winter jacket: with a hood, in L, by tomorrow", kind=PHYSICAL, category="apparel",
                            max_price=60.0, region="SG", needed_by=clock.now() + DAY)
         await shop.ingest([late])
-        assert await shop.make_to_order() == 0 and shop.metrics.counters["asked_for_sooner"] == 1 and shop.wanted == {("apparel", 0, (1, 0)): [(clock.now(), 1)]}
+        assert await shop.make_to_order() == 0 and shop.metrics.counters["asked_for_sooner"] == 1 and shop.in_demand == {("apparel", 0, (1, 0)): [(clock.now(), 1)]}
         assert not shop.answers.get("x") and shop.made_for == {}
         # so that is what is made for the shelf first, and then it is there for whoever cannot wait
         assert await shop.produce("apparel") is not None
@@ -200,8 +200,8 @@ def test_what_as_many_have_wanted_as_a_batch_holds_is_made_in_a_batch():
         shop = w["shop"]
         maker(shop)
         shop.lines["apparel"][0]["choices"] = MANY
-        shop.wanted[("apparel", 0, (2, 0, 1))] = [(clock.now(), 4), (clock.now(), 3)]
-        shop.wanted[("apparel", 0, (1, 0, 1))] = [(clock.now(), 1)]
+        shop.in_demand[("apparel", 0, (2, 0, 1))] = [(clock.now(), 4), (clock.now(), 3)]
+        shop.in_demand[("apparel", 0, (1, 0, 1))] = [(clock.now(), 1)]
         await shop.produce("apparel")
         (lst,) = shop.listings.values()
         assert (lst.description, lst.inventory, lst.cost, lst.list_price) == ("size L with a hood red", 7, shop.unit_cost("apparel"), shop.price_for("apparel"))
@@ -215,7 +215,7 @@ def test_without_what_it_is_made_from_nothing_is_made_and_what_was_on_show_stays
         shop.shows = 1
         asked: list = []
         shop.on_shortage = lambda what, units: asked.append((what, units))
-        shop.wanted[("apparel", 0, (0, 1))] = [(clock.now(), 1)]
+        shop.in_demand[("apparel", 0, (0, 1))] = [(clock.now(), 1)]
         await shop.dress_the_window()
         lst = one_made(shop)
         was = (lst.to_order, lst.lead_days, lst.inventory, lst.list_price)
@@ -245,7 +245,7 @@ def test_a_node_that_goes_down_knows_what_its_things_are_made_from_and_what_was_
         log: list[dict] = []
         shop.note = lambda op, data: log.append({"op": op, "t": clock.now(), **json.loads(json.dumps(data, default=st._jsonable))})
         await shop.step()
-        shop.wanted[("apparel", 0, (0, 0))] = [(clock.now(), 2)]
+        shop.in_demand[("apparel", 0, (0, 0))] = [(clock.now(), 2)]
         snap = json.loads(json.dumps(st.snapshot_seller(shop), default=st._jsonable))
         mark = len(log)
         done = await alice.buy(cand(shop.offer_of_sku[one_made(shop).sku][0]), reservation=60.0)
@@ -254,6 +254,34 @@ def test_a_node_that_goes_down_knows_what_its_things_are_made_from_and_what_was_
         st.restore_seller(again, snap)
         for e in log[mark:]:
             st.seller_catches_up(again, e)
-        assert again.recipes == shop.recipes and again.wanted == shop.wanted and again.stock == shop.stock
+        assert again.recipes == shop.recipes and again.in_demand == shop.in_demand and again.stock == shop.stock
         assert {s: (x.to_order, x.inventory, x.lead_days) for s, x in again.listings.items()} == {s: (x.to_order, x.inventory, x.lead_days) for s, x in shop.listings.items()}
+    run(scenario)
+
+
+def test_what_there_is_nothing_to_make_it_from_is_not_on_offer():
+    """It can be made to order, says the offer. Not while the wool is used up; and again as soon as there is some."""
+    async def scenario(w):
+        shop = w["shop"]
+        maker(shop)
+        shop.keeps_a_shelf, shop.shows, shop.stock[RAW] = False, 2, 2
+        assert await shop.dress_the_window() == 2
+        offers = [p for _, p in shop.active_offer_tokens()]
+        assert [p["inventory"] for p in offers] == [2, 2]                                     # five a batch, and wool for two
+        shop.stock[RAW] = 0
+        assert await shop.keep_offers_true() == 2 and shop.active_offer_tokens() == []
+        assert all(p["inventory"] == 0 and not to_be_had(p) for _, p in shop.offer_of_sku.values()) and await shop.keep_offers_true() == 0
+        shop.input_arrived(RAW, 9, 8.0)
+        assert await shop.keep_offers_true() == 2 and [p["inventory"] for _, p in shop.active_offer_tokens()] == [5, 5]
+    run(scenario)
+
+
+def test_nothing_that_an_agent_keeps_hides_something_that_it_does():
+    """A list called ``wanted`` once stood in the way of the method of that name, and a seller without a buying side took in no news at all: every one of its
+    exchanges failed, without a word."""
+    async def scenario(w):
+        await w["shop"].step()
+        for name, agent in w.items():
+            hidden = [k for k, v in vars(agent).items() if callable(getattr(type(agent), k, None)) and not callable(v)]
+            assert not hidden, (name, hidden)
     run(scenario)

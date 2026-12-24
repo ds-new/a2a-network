@@ -72,6 +72,7 @@ class Memory:
         self.decided = Recent()   # offers already shown or turned down (not re-shown)
         self.seen: dict[str, tuple[float, float]] = {}   # article shown to the principal -> the lowest price it was seen at, and when last
         self.no_deal: dict[str, float] = {}      # offer -> when its seller last would not give us a price for it
+        self.no_use: dict[tuple[str, str], tuple[float, float | None]] = {}   # (a need, an offer) -> until when it is no answer to it, and at what price it would be
         self.passed = Recent(5_000)   # what the agent came across by itself and did not think worth showing: not looked at again
         self.bought = Recent()    # offers already bought for a request (see done_with)
         self.unsafe = Recent()    # offers turned down as unsafe/blocked/untrusted (never reconsidered)
@@ -131,6 +132,20 @@ class Memory:
     def may_ask(self, offer_id: str) -> bool:
         """Is it any use to ask for a price for this? Not on the day its seller has said no, unless it comes back with it."""
         return clock.now() - self.no_deal.get(offer_id, float("-inf")) >= 86400.0
+
+    def came_to_nothing(self, need_id: str, offer_id: str, asks: float | None = None, for_s: float = 86400.0) -> None:
+        """It is just what this request asks for, and it is not to be had for it: its seller does not come down to the limit, or is not one that the rules let
+        in. (Until v0.8 it went on counting as "there is something": the agent bargained over it anew in every round, up to the same price, asked nobody else,
+        and the request was not broadcast. One in ten requests for goods ended that way.) ``asks``: as far as its seller came down: whoever may pay that asks again."""
+        self.no_use.pop((need_id, offer_id), None)
+        self.no_use[need_id, offer_id] = clock.now() + for_s, asks
+        if len(self.no_use) > 5_000:
+            for old in list(self.no_use)[:1_000]:
+                del self.no_use[old]
+
+    def of_no_use(self, need, offer_id: str) -> bool:
+        until, asks = self.no_use.get((need.need_id, offer_id), (0.0, None))
+        return until > clock.now() and (asks is None or need.max_price < asks)
 
     def saw(self, offer: dict) -> None:
         """The principal has been shown this."""

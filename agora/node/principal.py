@@ -50,6 +50,8 @@ class HumanPrincipal:
     they say something or the time for it is over ([principal].confirm_within_hours). What they asked for (needs)
     is bought without asking again: that is what the mandates they signed are for."""
 
+    looks = True            # (there is somebody who can be asked)
+
     def react(self, offer: dict, visibility: str) -> None:
         return None
 

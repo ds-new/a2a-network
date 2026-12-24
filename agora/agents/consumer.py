@@ -192,6 +192,7 @@ class ConsumerAgent(AgoraAgent):
         self.first_seen: dict[str, str] = {}      # offer id -> how it first came to the agent's attention
         self.memory = Memory()
         self.queue: list[Candidate] = []
+        self._last_word: dict[tuple[str, str], float] = {}      # (need, offer) -> how far its seller came down, where that was not far enough
         self.max_queue = 400                      # undecided items kept between two ticks
         self.inbox: deque[Received] = deque(maxlen=300)    # what was received lately (read by the x_for_you skill)
         self._strikes: dict[str, int] = {}        # sender -> proposals it made without grounds (oldest forgotten first)
@@ -1074,8 +1075,7 @@ class ConsumerAgent(AgoraAgent):
         reservation = float(d.args.get("reservation") or need.max_price)
 
         def most(c: Candidate) -> float:
-            """What is there next week is worth less than what is there today, and is not paid for as if it were (v0.8)."""
-            return reservation * max(0.5, 1.0 - self.profile.waiting_costs * days_until_there(c.offer["shipping"])) if c.kind == PHYSICAL else reservation
+            return reservation * self.after_the_wait(c.offer)
         options = [(it, float(d.args.get("worth", 1.0)))]
         if self.profile.compare_quotes:  # other sellers that could meet the same need
             for oid, worth in d.args.get("alternatives", []):
@@ -1087,8 +1087,8 @@ class ConsumerAgent(AgoraAgent):
             self.memory.decided.add(it.offer_id)
         else:
             outcome = await self.buy(it, most(it), need.quantity, need=need)
-        for oid in d.args.get("then", []):        # nobody asked has it any more: on to the next best, today and not tomorrow
-            if outcome["status"] != "rejected":
+        for oid in d.args.get("then", []):        # nobody asked has it any more, or for what it may cost: on to the next best, today and not tomorrow
+            if outcome["status"] not in ("rejected", "walked"):
                 break
             if (nxt := by_id.get(oid)) is not None and not self.done_with(nxt.offer, need) and self.memory.may_ask(oid):
                 it, outcome = nxt, await self.buy(nxt, most(nxt), need.quantity, need=need)
@@ -1099,6 +1099,32 @@ class ConsumerAgent(AgoraAgent):
             self._reopen_need(need.need_id)
         self.memory.producers[it.producer]["accepted"] += 1
         await self._book_purchase(it, outcome, need, report, feedback)
+        await self._a_little_dear(outcome, need, by_id, report)
+
+    def after_the_wait(self, offer: dict) -> float:
+        """What is there next week is worth less than what is there today, and is not paid for as if it were (v0.8): so much of it is left."""
+        return max(0.5, 1.0 - self.profile.waiting_costs * days_until_there(offer["shipping"])) if offer["kind"] == PHYSICAL else 1.0
+
+    async def _a_little_dear(self, outcome: dict, need, by_id: dict[str, Candidate], report: dict) -> None:
+        """It is what they asked for, and nobody lets it go for what they said. With a person behind this agent that is not the end of it: they are shown the one that
+        came closest, with its price, once, and may say yes to that. (Nobody else is asked twice: a rule has nothing to add to the limit it was given.)"""
+        if outcome["status"] != "walked" or not getattr(self.principal, "looks", False) or not need.is_open():
+            return
+        asks = {oid: price for (nid, oid), price in self._last_word.items() if nid == need.need_id and oid in by_id and price <= 1.3 * need.max_price}
+        oid = min(asks, key=asks.get, default=None)
+        if oid is None or oid in self.unseen or any(w.get("asks") and w.get("need") == need.need_id for w in self.unseen.values()):
+            return
+        await self.present([(by_id[oid], Decision("accept", oid, {"need": need.need_id, "near": True, "asks": asks[oid]}, reason="just what was asked for, at a higher price"))], report)
+
+    def _no_agreement(self, c: Candidate, need, neg: dict) -> None:
+        """Bargained for in vain: that offer does not stand in the way of others any more (see ``Memory.came_to_nothing``)."""
+        out = neg.get("outcome") or {}
+        if need is not None and (out.get("status") == "walked" and out.get("reason") == "price" or out.get("status") == "skipped"):
+            self.memory.came_to_nothing(need.need_id, c.offer_id, asks=out["lastQuote"] / self.after_the_wait(c.offer) if out.get("lastQuote") else None)
+            if out.get("lastQuote"):
+                self._last_word[need.need_id, c.offer_id] = float(out["lastQuote"])
+                while len(self._last_word) > 200:
+                    del self._last_word[next(iter(self._last_word))]
 
     def _reopen_need(self, need_id: str | None) -> None:
         """A need that was waiting for a paid order is open again once no such order is left."""
@@ -1241,7 +1267,8 @@ class ConsumerAgent(AgoraAgent):
         self.unseen[it.offer_id] = {"offer": it.token, "source": it.source, "pitch": str(it.meta.get("pitch", ""))[:240],
                                     "from": it.meta.get("from"), "visibility": it.visibility, "need": d.args.get("need"),
                                     "endorsement": it.endorsement_token, "endorsers": list(it.endorsers),
-                                    "near": bool(d.args.get("near")), "explore": bool(d.args.get("explore")), "at": clock.now()}
+                                    "near": bool(d.args.get("near")), "explore": bool(d.args.get("explore")), "at": clock.now(),
+                                    **({"asks": d.args["asks"]} if d.args.get("asks") else {})}
         while len(self.unseen) > self.max_unseen:
             self.unseen.popitem(last=False)
 
@@ -1421,7 +1448,7 @@ class ConsumerAgent(AgoraAgent):
     def llm_observation(self, obs: dict, most: int = 24) -> dict:
         p, fresh = self.profile, [c for c in obs["items"] if c.offer_id not in obs.get("exclude", set()) and c.offer_id not in obs.get("ruled_out", ())]
         needs = [n for n in p.open_needs(obs["now"]) if not self.awaits_look(n.need_id) and self.within_means(n)]
-        fits = {c.offer_id: max(((need_fit(self, c, n), n.need_id) for n in needs), default=(0.0, "")) for c in fresh}
+        fits = {c.offer_id: max(((need_fit(self, c, n), n.need_id) for n in needs if not self.memory.of_no_use(n, c.offer_id)), default=(0.0, "")) for c in fresh}
         fresh.sort(key=lambda c: (-(fits[c.offer_id][0] >= 0.3), -max(fits[c.offer_id][0], p.like(c.offer["category"]))))
         records = {did: self.trust_view(did) for did in {c.producer for c in fresh[:most]}}
         # what tests found, where the rules would look too: goods that could be what a need asks for (reading the reports checks their proofs of purchase: not for nothing)
@@ -1564,8 +1591,8 @@ class ConsumerAgent(AgoraAgent):
                         or (n.only_producer and it.producer != n.only_producer)
                         or it.offer.get("minQuantity", 1) > n.quantity):
                     continue
-                if not self.affordable(it.offer, n.quantity):
-                    veto(d, "no-money")                   # (the rules keep it until there is some)
+                if not self.affordable(it.offer, n.quantity) or self.memory.of_no_use(n, it.offer_id):
+                    veto(d, "tried-today" if self.affordable(it.offer, n.quantity) else "no-money")           # (what there is no money for is kept by the rules)
                     continue
                 if need_fit(self, it, n) < NEED_FIT_MIN and (self.memory.reading(n.need_id, it.offer) is not None or words_found(n, it.offer) < ENOUGH_WORDS):
                     veto(d, "not-what-was-asked-for")     # (the model has read it: then a third of the words will do; but no less, whatever the seller's text says)
@@ -1588,6 +1615,7 @@ class ConsumerAgent(AgoraAgent):
             neg: dict = {}
             try:
                 neg = await self._negotiate(c, reservation, quantity)
+                self._no_agreement(c, need, neg)
                 outcome = await self._settle(neg, need) if neg["status"] == "agreed" else neg["outcome"]
             except Exception as exc:  # noqa: BLE001  a failed deal must not crash the agent
                 if neg:   # agreed, and it went no further: do not leave the seller waiting for us
@@ -1622,6 +1650,8 @@ class ConsumerAgent(AgoraAgent):
                 return {"status": "failed", "outcome": self._failed(c, exc)}
 
         negs = await asyncio.gather(*(ask(c) for c, _ in options))
+        for (c, _), n in zip(options, negs):
+            self._no_agreement(c, need, n)
         agreed = [(w * min(reservation, self.max_item_price) - n["unitPrice"], -i)
                   for i, ((_, w), n) in enumerate(zip(options, negs)) if n["status"] == "agreed"]
         self.metrics.inc("quotes_compared", len(agreed))

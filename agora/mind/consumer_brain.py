@@ -74,8 +74,10 @@ class ConsumerRuleBrain:
         return [n for n in needs if not n.attempts] + old[k:] + old[:k]
 
     def _would_do(self, agent, it, need) -> bool:
-        """Does it meet the need? Free reading that the principal has seen already does not: it is no news to them."""
-        return need_fit(agent, it, need) >= self.need_fit_min and self._is_new(agent, it)
+        """Does it meet the need? Free reading that the principal has seen already does not: it is no news to them. Nor does what has just been tried for it,
+        and came to nothing."""
+        return need_fit(agent, it, need) >= self.need_fit_min and self._is_new(agent, it) and not agent.memory.of_no_use(need, it.offer_id) \
+            and agent.memory.may_ask(it.offer_id)
 
     @staticmethod
     def _is_new(agent, it) -> bool:
@@ -161,6 +163,8 @@ class ConsumerRuleBrain:
             if why is None and it.offer.get("trade") and not prof.trade and fits[it.offer_id][1] < self.need_fit_min:
                 why = "off-topic"   # a production input nobody here asked for
             if why:
+                if why != "off-topic" and fits[it.offer_id][1] >= self.need_fit_min:
+                    agent.memory.came_to_nothing(fits[it.offer_id][0].need_id, it.offer_id)          # (so that it is looked for elsewhere)
                 if it.offer_id not in agent.memory.decided:
                     decisions.append(Decision("reject", it.offer_id, {"reasons": [why]}, reason=EXPLAIN[why]))
             else:
@@ -184,8 +188,8 @@ class ConsumerRuleBrain:
 
         taken: set[str] = set()
         for need in needs:
-            meets = [it for it in ok if it.offer_id not in taken and fits[it.offer_id][0] is need
-                     and fits[it.offer_id][1] >= self.need_fit_min and self._is_new(agent, it)]
+            meets = [it for it in ok if it.offer_id not in taken and fits[it.offer_id][0] is need and fits[it.offer_id][1] >= self.need_fit_min
+                     and self._is_new(agent, it) and not agent.memory.of_no_use(need, it.offer_id)]
             cands = [it for it in meets if it.offer["price"]["amount"] <= 0 or agent.affordable(it.offer, need.quantity)]
             if not cands:
                 for it in meets:        # just what was asked for, and nothing left to pay it with: it waits, and nobody is told no

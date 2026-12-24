@@ -537,6 +537,7 @@ def test_a_quote_or_an_accept_holds_no_stock_and_quotes_expire():
         deal = await alice.buy(Candidate(offer["offerId"], tok, offer, "search"), reservation=40)
         assert deal["status"] == "payment_refused" and listing.inventory == 20
         # accepting costs a buyer nothing, so it takes nothing off the shelf, however often it is sent
+        alice.short.clear()              # (since v0.8 an agent does not come back at once with what its bank has just refused to pay. This one does)
         neg = await alice._negotiate(Candidate(offer["offerId"], tok, offer, "search"), 40.0)
         for _ in range(5):
             await alice._step(neg, "agora.accept", checkoutMandate=checkout_mandate(alice.key, neg["checkout"]),

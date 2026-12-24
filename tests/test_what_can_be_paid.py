@@ -10,10 +10,10 @@ import json
 import pytest
 from test_crash import lose_answers
 from test_hardening import cand, shop_of
-from test_prosumer import Net, Owner, peer
+from test_prosumer import Net, Owner, goods, peer
 
 from agora import clock
-from agora.agents.consumer import BANK_SAID_NO_S, ConsumerAgent
+from agora.agents.consumer import BANK_SAID_NO_S, ConsumerAgent, Reaction
 from agora.agents.infra import BankAgent, EscrowAgent, LogisticsAgent
 from agora.crypto import KeyPair
 from agora.mind.brain import Decision
@@ -363,4 +363,81 @@ def test_a_seller_ships_with_the_carrier_that_its_quote_names():
         out = await alice.buy(cand(await shop.produce("coffee")), reservation=40)
         assert out["status"] == "rejected" and len(carrier2.shipped) == 1
         assert standing_mandates                              # (what a principal signs with one bank is what it was)
+    run(scenario)
+
+
+# --------------------------------------------------------------------------- there is something, and it is not to be had
+
+
+def dear_and(w, name, cost, price):
+    """A seller of coffee that does not go below its price by much."""
+    return w.seller(name, {"coffee": {"kind": PHYSICAL, "unit_cost": cost, "base_price": price}}, goods("coffee", cost=cost, inventory=5))
+
+
+def test_what_was_bargained_for_in_vain_does_not_stand_in_the_way():
+    """Seven rounds over the same bag of beans, up to the same price every time, and nobody else was asked: that is how one request in ten ended (until v0.8)."""
+    async def scenario(w):
+        near, far = dear_and(w, "near", 40.0, 47.0), dear_and(w, "far", 42.0, 49.0)
+        alice = buyer(w)
+        alice.profile.compare_quotes = False
+        await w.up()
+        offers = {s.did: verify_offer(await s.produce("coffee"))["offerId"] for s in (near, far)}
+        await w.gossip()
+        need = alice.profile.add_need(text="coffee item", kind=PHYSICAL, category="coffee", max_price=44.0, ttl_s=5 * DAY)
+        await alice.step()
+        # the second best is asked in the same round, and neither is asked again tomorrow morning
+        asked = [s.metrics.counters["rfqs"] for s in (near, far)]
+        assert asked == [1, 1] and need.status == "open" and all(alice.memory.of_no_use(need, o) for o in offers.values())
+        await alice.step()
+        await alice.step()
+        assert [s.metrics.counters["rfqs"] for s in (near, far)] == asked
+        assert need.attempts >= 1 and alice.is_asked_for(need)                      # ... but others hear of it
+        # whoever may pay more asks again, and so does everybody after a day
+        need.max_price = 60.0
+        assert not any(alice.memory.of_no_use(need, o) for o in offers.values())
+        need.max_price = 44.0
+        clock.get_clock().advance(DAY + 60)
+        assert not any(alice.memory.of_no_use(need, o) for o in offers.values())
+        # another request of the same person is another matter
+        clock.get_clock().advance(-60 - DAY)
+        assert not alice.memory.of_no_use(alice.profile.add_need(text="coffee item", kind=PHYSICAL, category="coffee", max_price=44.0), offers[near.did])
+    run(scenario)
+
+
+def test_what_the_rules_turn_away_does_not_stand_in_the_way_either():
+    async def scenario(w):
+        shop, alice = shop_of(w), buyer(w)
+        await w.up()
+        await alice.ingest([await shop.produce("coffee")])
+        alice.blocked.add(shop.did)
+        need = alice.profile.add_need(text="beans", kind=PHYSICAL, category="coffee", max_price=40.0)
+        for _ in range(3):
+            await alice.step()
+        assert need.attempts >= 2 and alice.is_asked_for(need) and "rfqs" not in shop.metrics.counters
+    run(scenario)
+
+
+def test_a_person_is_shown_the_one_that_costs_a_little_more_than_they_said():
+    async def scenario(w):
+        near, far = dear_and(w, "near", 40.0, 47.0), dear_and(w, "far", 42.0, 49.0)
+        alice = buyer(w)
+        await w.up()
+        for s in (near, far):
+            await s.produce("coffee")
+        await w.gossip()
+        rule, alice.principal.looks = alice.principal.react, False
+        need = alice.profile.add_need(text="coffee item", kind=PHYSICAL, category="coffee", max_price=44.0)
+        await alice.step()
+        assert not alice.unseen and need.status == "open"                              # (an agent that is alone has nobody to ask)
+        alice.memory.no_use.clear()
+        alice.principal.looks, alice.principal.react = True, lambda offer, visibility: None
+        await alice.step()
+        (oid, w_), = alice.unseen.items()
+        assert w_["asks"] == min(alice._last_word.values()) > 44.0 * 0.94 and w_["near"] and w_["need"] == need.need_id and w_["offer"] == near.offer_of_sku[next(iter(near.offer_of_sku))][0]
+        assert not alice.awaits_look(need.need_id)                                     # it goes on looking meanwhile
+        await alice.step()
+        assert len(alice.unseen) == 1 and alice.unseen[oid]["at"] == w_["at"]          # shown once
+        report = await alice.reacted(oid, Reaction({"click"}, wants_buy=True, reservation=w_["asks"]))
+        assert report["purchases"][0]["status"] == "completed" and need.status == "satisfied"
+        alice.principal.react = rule
     run(scenario)

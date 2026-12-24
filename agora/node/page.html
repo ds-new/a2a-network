@@ -102,7 +102,7 @@ const WORDS = {
     record: "Orders so far: {sales}. Different buyers: {buyers}. Paid back: {refunds}.", unwanted: "Sent back by buyers who say it was as described: {n}.", noRecord: "Nothing sold on record yet.", complaints: "Buyers who complained: {n}.",
     before: "You have bought from them before.", label: "Labelled: {what}.", caution: "Your agent is not sure about this one.",
     expired: "The offer has run out", read: "Read it", teaser: "It promises:",
-    whyneed: "For your request: {x}", whynear: "This may be what you asked for. Have a look: {x}", whylike: "Because you like {x}", whyexplore: "Something new for you: {x}", whyfriend: "A friend passed it on: {x}", whyintent: "They answered your request",
+    whyneed: "For your request: {x}", whynear: "This may be what you asked for. Have a look: {x}", whydear: "Just what you asked for, and for no less than {n}, which is more than you said. {x}", whylike: "Because you like {x}", whyexplore: "Something new for you: {x}", whyfriend: "A friend passed it on: {x}", whyintent: "They answered your request",
     buy: "Buy, up to", buySeveral: "Buy {q}, each up to", like: "More like this", no: "Not for me", hide: "Never from them", share: "Tell friends",
     arrived: "Arrived: is it what was promised?", arrivedText: "{q} × {title}, {n} paid and held in escrow. If you say nothing by {when}, it counts as fine.",
     arrivedLate: "{q} × {title}, {n} paid and held in escrow. It arrived a while ago, and from {when} on the seller can take the money: have a look soon.",
@@ -146,7 +146,7 @@ const WORDS = {
     record: "卖出 {sales} 单，买家 {buyers} 位，出了问题退款 {refunds} 单。", unwanted: "另有 {n} 单退货，买家说东西没问题，是自己不要了。", noRecord: "还没有成交记录。", complaints: "{n} 位买家投诉过。",
     before: "你以前向他们买过。", label: "被标注为：{what}。", caution: "智能体对这一条不太放心。",
     expired: "报价已经过期", read: "阅读", teaser: "它承诺：",
-    whyneed: "为了你的需求：{x}", whynear: "可能就是你要的，拿不准，你看一眼：{x}", whylike: "因为你喜欢 {x}", whyexplore: "给你看点新的：{x}", whyfriend: "朋友转给你的：{x}", whyintent: "他们回应了你的需求",
+    whyneed: "为了你的需求：{x}", whynear: "可能就是你要的，拿不准，你看一眼：{x}", whydear: "正是你要的，卖家最低要 {n}，比你说的贵。{x}", whylike: "因为你喜欢 {x}", whyexplore: "给你看点新的：{x}", whyfriend: "朋友转给你的：{x}", whyintent: "他们回应了你的需求",
     buy: "购买，最多出", buySeveral: "购买 {q} 件，每件最多出", like: "多来点这样的", no: "不感兴趣", hide: "不再看这个卖家", share: "告诉朋友",
     arrived: "货到了，和承诺的一样吗？", arrivedText: "{q} × {title}，{n} 已付，由托管方保管。{when} 之前不表态，就按没问题处理。",
     arrivedLate: "{q} × {title}，{n} 已付，由托管方保管。货到了有一阵子了，{when} 起卖家就可以取走货款，请尽快看一看。",
@@ -230,7 +230,7 @@ function trust(x) {
 }
 function letIn(o) {
   const priced = o.price > 0, q = o.quantity > 1 ? o.quantity : 1, buy = q > 1 ? t("buySeveral", { q }) : t("buy");
-  const limit = el("input", { type: "number", min: "0.01", step: "0.01", value: money(o.price), "aria-label": buy });
+  const limit = el("input", { type: "number", min: "0.01", step: "0.01", value: money(o.asks || o.price), "aria-label": buy });
   const react = (what, extra) => (b) => act(b, "react", { offerId: o.offerId, what, ...extra?.() }, (d) => d.purchases?.length ? status(d.purchases[0].status) : t("done"));
   return el("li", {},
     el("p", { class: "others" }, o.title),
@@ -238,7 +238,7 @@ function letIn(o) {
     o.forYouAlone ? el("p", {}, o.othersPay ? t("aloneThan", { n: money(o.othersPay), cur: o.currency }) : t("alone")) : null,
     o.description && o.description !== o.title ? el("p", { class: "others small" }, o.description) : null,
     o.caution ? el("p", { class: "bad small" }, t("caution")) : null,
-    el("p", { class: "soft small" }, t("why" + o.why[0], { x: o.why[1] }).replace(/[:：]\s*$/, "")),
+    el("p", { class: "soft small" }, t("why" + o.why[0], { x: o.why[1], n: money(o.asks || o.price) }).replace(/[:：]\s*$/, "")),
     trust(o.trust),
     o.teaser ? el("p", { class: "others small" }, t("teaser"), " ", o.teaser) : null,
     o.content ? el("details", {}, el("summary", {}, t("read")), el("pre", { class: "others" }, o.content)) : null,
