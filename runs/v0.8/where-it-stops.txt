@@ -1,0 +1,106 @@
+What persons asked for and did not get, one by one: two of the ten seeds, v0.8 and the ways of v0.7, on commit d6c2267, 2026-12-25.
+Goods only, from the second week on, without the requests of the last two days. What the simulation knows and no agent does is used to judge.
+
+----------------------------------------------------------------------------------------------------
+python scripts/where_it_stops.py --seed 201 --weeks 4
+
+98 requests for goods; what came of them
+    43  can wait         met
+    14  can wait         nobody had it
+     1  can wait         it cost too much
+     1  can wait         on its way
+    20  within two days  met
+    10  within two days  nobody had it
+     5  within two days  it would have come too late
+     4  within two days  it cost too much
+
+of those not met: what the makers of such things could have said to it, at best
+    16  nobody had it                does not send there
+     6  nobody had it                too dear to make
+     4  it cost too much             too dear to make
+     2  nobody had it                too late
+     2  it would have come too late  no maker of such things heard of it
+     1  it would have come too late  too late
+     1  it would have come too late  too dear to make
+     1  it cost too much             does not send there
+     1  it would have come too late  has it
+
+----------------------------------------------------------------------------------------------------
+python scripts/where_it_stops.py --seed 202 --weeks 4
+
+102 requests for goods; what came of them
+    52  can wait         met
+     9  can wait         nobody had it
+     2  can wait         it cost too much
+     2  can wait         somebody had it
+     1  can wait         on its way
+     1  can wait         took something else
+    22  within two days  met
+     8  within two days  nobody had it
+     3  within two days  it cost too much
+     2  within two days  it would have come too late
+
+of those not met: what the makers of such things could have said to it, at best
+    15  nobody had it                does not send there
+     4  it cost too much             too dear to make
+     1  it cost too much             too late
+     1  it would have come too late  it was not broadcast
+     1  it would have come too late  too dear to make
+     1  nobody had it                too late
+     1  somebody had it              has it
+     1  nobody had it                too dear to make
+     1  somebody had it              too dear to make
+
+----------------------------------------------------------------------------------------------------
+python scripts/where_it_stops.py --seed 201 --weeks 4 --set 'as_before="all"'
+
+109 requests for goods; what came of them
+    47  can wait         met
+    13  can wait         nobody had it
+     4  can wait         it cost too much
+     3  can wait         somebody had it
+     1  can wait         on its way
+    20  within two days  met
+    10  within two days  it would have come too late
+     7  within two days  nobody had it
+     4  within two days  it cost too much
+
+of those not met: what the makers of such things could have said to it, at best
+    15  nobody had it                does not send there
+     8  it would have come too late  too late
+     5  it cost too much             too dear to make
+     3  nobody had it                too dear to make
+     2  somebody had it              it was not broadcast
+     2  it would have come too late  has it
+     2  nobody had it                too late
+     1  it cost too much             has it
+     1  it cost too much             it was not broadcast
+     1  it cost too much             made it
+     1  somebody had it              too dear to make
+
+----------------------------------------------------------------------------------------------------
+python scripts/where_it_stops.py --seed 202 --weeks 4 --set 'as_before="all"'
+
+98 requests for goods; what came of them
+    41  can wait         met
+    11  can wait         nobody had it
+     4  can wait         it cost too much
+     2  can wait         on its way
+     1  can wait         somebody had it
+    21  within two days  met
+    12  within two days  nobody had it
+     3  within two days  it cost too much
+     3  within two days  it would have come too late
+
+of those not met: what the makers of such things could have said to it, at best
+    15  nobody had it                does not send there
+     5  nobody had it                too late
+     2  it cost too much             it was not broadcast
+     2  it cost too much             too dear to make
+     2  it cost too much             too late
+     2  it would have come too late  too late
+     2  nobody had it                too dear to make
+     1  somebody had it              it was not broadcast
+     1  nobody had it                it was not broadcast
+     1  it would have come too late  it was not broadcast
+     1  it cost too much             made it
