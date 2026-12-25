@@ -111,10 +111,17 @@ def part(kind: str, i: int):
 
 
 # (worth what a person thinks it is worth, less what it cost to make: for a fake that is less than nothing)
-PARTS = [(L("老实卖家的实物，留下的件数", "honest goods that were kept"), part("goods", 0), 1), (L("　它们创造的价值", "  the value they created"), part("goods", 1), 1),
+PARTS = [(L("老实卖家的实物，留下的件数", "honest goods that were kept"), part("goods", 0), 1),
+         (L("　为求购买的", "  bought for a request"), part("goods_need", 0), 1), (L("　逛的时候看上的", "  seen while looking around"), part("goods_seen", 0), 1),
+         (L("　它们创造的价值", "  the value they created"), part("goods", 1), 1),
          (L("假货，付了钱也没退的件数", "fakes that were paid for and kept"), part("fakes", 0), 1), (L("　它们「创造」的价值（值的减去做它的成本）", "  the value they \"created\" (what they are worth less what they cost to make)"), part("fakes", 1), 1),
          (L("文字，份数", "texts"), part("texts", 0), 1), (L("　它们创造的价值", "  the value they created"), part("texts", 1), 1),
          (L("个人付给老实卖家的（实物）", "paid by persons for honest goods"), part("goods", 2), 1), (L("个人付给骗子的（实物）", "paid by persons for fakes"), part("fakes", 2), 1)]
+
+
+# (how much better off persons are: what the things are worth to them, less what they paid)
+PERSONS = [(L("　　为求购买的", "    from what they had asked for"), lambda r: (r.get("persons") or {}).get("needs"), 1),
+           (L("　　逛的时候看上的", "    from what they saw while looking around"), lambda r: (r.get("persons") or {}).get("browsing"), 1)]
 
 
 def safety(key: str):
@@ -124,6 +131,7 @@ def safety(key: str):
 SAFETY = [(L("下了单的假货（件）", "fakes ordered"), safety("counterfeits_ordered"), 1), (L("　到手就认出来，退掉的", "  recognized on arrival, and sent back"), safety("recognized_on_arrival"), 1),
           (L("　先用的两天半里发现，退掉的", "  found out within the two and a half days, and sent back"), safety("found_out_in_time"), 1), (L("　付了钱的", "  paid for"), safety("paid_for"), 1),
           (L("　　其中后来才发现的", "    of these, found out later"), safety("found_out_later"), 1), (L("老实卖家的货，被退回去的（件）", "honest goods that were sent back"), safety("honest_goods_sent_back"), 1),
+          (L("　其中逛的时候买的", "  of these, bought while looking around"), part("back_seen", 0), 1),
           (L("老实的卖家被人拉黑（次）", "honest sellers blocked by somebody (times)"), safety("honest_sellers_blocked"), 1),
           (L("被标注方警告过的老实卖家（家）", "honest sellers that a labeler warned of"), safety("honest_sellers_labelled"), 1)]
 PLATFORM = [*ROWS[:5], *ROWS[6:10], (L("　归平台（全程）", "  to the platform (all weeks)"), lambda r: r["welfare"]["to_platform"], 1), *ROWS[10:12], *ROWS[16:]]
@@ -216,15 +224,20 @@ def margins(folder: Path) -> dict:
     if not (folder / "deals.json").exists():
         return {}
     out = {"honest": 0.0, "cheats": 0.0}
-    parts = {k: [0, 0.0, 0.0] for k in ("goods", "fakes", "texts")}
+    parts = {k: [0, 0.0, 0.0] for k in ("goods", "goods_need", "goods_seen", "fakes", "texts", "back_seen")}
     for d in json.loads((folder / "deals.json").read_text(encoding="utf-8")):
-        if d["buyer_role"] == "person" and d["status"] == "completed":
-            goods = d["kind"] == "physical"
-            cost = (d["cost"] or 0.0) * d["quantity"] if goods else 0.0
+        if d["buyer_role"] != "person":
+            continue
+        goods, need = d["kind"] == "physical", d["why"] == "need"
+        cost = (d["cost"] or 0.0) * d["quantity"] if goods else 0.0
+        if d["status"] == "completed":
             out["honest" if d["honest"] else "cheats"] += d["amount"] - cost
-            p = parts["texts" if not goods else "goods" if d["honest"] else "fakes"]
-            for i, x in enumerate((d["quantity"], d["worth"] - cost, d["amount"])):
-                p[i] += x
+            into_ = ["texts"] if not goods else ["fakes"] if not d["honest"] else ["goods", "goods_need" if need else "goods_seen"]
+        else:
+            into_ = ["back_seen"] if d["status"] == "refunded" and goods and d["honest"] and not need else []
+        for p in into_:
+            for i, x in enumerate((d["quantity"], (d["worth"] or 0.0) - cost, d["amount"])):
+                parts[p][i] += x
     return {"margins": {k: round(v, 2) for k, v in out.items()}, "parts": {k: [n, round(v, 2), round(paid, 2)] for k, (n, v, paid) in parts.items()}}
 
 
@@ -283,6 +296,8 @@ def slim(src: Path, dst: Path) -> int:
     n = 0
     for p in sorted(src.glob("*/report.json")):
         rep = json.loads(p.read_text(encoding="utf-8"))
+        first = rep.get("first_principle") or {}
+        rep["persons"] = {k: first.get(f"persons_surplus_from_{k}") for k in ("needs", "browsing")}
         rep["left_out"] = [k for k in NOT_NEEDED if rep.pop(k, None) is not None]
         rep.update({k: v for k, v in by_round(p.parent).items() if k not in rep})
         rep.update(margins(p.parent))
@@ -333,7 +348,7 @@ def main() -> int:
     waits = [("sellers-wait", L("卖方不主动，有人问才答", "sellers wait to be asked")), ("buyers-wait", L("买方不主动，只看送来的", "buyers wait for what is brought"))]
     both = ("net", L("两边都主动", "both take the initiative"))
     out += without(root, both, waits, L("### 1.5 第一原则：拿走一方的主动（和 1.4 同样的市场，四周）", "### 1.5 The first principle: without the initiative of one side (the market of 1.4, four weeks)"),
-                   [ROWS[j] for j in (0, 1, 4, 7, 9, 10, 11)])
+                   [*(ROWS[j] for j in (0, 1, 4, 7, 9)), *PERSONS, *(ROWS[j] for j in (10, 11))])
     away = [("up", L("都在", "all there")), ("down", L("停过三家，会换路", "three were away; others are used")), ("downnf", L("停过三家，只等它们回来（v0.7 的做法）", "three were away; they are waited for (as in v0.7)"))]
     out += outage(root, away, L("## 2. 一家停了（两周，每一种两家）", "## 2. One is away (two weeks, two of each kind)"))
     guesses = [("atonce", L("什么都不用等", "nobody waits for anything")), ("lead7", L("做一件、一批都要 7 天", "making takes 7 days")), ("mixed", L("一批里各不相同的，每件按单独做算钱", "each piece of a mixed batch costs as much as one made alone"))]
@@ -350,7 +365,7 @@ def main() -> int:
     if "--into" in sys.argv:
         short = {"v08-main": table(root, "now", "all", now, before, rows=[*(ROWS[j] for j in (0, 1, 4, 5, 7, 9, 10)), *SELLERS, *(ROWS[j] for j in (11, 16, 17))]),
                  "v08-platform": table(root, "net", "platform", L("网络", "the network"), L("平台，抽 15%", "a platform that takes 15%"), rows=[PLATFORM[j] for j in (0, 6, 8, 10, 9, 13, 14)]),
-                 "v08-both": without(root, both, waits, "", [ROWS[j] for j in (0, 7, 9, 10)]), "v08-away": outage(root, away, "")}
+                 "v08-both": without(root, both, waits, "", [*(ROWS[j] for j in (0, 7, 9)), *PERSONS, ROWS[10]]), "v08-away": outage(root, away, "")}
         for name in sys.argv[sys.argv.index("--into") + 1:]:
             into(Path(name), short)
     print("written")
