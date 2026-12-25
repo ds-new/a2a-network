@@ -283,7 +283,7 @@ def by_opus(root: Path) -> list[str]:
             (L("拿不准，拿去问人的（次）", "not sure, and the person was asked"), lambda r: r["words"].get("asked_about", 0), 0),
             (L("照求购做出来的（件）", "things made as a request had asked"), lambda r: r["words"].get("made_as_asked", 0), 0),
             (L("问模型的次数（买方 + 卖方）", "questions to the model (buyers + sellers)"), lambda r: r["words"].get("questions_to_the_model", 0) + r["words"].get("sellers_questions", 0), 0)]
-    out = ["", L("## 5. 由 Opus 5.6 来读：两周，没见过的种子 51，56 个智能体人人都用它", "## 5. Read by Opus 5.6: two weeks, seed 51 (not used before), all 56 agents"), "",
+    out = ["", L("## 4. 由 Opus 5.6 来读：两周，没见过的种子 51，56 个智能体人人都用它", "## 4. Read by Opus 5.6: two weeks, seed 51 (not used before), all 56 agents"), "",
            L("（一个种子，两周：看得出读得对不对，看不出小的差别。）", "(One seed, two weeks: enough to tell whether it reads well, not for small differences.)"), "", *head("", *(n for n, _ in reps))]
     out += [row(label, *(f"{get(r):.{places}f}" for _, r in reps)) for label, get, places in rows]
     if (folder / "how_it_read.json").exists():
@@ -365,10 +365,10 @@ def main() -> int:
     for i, (key, name) in enumerate(guesses, 1):
         other = f"{key}-all" if Arm(root, f"{key}-all").reports else "all"          # (what a mixed batch costs is no matter to makers who make none)
         out += table(root, f"{key}-now", other, now, before, f"### 3.{i} {name}", [ROWS[j] for j in (0, 5, 7, 8, 11)])
+    out += by_opus(root)
     out += side_by_side(root, [("now", L("v0.8（同一款，各不相同）", "v0.8 (one line, all different)")), ("batches", L("一批一样", "batches of one thing")), ("noshelf", L("不备现货", "nothing on the shelf")),
                                ("full", L("v0.7 的备法", "as v0.7 did it")), ("all", before)],
-                        L("## 4. 货架怎么备（种子 27、28，开发时用过的）", "## 4. What to keep on a shelf (seeds 27 and 28, used while developing)"), FEW) if (root / "arms" / "now-27").exists() else []
-    out += by_opus(root)
+                        L("## 5. 货架怎么备（种子 27、28，开发时用过的）", "## 5. What to keep on a shelf (seeds 27 and 28, used while developing)"), FEW) if (root / "arms" / "now-27").exists() else []
     out += [""]
     (root / ("RESULTS.md" if ZH else "RESULTS.en.md")).write_text("\n".join(out).rstrip() + "\n", encoding="utf-8")
     if "--into" in sys.argv:

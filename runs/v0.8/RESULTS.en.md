@@ -234,7 +234,7 @@ Every market has 56 agents and lasts four weeks (84 rounds of 8 hours); what the
 |   a week, from the second on | 1174.2 | 1231.3 | -57.0 | -87.2 … -26.9 | 0.250 |
 | on the shelves at the end, at cost | 1951.7 | 3032.5 | -1080.9 | -1589.8 … -572.0 | 0.250 |
 
-## 5. Read by Opus 5.6: two weeks, seed 51 (not used before), all 56 agents
+## 4. Read by Opus 5.6: two weeks, seed 51 (not used before), all 56 agents
 
 (One seed, two weeks: enough to tell whether it reads well, not for small differences.)
 
