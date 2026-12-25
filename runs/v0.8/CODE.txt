@@ -1,8 +1,11 @@
 The runs in this folder were made on 2026-12-25.
 
-  the code         Every arm ran on commit d6c2267 (all repairs of the twentieth verification in it), but for "all-201" to "all-210", which ran on ee87cb2. What
-                   changed between the two is switched off in that arm (--as-before all): the same 30 rounds came out the same on both. After d6c2267 there are only
-                   documents, pictures, tables and the version number, and 24 rounds were run on both to be sure: the same.
+  the code         The final code is commit ee3bacf. Every arm ran on d6c2267 (all repairs of the twentieth verification in it), but for these:
+                   * "up", "down" and "downnf" ran on ee3bacf: a seller makes sure that a carrier is there before it names it in an order, and --no-failover really waits, also
+                     for a bank. Where there is one carrier nobody is asked and nothing changes: SAME_ROUNDS rounds were run on both to be sure, and came out the same.
+                   * "all-201" to "all-210" ran on ee87cb2. What changed between that and d6c2267 is switched off in that arm (--as-before all): the same 30 rounds
+                     came out the same on both.
+                   After ee3bacf there are only documents and tables.
 
   arms/            the comparisons. A stand-in reads (it knows what is true, and errs as often as Opus 5.6 was measured to in v0.6), so they can be run again by anybody,
                    without a model. The reports are without what no table uses (scripts/results_v08.py slim); "left_out" in each says what that is.

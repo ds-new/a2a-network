@@ -17,6 +17,7 @@ import math
 import re
 import statistics as st
 import sys
+from collections import Counter
 from pathlib import Path
 
 ZH = "en" not in sys.argv[2:]
@@ -197,8 +198,9 @@ def without(root: Path, base: tuple[str, str], others: list[tuple[str, str]], ti
     return out
 
 
-AWAY = [(L("托管方不在（第 8、9 天）", "an escrow away (days 8 and 9)"), 21, 27), (L("银行不在（第 10、11 天）", "a bank away (days 10 and 11)"), 27, 33),
-        (L("承运方不在（第 12、13 天）", "a carrier away (days 12 and 13)"), 33, 39), (L("第一周（都在）", "the first week (nobody away)"), 0, 21)]
+# (what goes over the wire needs no carrier: for the days in which one is away only goods are counted)
+AWAY = [(L("托管方不在（第 8、9 天）", "an escrow away (days 8 and 9)"), 21, 27, False), (L("银行不在（第 10、11 天）", "a bank away (days 10 and 11)"), 27, 33, False),
+        (L("承运方不在（第 12、13 天），只算实物", "a carrier away (days 12 and 13), goods only"), 33, 39, True), (L("第一周（都在）", "the first week (nobody away)"), 0, 21, False)]
 
 
 def by_round(folder: Path) -> dict:
@@ -215,6 +217,8 @@ def by_round(folder: Path) -> dict:
                 r[0] += 1
                 r[1] = round(r[1] + d["worth"] - ((d["cost"] or 0.0) * d["quantity"] if d["kind"] == "physical" else 0.0), 2)
         out["bought"] = {str(k): v for k, v in sorted(rounds.items())}
+        out["bought_goods"] = dict(sorted(Counter(str(d["round"]) for d in json.loads((folder / "deals.json").read_text(encoding="utf-8"))
+                                                  if d["buyer_role"] == "person" and d["status"] == "completed" and d["kind"] == "physical").items(), key=lambda x: int(x[0])))
     return out
 
 
@@ -248,16 +252,16 @@ def outage(root: Path, arms: list[tuple[str, str]], title: str) -> list[str]:
         return []
     seeds = sorted(set.intersection(*(set(r) for _, r in got)))
     out = ["", title, "", L(f"（{len(seeds)} 个种子的合计：{', '.join(map(str, seeds))}）", f"(sums over {len(seeds)} seeds: {', '.join(map(str, seeds))})"), "", *head("", *(name for name, _ in got))]
-    for label, a, b in AWAY:
-        def of(r, a=a, b=b):
-            asked = [x for s in seeds for x in r[s]["requests"] if a <= x[0] < b]
+    for label, a, b, goods in AWAY:
+        def of(r, a=a, b=b, goods=goods):
+            asked = [x for s in seeds for x in r[s]["requests"] if a <= x[0] < b and x[1] >= goods]
             met = [x[2] for x in asked if x[2] is not None]
-            deals = sum(v[0] for s in seeds for k, v in r[s]["bought"].items() if a <= int(k) < b)
-            return len(met), len(asked), st.median(met) if met else 0.0, deals
+            deals = sum(v if goods else v[0] for s in seeds for k, v in r[s]["bought_goods" if goods else "bought"].items() if a <= int(k) < b)
+            return len(met), len(asked), sum(x < 24 for x in met), deals
         rows = [of(r) for _, r in got]
-        out.append(row(label + L("：满足的求购", ": requests met"), *(f"{m} / {n} ({m / max(1, n):.0%})" for m, n, _, _ in rows)))
-        out.append(row(L("　满足它们用了几小时（中位数）", "  hours until they were met (median)"), *(f"{h:.0f}" for _, _, h, _ in rows)))
-        out.append(row(L("　个人买下的东西（件）", "  things that persons bought"), *(str(d) for _, _, _, d in rows)))
+        out.append(row(label + L("：下单买了的东西（件）", ": things ordered by persons, and kept"), *(str(d) for _, _, _, d in rows)))
+        out.append(row(L("　满足的求购", "  requests met"), *(f"{m} / {n} ({m / max(1, n):.0%})" for m, n, _, _ in rows)))
+        out.append(row(L("　其中一天之内满足的", "  of these, within a day"), *(f"{h} ({h / max(1, n):.0%})" for _, n, h, _ in rows)))
     out.append(row(L("两周创造的价值（每个种子平均）", "value created in the two weeks (mean of the seeds)"), *(f"{st.fmean(r[s]['welfare']['value_created'] for s in seeds):.0f}" for _, r in got)))
     out.append(row(L("钱分文不差、期末没有留在托管里的", "money conserved, and nothing left with an escrow"),
                    *(f"{sum(r[s]['totals']['money_conserved'] and not r[s]['totals']['held_in_escrow_at_end'] for s in seeds)} / {len(seeds)}" for _, r in got)))
@@ -302,7 +306,7 @@ def slim(src: Path, dst: Path) -> int:
         rep.update({k: v for k, v in by_round(p.parent).items() if k not in rep})
         rep.update(margins(p.parent))
         if not rep["config"].get("down"):                  # (only the table about services that were away looks at single rounds)
-            for k in ("requests", "bought") if "banks" not in rep["config"] or rep["config"]["banks"] == 1 else ():
+            for k in ("requests", "bought", "bought_goods") if "banks" not in rep["config"] or rep["config"]["banks"] == 1 else ():
                 rep.pop(k, None)
         to = dst / p.parent.name
         to.mkdir(parents=True, exist_ok=True)
