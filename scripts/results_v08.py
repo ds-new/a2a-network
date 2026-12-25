@@ -104,6 +104,28 @@ ROWS = [
 SELLERS = [(L("　　老实的卖家赚的", "    honest sellers' margin"), lambda r: (r.get("margins") or {}).get("honest"), 1),
            (L("　　骗子赚的", "    cheats' margin"), lambda r: (r.get("margins") or {}).get("cheats"), 1)]
 MAIN = [*ROWS[:11], *SELLERS, *ROWS[11:]]
+
+
+def part(kind: str, i: int):
+    return lambda r: (r.get("parts") or {}).get(kind, [None, None])[i]
+
+
+# (worth what a person thinks it is worth, less what it cost to make: for a fake that is less than nothing)
+PARTS = [(L("老实卖家的实物，留下的件数", "honest goods that were kept"), part("goods", 0), 1), (L("　它们创造的价值", "  the value they created"), part("goods", 1), 1),
+         (L("假货，付了钱也没退的件数", "fakes that were paid for and kept"), part("fakes", 0), 1), (L("　它们「创造」的价值（值的减去做它的成本）", "  the value they \"created\" (what they are worth less what they cost to make)"), part("fakes", 1), 1),
+         (L("文字，份数", "texts"), part("texts", 0), 1), (L("　它们创造的价值", "  the value they created"), part("texts", 1), 1),
+         (L("个人付给老实卖家的（实物）", "paid by persons for honest goods"), part("goods", 2), 1), (L("个人付给骗子的（实物）", "paid by persons for fakes"), part("fakes", 2), 1)]
+
+
+def safety(key: str):
+    return lambda r: r["safety"].get(key)
+
+
+SAFETY = [(L("下了单的假货（件）", "fakes ordered"), safety("counterfeits_ordered"), 1), (L("　到手就认出来，退掉的", "  recognized on arrival, and sent back"), safety("recognized_on_arrival"), 1),
+          (L("　先用的两天半里发现，退掉的", "  found out within the two and a half days, and sent back"), safety("found_out_in_time"), 1), (L("　付了钱的", "  paid for"), safety("paid_for"), 1),
+          (L("　　其中后来才发现的", "    of these, found out later"), safety("found_out_later"), 1), (L("老实卖家的货，被退回去的（件）", "honest goods that were sent back"), safety("honest_goods_sent_back"), 1),
+          (L("老实的卖家被人拉黑（次）", "honest sellers blocked by somebody (times)"), safety("honest_sellers_blocked"), 1),
+          (L("被标注方警告过的老实卖家（家）", "honest sellers that a labeler warned of"), safety("honest_sellers_labelled"), 1)]
 PLATFORM = [*ROWS[:5], *ROWS[6:10], (L("　归平台（全程）", "  to the platform (all weeks)"), lambda r: r["welfare"]["to_platform"], 1), *ROWS[10:12], *ROWS[16:]]
 
 
@@ -189,14 +211,21 @@ def by_round(folder: Path) -> dict:
 
 
 def margins(folder: Path) -> dict:
-    """What honest sellers and cheats made of what persons bought and kept (from the deals beside the report; the report itself does not tell the two apart)."""
+    """What honest sellers and cheats made of what persons bought and kept, and what honest goods, fakes and texts each came to: how many, the value
+    created, what was paid (from the deals beside the report; the report itself does not tell them apart)."""
     if not (folder / "deals.json").exists():
         return {}
     out = {"honest": 0.0, "cheats": 0.0}
+    parts = {k: [0, 0.0, 0.0] for k in ("goods", "fakes", "texts")}
     for d in json.loads((folder / "deals.json").read_text(encoding="utf-8")):
         if d["buyer_role"] == "person" and d["status"] == "completed":
-            out["honest" if d["honest"] else "cheats"] += d["amount"] - ((d["cost"] or 0.0) * d["quantity"] if d["kind"] == "physical" else 0.0)
-    return {"margins": {k: round(v, 2) for k, v in out.items()}}
+            goods = d["kind"] == "physical"
+            cost = (d["cost"] or 0.0) * d["quantity"] if goods else 0.0
+            out["honest" if d["honest"] else "cheats"] += d["amount"] - cost
+            p = parts["texts" if not goods else "goods" if d["honest"] else "fakes"]
+            for i, x in enumerate((d["quantity"], d["worth"] - cost, d["amount"])):
+                p[i] += x
+    return {"margins": {k: round(v, 2) for k, v in out.items()}, "parts": {k: [n, round(v, 2), round(paid, 2)] for k, (n, v, paid) in parts.items()}}
 
 
 def outage(root: Path, arms: list[tuple[str, str]], title: str) -> list[str]:
@@ -294,6 +323,8 @@ def main() -> int:
              "Seeds 27 and 28 were used while developing and are in none of the comparisons below.")]
     out += ["", L("## 1. 四周的市场", "## 1. Four weeks of the market")]
     out += table(root, "now", "all", now, before, L("### 1.1 v0.8 和 v0.7 的做法，在同一个改对了的模拟里", "### 1.1 v0.8 against the ways of v0.7, in the same corrected economy"))
+    out += table(root, "now", "all", now, before, L("#### 多出来的价值从哪里来", "#### Where the additional value comes from"), PARTS)
+    out += table(root, "now", "all", now, before, L("#### 假货，和受牵连的老实卖家", "#### Fakes, and the honest sellers who suffer from them"), SAFETY)
     out += table(root, "makers", "all", makers, before, L("### 1.2 其中买方的部分", "### 1.2 The buyers' part of it"))
     out += table(root, "now", "makers", now, makers, L("### 1.3 其中厂商的部分", "### 1.3 The makers' part of it"))
     out += table(root, "net", "platform", L("网络", "the network"), L("平台", "a platform"),
