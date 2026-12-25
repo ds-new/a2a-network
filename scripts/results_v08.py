@@ -342,6 +342,8 @@ def main() -> int:
     out += table(root, "now", "all", now, before, L("#### 假货，和受牵连的老实卖家", "#### Fakes, and the honest sellers who suffer from them"), SAFETY)
     out += table(root, "makers", "all", makers, before, L("### 1.2 其中买方的部分", "### 1.2 The buyers' part of it"))
     out += table(root, "now", "makers", now, makers, L("### 1.3 其中厂商的部分", "### 1.3 The makers' part of it"))
+    out += side_by_side(root, [("all", before), ("makers", makers), ("now", now)], L("#### 三组并排", "#### The three side by side"),
+                        [ROWS[0], ROWS[7], *SELLERS, PARTS[1], PARTS[2], PARTS[4], ROWS[17], ROWS[11]])
     out += table(root, "net", "platform", L("网络", "the network"), L("平台", "a platform"),
                  L("### 1.4 和一个中心化平台比（同样的人、货和骗子，平台抽 15%；需求只说品类，不用读，也没有按单做）",
                    "### 1.4 Against a platform (the same people, goods and cheats; it takes 15%; requests name a category, nobody has to read and nothing is made to order)"), PLATFORM)
