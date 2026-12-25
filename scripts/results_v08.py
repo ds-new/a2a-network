@@ -245,14 +245,14 @@ def margins(folder: Path) -> dict:
     return {"margins": {k: round(v, 2) for k, v in out.items()}, "parts": {k: [n, round(v, 2), round(paid, 2)] for k, (n, v, paid) in parts.items()}}
 
 
-def outage(root: Path, arms: list[tuple[str, str]], title: str) -> list[str]:
+def outage(root: Path, arms: list[tuple[str, str]], title: str, short: bool = False) -> list[str]:
     got = [(name, Arm(root, arm).reports) for arm, name in arms]
     got = [(name, r) for name, r in got if r]
     if len(got) < 2:
         return []
     seeds = sorted(set.intersection(*(set(r) for _, r in got)))
     out = ["", title, "", L(f"（{len(seeds)} 个种子的合计：{', '.join(map(str, seeds))}）", f"(sums over {len(seeds)} seeds: {', '.join(map(str, seeds))})"), "", *head("", *(name for name, _ in got))]
-    for label, a, b, goods in AWAY:
+    for label, a, b, goods in AWAY[:3] if short else AWAY:
         def of(r, a=a, b=b, goods=goods):
             asked = [x for s in seeds for x in r[s]["requests"] if a <= x[0] < b and x[1] >= goods]
             met = [x[2] for x in asked if x[2] is not None]
@@ -260,11 +260,13 @@ def outage(root: Path, arms: list[tuple[str, str]], title: str) -> list[str]:
             return len(met), len(asked), sum(x < 24 for x in met), deals
         rows = [of(r) for _, r in got]
         out.append(row(label + L("：下单买了的东西（件）", ": things ordered by persons, and kept"), *(str(d) for _, _, _, d in rows)))
-        out.append(row(L("　满足的求购", "  requests met"), *(f"{m} / {n} ({m / max(1, n):.0%})" for m, n, _, _ in rows)))
-        out.append(row(L("　其中一天之内满足的", "  of these, within a day"), *(f"{h} ({h / max(1, n):.0%})" for _, n, h, _ in rows)))
+        if not short:
+            out.append(row(L("　满足的求购", "  requests met"), *(f"{m} / {n} ({m / max(1, n):.0%})" for m, n, _, _ in rows)))
+        out.append(row(L("　一天之内满足的求购", "  requests met within a day"), *(f"{h} / {n} ({h / max(1, n):.0%})" for _, n, h, _ in rows)))
     out.append(row(L("两周创造的价值（每个种子平均）", "value created in the two weeks (mean of the seeds)"), *(f"{st.fmean(r[s]['welfare']['value_created'] for s in seeds):.0f}" for _, r in got)))
-    out.append(row(L("钱分文不差、期末没有留在托管里的", "money conserved, and nothing left with an escrow"),
-                   *(f"{sum(r[s]['totals']['money_conserved'] and not r[s]['totals']['held_in_escrow_at_end'] for s in seeds)} / {len(seeds)}" for _, r in got)))
+    if not short:
+        out.append(row(L("钱分文不差、期末没有留在托管里的", "money conserved, and nothing left with an escrow"),
+                       *(f"{sum(r[s]['totals']['money_conserved'] and not r[s]['totals']['held_in_escrow_at_end'] for s in seeds)} / {len(seeds)}" for _, r in got)))
     return out
 
 
@@ -372,7 +374,7 @@ def main() -> int:
     if "--into" in sys.argv:
         short = {"v08-main": table(root, "now", "all", now, before, rows=[*(ROWS[j] for j in (0, 1, 4, 5, 7, 9, 10)), *SELLERS, *(ROWS[j] for j in (11, 16, 17))]),
                  "v08-platform": table(root, "net", "platform", L("网络", "the network"), L("平台，抽 15%", "a platform that takes 15%"), rows=[PLATFORM[j] for j in (0, 6, 8, 10, 9, 13, 14)]),
-                 "v08-both": without(root, both, waits, "", [*(ROWS[j] for j in (0, 7, 9)), *PERSONS, ROWS[10]]), "v08-away": outage(root, away, "")}
+                 "v08-both": without(root, both, waits, "", [*(ROWS[j] for j in (0, 7, 9)), *PERSONS, ROWS[10]]), "v08-away": outage(root, away, "", short=True)}
         for name in sys.argv[sys.argv.index("--into") + 1:]:
             into(Path(name), short)
     print("written")
