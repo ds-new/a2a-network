@@ -1,0 +1,37 @@
+The runs in this folder were made on 2026-12-25.
+
+  the code         Every arm ran on commit d6c2267 (all repairs of the twentieth verification in it), but for "all-201" to "all-210", which ran on ee87cb2. What
+                   changed between the two is switched off in that arm (--as-before all): the same 30 rounds came out the same on both. After d6c2267 there are only
+                   documents, pictures, tables and the version number, and 24 rounds were run on both to be sure: the same.
+
+  arms/            the comparisons. A stand-in reads (it knows what is true, and errs as often as Opus 5.6 was measured to in v0.6), so they can be run again by anybody,
+                   without a model. The reports are without what no table uses (scripts/results_v08.py slim); "left_out" in each says what that is.
+
+    now            python -m agora.sim.run --weeks 4 --words --stand-in 0.005 0.005 0.024 --to-order --seed N
+    all            ... --as-before all            as v0.7 did it, in the same economy
+    makers         ... --as-before makers         only the buyers are those of v0.8
+    up             ... --weeks 2 --banks 2 --carriers 2
+    down           ... and --down escrow-a:168-216 --down bank:216-264 --down swiftship:264-312
+    downnf         ... and --no-failover
+    atonce-X       ... --lead-days 0 --batch-days 0 --hurry 0 --waiting 0 --one-off 0        (X: now, or with --as-before all)
+    lead7-X        ... --lead-days 7 --batch-days 7
+    mixed-now      ... --mixed-costs
+    net            python -m agora.sim.run --weeks 4 --seed N                                 requests name a category; nobody has to read, nothing is made to order
+    platform       ... --platform
+    sellers-wait   ... --no-seller-push --no-publishing
+    buyers-wait    ... --no-buyer-pull
+    standin2w-51   the weeks of week-reads, read by the stand-in: --weeks 2 --seed 51 and otherwise as "now"
+    nomodel2w-51   ... read by nobody: without --stand-in
+
+  week-reads/      two weeks of the market, seed 51 (not used before), in which all 56 agents read with Claude Opus 5.6; the rules decide. The questions were answered
+                   through a queue (agora/sim/relay.py) by seven sub-agents of the lead; what they were told is in docs/reports/v0.8-worker.md. Each of them reported its own
+                   model as claude-opus-5-6; they report what their own system information says, and the lead cannot check it. answers.jsonl holds 643 answers: 482 were given
+                   when the weeks were first run, on ee87cb2, and 161 more when they were run again on d6c2267; that last run is the one in report/, and used 452.
+                   Run it again from the record, without a model, and hold every reading against what is true:
+                       python scripts/how_it_read.py runs/v0.8/week-reads --seed 51 --weeks 2
+                   Ask the real interface the same questions, with a key of your own:
+                       python -m agora.ask_again runs/v0.8/week-reads
+
+  RESULTS.md       python scripts/results_v08.py runs/v0.8 zh ;  RESULTS.en.md with "en"
+
+  Seeds 201 to 210 and 51 were not used while v0.8 was made; 27 and 28 were.

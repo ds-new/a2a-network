@@ -100,6 +100,10 @@ ROWS = [
 ]
 
 
+# (what persons paid, less what the things cost to make: a margin before the escrow's one percent and what referrers get)
+SELLERS = [(L("　　老实的卖家赚的", "    honest sellers' margin"), lambda r: (r.get("margins") or {}).get("honest"), 1),
+           (L("　　骗子赚的", "    cheats' margin"), lambda r: (r.get("margins") or {}).get("cheats"), 1)]
+MAIN = [*ROWS[:11], *SELLERS, *ROWS[11:]]
 PLATFORM = [*ROWS[:5], *ROWS[6:10], (L("　归平台（全程）", "  to the platform (all weeks)"), lambda r: r["welfare"]["to_platform"], 1), *ROWS[10:12], *ROWS[16:]]
 
 
@@ -110,7 +114,7 @@ def table(root: Path, arm_a: str, arm_b: str, name_a: str, name_b: str, title: s
         return []
     out = ["", title, "", L(f"（{len(seeds)} 个种子：{', '.join(map(str, seeds))}）", f"({len(seeds)} seeds: {', '.join(map(str, seeds))})"), "",
            *head("", name_a, name_b, L("差", "difference"), "95%", "p")]
-    for label, get, places in rows or ROWS:
+    for label, get, places in rows or MAIN:
         x, y = [get(a[s]) for s in seeds], [get(b[s]) for s in seeds]
         if any(v is None for v in x + y) or not any(x + y):
             continue
@@ -184,6 +188,17 @@ def by_round(folder: Path) -> dict:
     return out
 
 
+def margins(folder: Path) -> dict:
+    """What honest sellers and cheats made of what persons bought and kept (from the deals beside the report; the report itself does not tell the two apart)."""
+    if not (folder / "deals.json").exists():
+        return {}
+    out = {"honest": 0.0, "cheats": 0.0}
+    for d in json.loads((folder / "deals.json").read_text(encoding="utf-8")):
+        if d["buyer_role"] == "person" and d["status"] == "completed":
+            out["honest" if d["honest"] else "cheats"] += d["amount"] - ((d["cost"] or 0.0) * d["quantity"] if d["kind"] == "physical" else 0.0)
+    return {"margins": {k: round(v, 2) for k, v in out.items()}}
+
+
 def outage(root: Path, arms: list[tuple[str, str]], title: str) -> list[str]:
     got = [(name, Arm(root, arm).reports) for arm, name in arms]
     got = [(name, r) for name, r in got if r]
@@ -241,6 +256,7 @@ def slim(src: Path, dst: Path) -> int:
         rep = json.loads(p.read_text(encoding="utf-8"))
         rep["left_out"] = [k for k in NOT_NEEDED if rep.pop(k, None) is not None]
         rep.update({k: v for k, v in by_round(p.parent).items() if k not in rep})
+        rep.update(margins(p.parent))
         if not rep["config"].get("down"):                  # (only the table about services that were away looks at single rounds)
             for k in ("requests", "bought") if "banks" not in rep["config"] or rep["config"]["banks"] == 1 else ():
                 rep.pop(k, None)
@@ -301,7 +317,7 @@ def main() -> int:
     out += [""]
     (root / ("RESULTS.md" if ZH else "RESULTS.en.md")).write_text("\n".join(out).rstrip() + "\n", encoding="utf-8")
     if "--into" in sys.argv:
-        short = {"v08-main": table(root, "now", "all", now, before, rows=[ROWS[j] for j in (0, 1, 4, 5, 7, 9, 10, 11, 16, 17)]),
+        short = {"v08-main": table(root, "now", "all", now, before, rows=[*(ROWS[j] for j in (0, 1, 4, 5, 7, 9, 10)), *SELLERS, *(ROWS[j] for j in (11, 16, 17))]),
                  "v08-platform": table(root, "net", "platform", L("网络", "the network"), L("平台，抽 15%", "a platform that takes 15%"), rows=[PLATFORM[j] for j in (0, 6, 8, 10, 9, 13, 14)]),
                  "v08-both": without(root, both, waits, "", [ROWS[j] for j in (0, 7, 9, 10)]), "v08-away": outage(root, away, "")}
         for name in sys.argv[sys.argv.index("--into") + 1:]:
