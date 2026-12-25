@@ -1492,6 +1492,11 @@ class MerchantAgent(AgoraAgent):
             raise ProtocolError("not my offer")
         if offer["expiresAt"] < clock.now():        # its terms (the referral rate, say) are not ours any more
             raise ProtocolError("this offer has run out")
+        if self.listings[sku].kind == PHYSICAL:     # a carrier that is there goes into the quote (it was found to be away when the thing was paid for and had to wait for it)
+            named = rfq.get("carriers")
+            await self.make_sure([self.carriers[d] for d in named if d in self.carriers] if isinstance(named, list) else self.carriers.values())
+            if sku not in self.listings:
+                raise ProtocolError("not my offer")
         now_on_sale = self.offer_of_sku[sku][1]
         if offer["offerId"] != now_on_sale["offerId"] and (article(offer) is None or article(offer) != article(now_on_sale)):
             # at another price it is the same thing still. If the text is a new one, the old text is not to be had any more:

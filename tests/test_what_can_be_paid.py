@@ -270,7 +270,7 @@ def test_while_one_is_away_the_other_is_used(which):
         away(w, {"escrow": w.escrow, "bank": w.bank, "carrier": w.carrier}[which])
         first = await alice.buy(cand(await shop.produce("coffee")), reservation=40)
         if which == "carrier":
-            # nobody has asked it anything yet, so nobody knows. The goods wait for it, the order stays open, and the next one goes with the other
+            # it was there a moment ago, so nobody asks. The goods wait for it, the order stays open, and the next one goes with the other
             assert first["status"] == "undelivered" and shop.silent
             assert (await alice.buy(cand(await shop.produce("coffee")), reservation=40))["status"] == "completed" and len(carrier2.shipped) == 1
         else:
@@ -287,6 +287,36 @@ def test_while_one_is_away_the_other_is_used(which):
             assert min(b.balances.values()) >= 0
         total = sum(x for b in (w.bank, bank2) for x in b.balances.values())
         assert total == pytest.approx(600.0)
+    run(scenario)
+
+
+def test_a_seller_makes_sure_that_the_carrier_is_there_before_it_names_it():
+    """What is ordered goes with the carrier that the order names, and that was found to be away when the thing had been paid for: every shop had to find that out for itself,
+    with a customer's order. In a market of many small shops a second carrier was hardly any good (docs/DESIGN-v0.8.md, 8.3)."""
+    async def scenario(w):
+        bank2, carrier2, escrow2 = two = two_of_each(w)
+        shop, alice = everybody(w, *two)
+        await w.up()
+        assert (await alice.buy(cand(await shop.produce("coffee")), reservation=40))["status"] == "completed" and len(w.carrier.shipped) == 1
+        clock.get_clock().advance(120.0)
+        away(w, w.carrier)
+        assert (await alice.buy(cand(await shop.produce("coffee")), reservation=40))["status"] == "completed" and len(carrier2.shipped) == 1
+        assert list(shop.silent) == [w.carrier.did]
+        # both are away: it is named all the same, and the goods go when it is back
+        clock.get_clock().advance(120.0)
+        away(w, w.carrier, carrier2)
+        assert (await alice.buy(cand(await shop.produce("coffee")), reservation=40))["status"] == "undelivered"
+        clock.get_clock().advance(120.0)
+        away(w)
+        await shop.step()
+        await alice.step()
+        assert not alice.open_orders and len(w.carrier.shipped) + len(carrier2.shipped) == 3
+        # who has only one asks nobody
+        only = peer(w.carrier)
+        shop.carriers = {only.did: only}
+        clock.get_clock().advance(120.0)
+        shop.is_there = None                                       # type: ignore[assignment]
+        assert (await alice.buy(cand(await shop.produce("coffee")), reservation=40))["status"] == "completed"
     run(scenario)
 
 

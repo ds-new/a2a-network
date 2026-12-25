@@ -578,6 +578,13 @@ class Lab(Business):
         return round(max(0.0, min(1.0, lst.quality + self.rng.gauss(0, self.noise))), 3)
 
 
+class Forgets(dict):
+    """Who did not answer is not remembered (for ``failover=False``)."""
+
+    def setdefault(self, key, default=None):
+        return default
+
+
 class World:
     def __init__(self, cfg: SimConfig):
         self.cfg = cfg
@@ -961,6 +968,7 @@ class World:
         for face in (*self.buy_faces, *self.sellers) if not cfg.failover else ():
             face.there = list                      # type: ignore[method-assign]
             face._another_way = lambda: False      # type: ignore[attr-defined]
+            face.silent = Forgets()                # (else a buyer who has seen that a bank is away takes an escrow that has its account at the other one)
         self.merchants = self.sellers   # v0.2 name
         self.platform = platform_sim.centralize(self) if cfg.platform else None
 

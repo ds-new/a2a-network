@@ -169,6 +169,7 @@ class AgoraAgent:
         self._reacting: set[asyncio.Task] = set()      # to what has come in: not while whoever brought it waits
         self.silent: dict[str, float] = {}             # a bank, an escrow or a carrier we work with that did not answer -> since when (see ``ask``)
         self.back_at: dict[str, float] = {}            # ... and one that answers again -> since when
+        self.heard_at: dict[str, float] = {}           # ... and each of them -> when it answered last
         self._turns: dict[tuple, tuple[int, float]] = {}     # what is asked again and again -> how often it was, and when last (see ``its_turn``)
         self.rng = random.Random(rng_seed)
         self.net_rng = random.Random(f"{rng_seed}/net")   # whom to gossip with: must not shift the draws decisions are made with
@@ -362,6 +363,7 @@ class AgoraAgent:
         return res
 
     def _is_back(self, did: str) -> None:
+        self.heard_at[did] = clock.now()
         if self.silent.pop(did, None) is not None:
             self.back_at[did] = clock.now()
             self.fresh_start(did)
@@ -394,6 +396,15 @@ class AgoraAgent:
         """Those of them that answered when they were asked last, in the order given. (All of them, if that is none: somebody has to be asked.)"""
         peers = list(peers)
         return [p for p in peers if p.did not in self.silent] or peers
+
+    async def make_sure(self, peers, within_s: float = 3.0) -> None:
+        """Is the one that would be taken now there? If it has not been heard for a minute it is asked, and then the next one. (Before something that names one of them for
+        good: what is ordered goes with the carrier that the order names, and waits for it if it is away. Where there is no choice nobody is asked.)"""
+        peers = list(peers)
+        for _ in peers[1:]:
+            first = self.there(peers)[0]
+            if first.did in self.silent or abs(clock.now() - self.heard_at.get(first.did, -math.inf)) < 60.0 or await self.is_there(first, within_s):
+                return
 
     async def is_there(self, peer: Peer, within_s: float = 5.0) -> bool:
         """Does it answer? Asked before something is begun that cannot be left halfway."""
